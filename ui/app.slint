@@ -272,6 +272,7 @@ component Field inherits VerticalLayout {
 
 component Button inherits Rectangle {
     in property <string> text;
+    in property <bool> enabled: true;
     callback clicked;
     height: 32px;
     width: label.preferred-width + 28px;
@@ -281,11 +282,12 @@ component Button inherits Rectangle {
         text: root.text;
         font-family: Theme.face;
         font-size: 12px;
-        color: Theme.ink;
+        color: root.enabled ? Theme.ink : Theme.muted;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
     ta := TouchArea {
+        enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -589,6 +591,7 @@ export component AppWindow inherits Window {
     in-out property <string> provision-result;
     in property <string> weather-result;
     in property <string> fw-result;
+    in property <bool> fw-busy;
     in property <string> modes-text;
 
     callback retry();
@@ -993,6 +996,7 @@ export component AppWindow inherits Window {
                 spacing: 12px;
                 Button {
                     text: "set up knob";
+                    enabled: root.knob-up && !root.fw-busy;
                     clicked => {
                         root.provision(ssid.text, pass.text);
                         pass.text = "";
@@ -1011,6 +1015,7 @@ export component AppWindow inherits Window {
                 spacing: 12px;
                 Button {
                     text: "set weather location";
+                    enabled: root.knob-up && !root.fw-busy;
                     clicked => { root.weather-location(weather-lat.text, weather-lon.text); }
                 }
                 Muted { text: root.weather-result; font-size: 11px; wrap: word-wrap; horizontal-stretch: 1; }
@@ -1020,6 +1025,7 @@ export component AppWindow inherits Window {
                 spacing: 12px;
                 Button {
                     text: "update firmware";
+                    enabled: root.knob-up && !root.fw-busy;
                     clicked => { root.update-firmware(); }
                 }
                 Muted { text: root.fw-result; font-size: 11px; wrap: word-wrap; horizontal-stretch: 1; }

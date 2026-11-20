@@ -26,6 +26,9 @@ Enter both in the app under **Settings → Lamp** and press **Save and connect**
 
 Settings are stored in `%APPDATA%\Detent\settings.json`; the log is
 `%APPDATA%\Detent\detent.log` (tray menu → Open log).
+If that file cannot be written, logging falls back to `%TEMP%\detent.log`; Open log follows the file
+actually receiving entries. Startup records the resolved log path, and fallback entries include the primary
+path and write error.
 
 ## How it talks to the lamp
 It uses the Xiaomi **miIO** protocol (UDP port 54321, AES-encrypted with the token). Unlike

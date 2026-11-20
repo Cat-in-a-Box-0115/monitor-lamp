@@ -431,37 +431,48 @@ fn show_monitor(b: Option<u8>) {
 
 /// "update firmware": pick the knob's app .bin, check it, send it, and show how it goes
 fn update_firmware() {
-    let say = |t: String| ui_do(move |ui| ui.set_fw_result(t.into()));
-    if !companion::connected() {
-        return say("plug the knob in first".into());
-    }
-    let Some(path) = winutil::pick_file("Knob firmware", &[("Knob firmware (*.bin)", "*.bin")]) else { return };
-    let image = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) => return say(format!("can't read it: {e}")),
+    use std::io::Read as _;
+    let say = |t: String, busy: bool| ui_do(move |ui| {
+        ui.set_fw_result(t.into());
+        ui.set_fw_busy(busy);
+    });
+    let Some(generation) = companion::update_target() else {
+        return say("wait for the knob to connect".into(), false);
     };
+    let Some(path) = winutil::pick_file("Knob firmware", &[("Knob firmware (*.bin)", "*.bin")]) else {
+        return ui_do(|ui| ui.set_fw_busy(false));
+    };
+    let mut image = Vec::new();
+    let result = std::fs::File::open(&path)
+        .and_then(|file| file.take(detent::fw::SLOT_SIZE as u64 + 1).read_to_end(&mut image));
+    if let Err(e) = result {
+        return say(format!("can't read it: {e}"), false);
+    }
     let info = match detent::fw::app_info(&image) {
         Ok(i) => i,
-        Err(e) => return say(e),
+        Err(e) => return say(e, false),
     };
-    say(format!("sending {} {}…", info.project, info.version));
     let version = info.version.clone();
     let last = std::sync::atomic::AtomicUsize::new(usize::MAX);
-    let started = companion::update_firmware(image, info.version, move |e| match e {
+    let started = companion::update_firmware(image, info.version, generation, move |e| match e {
+        knob::FwEvent::Preparing => say(format!("preparing {version}… the knob is erasing its spare slot"), true),
         knob::FwEvent::Progress(a, b) => {
             let pct = a * 100 / b.max(1);
             if last.swap(pct, Ordering::Relaxed) != pct {
-                say(format!("sending {version}… {pct}%"));
+                say(format!("sending {version}… {pct}%"), true);
             }
         }
-        knob::FwEvent::Done => say(format!("updated to {version}. the knob restarts")),
-        knob::FwEvent::Failed { text, unconfirmed: false } => say(format!("update failed: {text}. the knob keeps its old firmware")),
-        knob::FwEvent::Failed { text, unconfirmed: true } => {
-            say(format!("not confirmed ({text}). the version above shows what the knob runs once it reconnects"))
+        knob::FwEvent::Rebooting { acknowledged: true } => say("transferred. waiting for the knob to reboot and report its version…".into(), true),
+        knob::FwEvent::Rebooting { acknowledged: false } => {
+            say("transfer reply missing. waiting for the knob to reconnect and report its version…".into(), true)
         }
+        knob::FwEvent::Updated => say(format!("updated to {version}"), false),
+        knob::FwEvent::RolledBack(previous) => say(format!("possible rollback: the knob still reports {previous}"), false),
+        knob::FwEvent::Unconfirmed(reason) => say(format!("update not confirmed: {reason}"), false),
+        knob::FwEvent::Failed(text) => say(format!("update failed: {text}"), false),
     });
     if !started {
-        say("plug the knob in first".into());
+        say("wait for the knob to connect".into(), false);
     }
 }
 
@@ -534,11 +545,19 @@ fn wire_popup(p: &Popup, ui: &AppWindow) {
     p.on_screen_moved(|v| companion::set_monitor(v.round().clamp(0.0, 100.0) as u8));
 
     ui.on_update_firmware(|| {
-        thread::spawn(update_firmware);
+        let ui = app().ui.unwrap();
+        if ui.get_knob_up() && !ui.get_fw_busy() {
+            ui.set_fw_busy(true);
+            thread::spawn(update_firmware);
+        }
     });
 
     ui.on_provision(|ssid, pass| {
         let ui = app().ui.unwrap();
+        if ui.get_fw_busy() {
+            ui.set_provision_result("wait for the firmware update to finish".into());
+            return;
+        }
         let st = settings();
         let msg = if ssid.trim().is_empty() {
             "enter the wi-fi name"
@@ -552,6 +571,10 @@ fn wire_popup(p: &Popup, ui: &AppWindow) {
         ui.set_provision_result(msg.into());
     });
     ui.on_weather_location(|lat, lon| {
+        if app().ui.unwrap().get_fw_busy() {
+            app().ui.unwrap().set_weather_result("wait for the firmware update to finish".into());
+            return;
+        }
         let coordinates = lat.trim().parse::<f64>().ok().zip(lon.trim().parse::<f64>().ok());
         let msg = match coordinates {
             Some((lat, lon)) if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) => {
@@ -1196,6 +1219,7 @@ fn main() {
         if at_login { " (at sign-in)" } else { "" },
         args.join(" ")
     ));
+    log(&format!("logging to {}", winutil::log_file().display()));
 
     if !winutil::single_instance(|| {
         log("second launch, showing window");

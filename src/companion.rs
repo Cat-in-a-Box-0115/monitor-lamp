@@ -11,7 +11,6 @@ use detent::apps::{self, AppRule};
 use detent::link::{nothing_playing, Snapshot};
 use detent::lyrics::{self, Found, TrackKey, Tracker};
 use detent::protocol::Msg;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -34,10 +33,26 @@ struct Companion {
     snap: Arc<Mutex<Snapshot>>,
     tx: Sender<Out>,
     playing: Mutex<Playing>,
-    connected: AtomicBool,
+    connection: Arc<Mutex<Connection>>,
     audio: Sender<Cmd>,
     display: Sender<u8>,
     focus: Mutex<Focus>,
+}
+
+#[derive(Default)]
+struct Connection {
+    up: bool,
+    generation: u64,
+}
+
+impl Connection {
+    fn admit_update(&mut self, generation: u64) -> bool {
+        if !self.up || self.generation != generation {
+            return false;
+        }
+        self.up = false;
+        true
+    }
 }
 
 /// Per-app knob modes, from settings
@@ -168,7 +183,7 @@ fn ticker() {
             if tick % 10 == 0 {
                 let st = sampler.sample();
                 co.snap.lock().unwrap().stats = Some(st.clone());
-                if co.connected.load(Ordering::Relaxed) {
+                if co.connection.lock().unwrap().up {
                     send(st);
                 }
             }
@@ -210,7 +225,7 @@ fn turn(knob_mode: u8, steps: i8) {
 
 /// Handles what the knob asks the PC to do; everything else goes to the app's handler
 fn from_knob(m: Msg, rest: &(dyn Fn(Msg) + Send)) {
-    let Some(co) = C.get() else { return };
+    let Some(co) = C.get() else { return rest(m) };
     match m {
         Msg::SetAppVolume { id, vol, muted } => {
             let _ = co.audio.send(Cmd::App { id, vol, muted });
@@ -238,13 +253,13 @@ pub fn start(
     show_monitor: impl Fn(Option<u8>) + Send + 'static,
 ) {
     let snap = Arc::new(Mutex::new(Snapshot { time: Some(time_msg()), ..Default::default() }));
+    let connection = Arc::new(Mutex::new(Connection::default()));
+    let link_connection = connection.clone();
     let tx = knob::start(
         snap.clone(),
         move |m| from_knob(m, &on_knob),
-        move |up| {
-            if let Some(co) = C.get() {
-                co.connected.store(up, Ordering::Relaxed);
-            }
+        move |up, generation| {
+            *link_connection.lock().unwrap() = Connection { up, generation };
             on_conn(up);
         },
     );
@@ -285,7 +300,7 @@ pub fn start(
         snap,
         tx,
         playing: Mutex::new(Playing { media: None, lyrics: Tracker::default() }),
-        connected: AtomicBool::new(false),
+        connection,
         audio,
         display,
         focus: Mutex::new(Focus { pid: 0, mode: 0, label: String::new() }),
@@ -294,26 +309,30 @@ pub fn start(
     ticker();
 }
 
-pub fn connected() -> bool {
-    C.get().is_some_and(|co| co.connected.load(Ordering::Relaxed))
+/// Identifies the verified session when the picker opens; a reconnect invalidates it.
+pub fn update_target() -> Option<u64> {
+    let state = C.get()?.connection.lock().unwrap();
+    state.up.then_some(state.generation)
 }
 
 /// Sends Wi-Fi and lamp details to the knob ("Set up knob"). The password isn't kept anywhere.
 pub fn provision(ssid: String, pass: String, lamp_ip: String, lamp_token: String) -> bool {
-    if !connected() {
+    let Some(co) = C.get() else { return false };
+    let state = co.connection.lock().unwrap();
+    if !state.up {
         return false;
     }
-    log(&format!("knob: sending set-up (Wi-Fi \"{ssid}\", lamp {lamp_ip})"));
-    send(Msg::Provision { ssid, pass, lamp_ip, lamp_token });
-    true
+    log("knob: sending set-up details");
+    co.tx.send(Out::Msg(Msg::Provision { ssid, pass, lamp_ip, lamp_token })).is_ok()
 }
 
 pub fn set_weather_location(lat: f64, lon: f64) -> bool {
-    if !connected() {
+    let Some(co) = C.get() else { return false };
+    let state = co.connection.lock().unwrap();
+    if !state.up {
         return false;
     }
-    send(Msg::WeatherLocation { lat: format!("{lat:.6}"), lon: format!("{lon:.6}") });
-    true
+    co.tx.send(Out::Msg(Msg::WeatherLocation { lat: format!("{lat:.6}"), lon: format!("{lon:.6}") })).is_ok()
 }
 
 /// The per-app knob modes (from settings); the program in front is checked again
@@ -332,10 +351,35 @@ pub fn set_monitor(pct: u8) {
 }
 
 /// Sends a firmware image to the knob; false when no knob is connected. `report` follows the update.
-pub fn update_firmware(image: Vec<u8>, version: String, report: impl Fn(FwEvent) + Send + 'static) -> bool {
-    if !connected() {
+pub fn update_firmware(image: Vec<u8>, version: String, generation: u64, report: impl Fn(FwEvent) + Send + 'static) -> bool {
+    let Some(co) = C.get() else { return false };
+    let mut state = co.connection.lock().unwrap();
+    if !state.admit_update(generation) {
         return false;
     }
-    let _ = c().tx.send(Out::Firmware { image, version, report: Box::new(report) });
-    true
+    co.tx.send(Out::Firmware { image, version, generation, report: Box::new(report) }).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn firmware_admission_rejects_device_changes_and_closes_control_admission() {
+        let mut state = Connection { up: true, generation: 2 };
+        assert!(!state.admit_update(1));
+        assert!(state.up);
+        assert!(state.admit_update(2));
+        assert!(!state.up);
+        assert!(!state.admit_update(2));
+    }
+
+    #[test]
+    fn hello_reaches_the_app_before_companion_initialization() {
+        assert!(C.get().is_none());
+        let received = Mutex::new(None);
+        let hello = Msg::Hello { proto: 2, caps: 0, version: "test".into() };
+        from_knob(hello.clone(), &|m| *received.lock().unwrap() = Some(m));
+        assert_eq!(*received.lock().unwrap(), Some(hello));
+    }
 }

@@ -58,7 +58,8 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
   - Both sides send HELLO.
   - The app then sends a full snapshot: TIME, NOW_PLAYING, the COVER (if there is one), LYRICS or LYRICS_NONE,
     PC_STATS, AUDIO_APPS, MIC, MONITOR, FOCUS and VOLUME (each once it is known).
-  - If the knob's HELLO has a different `proto`, Detent logs it and carries on; update the older side.
+  - Detent waits up to 5 s for the knob's HELLO before sending the snapshot or enabling firmware updates.
+    A different `proto` ends the session with a logged error; update the older side.
   - After a reconnect, the app sends everything again. When nothing is playing, the snapshot still includes an empty,
     stopped NOW_PLAYING so the knob clears an old song.
 - **COVER:**
@@ -104,15 +105,21 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
     (knob firmware decides).
 - **Firmware update** (Detent: "update firmware"):
   1. The app sends FW_BEGIN. The knob prepares its spare OTA slot (erasing can take a few seconds; the app waits up
-     to 20 s), then answers FW_STATUS ok with offset 0.
+     to 90 s in the preparing phase), then answers FW_STATUS ok with offset 0. New firmware may erase
+     progressively while writing instead. Detent logs the preparation and transfer phase timings.
   2. The app sends FW_DATA at the offset the knob asked for. The knob writes it and answers FW_STATUS ok with the
      next offset it wants. It may ask for the same offset again to get a chunk resent. The app gives up after 3 s
      without an answer, or after 3 answers in a row that make no progress.
   3. After the last chunk the app sends FW_END. The knob checks the size and the CRC-32 (IEEE, as in zlib and
      `esp_rom_crc32_le`), marks the new slot to boot, answers FW_STATUS done and reboots.
   4. FW_STATUS error (with `text`) at any point stops the update; the knob keeps running its old firmware.
-  - If FW_END gets no answer, the result is unknown: the knob may have rebooted into the new firmware before
-    answering. Detent says so instead of reporting a failure; the HELLO after the reconnect shows the version.
-  - The image is the app `.bin` from the ESP-IDF build. Detent checks that it is one (magic 0xE9 and an app
-    description) and shows its version before sending.
+  - FW_STATUS done confirms transfer, not the running version. Detent waits up to 60 s for a new session's
+    compatible HELLO to match the image version. If FW_END gets no answer, it performs the same confirmation.
+    An old version suggests rollback; no HELLO or an unexpected version remains unconfirmed. Reinstalling an
+    image with the same reported version also remains unconfirmed, because HELLO cannot identify that build.
+    Image versions longer than HELLO's 15-byte limit remain unconfirmed even if their prefix matches.
+  - The image is the app `.bin` from the ESP-IDF build. Detent checks its image/app-description headers,
+    project name `knob_v0`, ESP32-S31 target chip, nonempty version and 4 MiB slot limit before sending.
   - While an update runs, the app sends nothing else. After it, the knob reconnects and gets a new snapshot.
+    Wi-Fi and weather setup controls are unavailable until a fresh session is ready. The selected image is
+    tied to the verified session that opened the file picker; reconnecting or swapping knobs invalidates it.
