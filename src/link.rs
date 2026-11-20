@@ -19,6 +19,7 @@ pub struct Snapshot {
     pub mic: Option<Msg>,
     pub monitor: Option<Msg>,
     pub focus: Option<Msg>,
+    pub volume: Option<Msg>,
 }
 
 /// "Nothing playing", sent explicitly so the knob clears an old song
@@ -38,6 +39,7 @@ impl Default for Snapshot {
             mic: None,
             monitor: None,
             focus: None,
+            volume: None,
         }
     }
 }
@@ -55,7 +57,7 @@ impl<T: Read + Write> Session<T> {
     pub fn new(io: T, snap: &Snapshot) -> io::Result<Self> {
         let mut s = Session { io, dec: Decoder::new(), sent_art: None, pending: VecDeque::new() };
         s.send(&Msg::Hello { proto: PROTO_VER, version: env!("CARGO_PKG_VERSION").into(), caps: 0 })?;
-        for m in snap.time.iter().chain(snap.now.iter()) {
+        for m in snap.volume.iter().chain(snap.time.iter()).chain(snap.now.iter()) {
             s.send(m)?;
         }
         if let Some((id, w, h, px)) = &snap.cover {
@@ -275,6 +277,7 @@ mod tests {
             mic: Some(Msg::Mic { muted: Some(false) }),
             monitor: Some(Msg::Monitor { bright: Some(60) }),
             focus: Some(Msg::Focus { mode: 0, label: "Chrome".into() }),
+            volume: Some(Msg::Volume { value: Some(37), muted: false }),
         }
     }
 
@@ -283,16 +286,17 @@ mod tests {
         let s = Session::new(Pipe::default(), &snap()).unwrap();
         let got = sent(&s.io);
         assert!(matches!(got[0], Msg::Hello { proto: PROTO_VER, .. }));
-        assert!(matches!(got[1], Msg::Time { .. }));
-        assert!(matches!(got[2], Msg::NowPlaying { .. }));
-        assert!(matches!(got[3], Msg::Cover { art_id: 77, chunk: 0, chunks: 1, .. }));
-        assert!(matches!(got[4], Msg::Lyrics { line_id: 1, .. }));
-        assert!(matches!(got[5], Msg::PcStats { .. }));
-        assert!(matches!(got[6], Msg::AudioApps(_)));
-        assert!(matches!(got[7], Msg::Mic { .. }));
-        assert!(matches!(got[8], Msg::Monitor { .. }));
-        assert!(matches!(got[9], Msg::Focus { .. }));
-        assert_eq!(got.len(), 10);
+        assert_eq!(got[1], Msg::Volume { value: Some(37), muted: false });
+        assert!(matches!(got[2], Msg::Time { .. }));
+        assert!(matches!(got[3], Msg::NowPlaying { .. }));
+        assert!(matches!(got[4], Msg::Cover { art_id: 77, chunk: 0, chunks: 1, .. }));
+        assert!(matches!(got[5], Msg::Lyrics { line_id: 1, .. }));
+        assert!(matches!(got[6], Msg::PcStats { .. }));
+        assert!(matches!(got[7], Msg::AudioApps(_)));
+        assert!(matches!(got[8], Msg::Mic { .. }));
+        assert!(matches!(got[9], Msg::Monitor { .. }));
+        assert!(matches!(got[10], Msg::Focus { .. }));
+        assert_eq!(got.len(), 11);
 
         // An empty snapshot still tells the knob nothing is playing and there are no lyrics, so a knob
         // that kept an old song on screen across a reconnect clears it

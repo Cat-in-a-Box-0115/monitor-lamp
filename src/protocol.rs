@@ -90,6 +90,10 @@ pub enum Msg {
     Monitor { bright: Option<u8> },
     /// 0x18, the app in front and what a turn does there (MODE_*)
     Focus { mode: u8, label: String },
+    /// 0x19, default Windows playback volume. 0xff is unavailable.
+    Volume { value: Option<u8>, muted: bool },
+    /// 0x22, optional weather configuration independent of Wi-Fi credentials.
+    WeatherLocation { lat: String, lon: String },
     /// 0x32, knob -> app
     SetAppVolume { id: u32, vol: u8, muted: bool },
     /// 0x33, knob -> app
@@ -198,6 +202,16 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             w.str(label, MAX_APP);
             0x18
         }
+        Msg::Volume { value, muted } => {
+            w.u8(value.unwrap_or(0xff));
+            w.u8(u8::from(*muted));
+            0x19
+        }
+        Msg::WeatherLocation { lat, lon } => {
+            w.str(lat, 12);
+            w.str(lon, 12);
+            0x22
+        }
         Msg::SetAppVolume { id, vol, muted } => {
             w.u32(*id);
             w.u8(*vol);
@@ -288,6 +302,20 @@ fn decode(raw: &[u8]) -> Option<Msg> {
         0x16 => Msg::Mic { muted: match r.u8()? { 0xFF => None, b => Some(b != 0) } },
         0x17 => Msg::Monitor { bright: match r.u8()? { 0xFF => None, b => Some(b) } },
         0x18 => Msg::Focus { mode: r.u8()?, label: r.str()? },
+        0x22 => Msg::WeatherLocation { lat: r.str()?, lon: r.str()? },
+        0x19 => {
+            let value = match r.u8()? {
+                value @ 0..=100 => Some(value),
+                0xff => None,
+                _ => return None,
+            };
+            let muted = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            Msg::Volume { value, muted }
+        }
         0x32 => Msg::SetAppVolume { id: r.u32()?, vol: r.u8()?, muted: r.u8()? != 0 },
         0x33 => Msg::SetMic { muted: r.u8()? != 0 },
         0x34 => Msg::SetMonitor { bright: r.u8()? },
@@ -478,6 +506,9 @@ mod tests {
             Msg::Monitor { bright: Some(0) },
             Msg::Monitor { bright: None },
             Msg::Focus { mode: MODE_ZOOM, label: "Fusion 360".into() },
+            Msg::Volume { value: Some(37), muted: true },
+            Msg::Volume { value: None, muted: false },
+            Msg::WeatherLocation { lat: "43.800000".into(), lon: "-79.500000".into() },
             Msg::SetAppVolume { id: 7, vol: 55, muted: false },
             Msg::SetMic { muted: true },
             Msg::SetMonitor { bright: 70 },

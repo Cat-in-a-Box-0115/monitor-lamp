@@ -2,6 +2,7 @@
 //! Only the knob shows them; nothing here is stored in the repo.
 
 use crate::lrc::{self, Lrc};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -9,6 +10,53 @@ pub enum Found {
     Synced(Lrc),
     /// LRCLIB answered, but has no synced lyrics for this track (cached too)
     None,
+}
+
+/// Melodia's Windows AMLL cache names files by service ID. Match the song metadata
+/// inside the TTML because Windows media sessions carry the title and artist.
+pub fn melodia_cached(dir: &Path, key: &TrackKey) -> Option<Lrc> {
+    const MAX_SHEET: u64 = 512 * 1024;
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        if path.extension()?.to_str()? != "ttml" || !entry.file_type().ok()?.is_file() {
+            return None;
+        }
+        let mut text = String::new();
+        std::fs::File::open(path).ok()?.take(MAX_SHEET + 1).read_to_string(&mut text).ok()?;
+        (text.len() as u64 <= MAX_SHEET).then(|| parse_melodia(&text, key)).flatten()
+    })
+}
+
+fn parse_melodia(text: &str, key: &TrackKey) -> Option<Lrc> {
+    let doc = roxmltree::Document::parse(text).ok()?;
+    let matches_meta = |name, expected: &str| {
+        let expected = expected.trim().to_lowercase();
+        !expected.is_empty() && doc.descendants().any(|n| {
+            n.has_tag_name("meta") && n.attribute("key") == Some(name) &&
+                n.attribute("value").is_some_and(|v| v.trim().to_lowercase() == expected)
+        })
+    };
+    if !matches_meta("musicName", &key.title) || !matches_meta("artists", &key.artist) {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for p in doc.descendants().filter(|n| n.has_tag_name("p")) {
+        let Some(ms) = p.attribute("begin").and_then(lrc::stamp) else { continue };
+        let text: String = p.descendants().filter(|n| {
+            n.is_text() && !n.ancestors().take_while(|a| *a != p).any(|a| {
+                a.attributes().any(|attr| attr.name() == "role")
+            })
+        }).filter_map(|n| n.text()).collect();
+        let text = text.trim();
+        if !text.is_empty() {
+            lines.push((ms, text.to_owned()));
+        }
+    }
+    lines.sort_by_key(|l| l.0);
+    if key.dur_s != 0 && lines.last()?.0 / 1000 > key.dur_s.saturating_add(3) {
+        return None;
+    }
+    (!lines.is_empty()).then_some(Lrc { lines })
 }
 
 fn cache_file(dir: &Path, title: &str, artist: &str, dur_s: u32) -> PathBuf {
@@ -72,6 +120,20 @@ fn fetch(title: &str, artist: &str, dur_s: u32) -> Result<Option<String>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_melodia_original_lines_for_matching_track() {
+        let xml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:amll="urn:amll" xmlns:ttm="urn:ttm">
+          <head><metadata><amll:meta key="musicName" value="夜空"/>
+            <amll:meta key="artists" value="星のバンド"/></metadata></head>
+          <body><div><p begin="00:04.100"><span begin="00:04.100">星が</span><span>降る</span>
+          <span ttm:role="x-translation">Stars fall</span><span ttm:role="x-bg">(echo)</span></p></div></body>
+        </tt>"#;
+        let mut key = TrackKey { title: " 夜空 ".into(), artist: "星のバンド".into(), dur_s: 200 };
+        assert_eq!(parse_melodia(xml, &key).unwrap().lines, vec![(4100, "星が降る".into())]);
+        key.artist = "Another artist".into();
+        assert!(parse_melodia(xml, &key).is_none());
+    }
 
     #[test]
     fn cache_hit_skips_network_and_caches_none() {

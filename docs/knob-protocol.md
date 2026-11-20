@@ -37,8 +37,10 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
 | 0x16 | MIC | app → knob | `state u8`: 0 on, 1 muted, 0xFF no microphone |
 | 0x17 | MONITOR | app → knob | `bright opt8` (0–100); missing = no monitor takes brightness over DDC/CI |
 | 0x18 | FOCUS | app → knob | `mode u8, label str[23]`: the program in front. Modes: 0 volume, 1 scroll, 2 zoom, 3 sideways |
+| 0x19 | VOLUME | app → knob | `value opt8` (0–100), `mute u8` (0 or 1). Default Windows playback endpoint. |
 | 0x20 | PROVISION | app → knob | `ssid str[32], pass str[64], lamp_ip str[15], lamp_token str[32]` (token as 32 hex chars) |
 | 0x21 | TIME | app → knob | `unix u32, tz_min i16` (minutes east of UTC) |
+| 0x22 | WEATHER_LOCATION | app → knob | `latitude str[12], longitude str[12]` (decimal degrees, signed). |
 | 0x30 | LAMP_STATE | knob → app | `changed u8, power u8, bright u8 (1–100), ct u16 (K), bg_power u8, bg_rgb u32 (0xRRGGBB)`. `changed` bits: 1 power, 2 brightness, 4 warmth, 8 backlight power, 16 backlight colour |
 | 0x31 | LOG | knob → app | `text str[200]` |
 | 0x32 | SET_APP_VOLUME | knob → app | `id u32, vol u8, muted u8` |
@@ -55,7 +57,7 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
 - **On connect:**
   - Both sides send HELLO.
   - The app then sends a full snapshot: TIME, NOW_PLAYING, the COVER (if there is one), LYRICS or LYRICS_NONE,
-    PC_STATS, AUDIO_APPS, MIC, MONITOR and FOCUS (each once it is known).
+    PC_STATS, AUDIO_APPS, MIC, MONITOR, FOCUS and VOLUME (each once it is known).
   - If the knob's HELLO has a different `proto`, Detent logs it and carries on; update the older side.
   - After a reconnect, the app sends everything again. When nothing is playing, the snapshot still includes an empty,
     stopped NOW_PLAYING so the knob clears an old song.

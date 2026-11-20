@@ -75,9 +75,16 @@ fn key_of(m: &Option<Media>) -> Option<TrackKey> {
 fn fetch_lyrics(generation: u64, key: TrackKey) {
     thread::spawn(move || {
         let dir = detent::settings::dir().join("lyrics");
-        let found = match lyrics::get(&dir, &key.title, &key.artist, key.dur_s) {
+        let melodia = std::env::var_os("LOCALAPPDATA")
+            .map(|p| std::path::PathBuf::from(p).join("Melodia/cache/lyrics/amll"));
+        let local = || melodia.as_ref().and_then(|p| lyrics::melodia_cached(p, &key));
+        let result = local().map(Found::Synced).map_or_else(
+            || lyrics::get(&dir, &key.title, &key.artist, key.dur_s),
+            Ok,
+        );
+        let found = match result {
             Ok(Found::Synced(l)) => Ok(Some(l)),
-            Ok(Found::None) => Ok(None),
+            Ok(Found::None) => Ok(local()),
             Err(e) => {
                 log(&format!("lyrics: {e}"));
                 Err(())
@@ -254,6 +261,16 @@ pub fn start(
             let _ = tx.send(Out::Msg(apps));
             let _ = tx.send(Out::Msg(mic));
         }
+    }, {
+        let (snap, tx) = (snap.clone(), tx.clone());
+        move |volume| {
+            let m = Msg::Volume {
+                value: volume.map(|(value, _)| value),
+                muted: volume.is_some_and(|(_, muted)| muted),
+            };
+            snap.lock().unwrap().volume = Some(m.clone());
+            let _ = tx.send(Out::Msg(m));
+        }
     });
     let display = crate::display::start({
         let (snap, tx) = (snap.clone(), tx.clone());
@@ -288,6 +305,14 @@ pub fn provision(ssid: String, pass: String, lamp_ip: String, lamp_token: String
     }
     log(&format!("knob: sending set-up (Wi-Fi \"{ssid}\", lamp {lamp_ip})"));
     send(Msg::Provision { ssid, pass, lamp_ip, lamp_token });
+    true
+}
+
+pub fn set_weather_location(lat: f64, lon: f64) -> bool {
+    if !connected() {
+        return false;
+    }
+    send(Msg::WeatherLocation { lat: format!("{lat:.6}"), lon: format!("{lon:.6}") });
     true
 }
 

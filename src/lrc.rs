@@ -39,7 +39,7 @@ pub fn parse(text: &str) -> Option<Lrc> {
 }
 
 /// "mm:ss", "mm:ss.x", "mm:ss.xx" or "mm:ss.xxx" in ms
-fn stamp(tag: &str) -> Option<u32> {
+pub(crate) fn stamp(tag: &str) -> Option<u32> {
     let (m, s) = tag.split_once(':')?;
     let m: u32 = m.trim().parse().ok()?;
     let (sec, frac) = s.split_once('.').unwrap_or((s, ""));
@@ -48,7 +48,7 @@ fn stamp(tag: &str) -> Option<u32> {
         return None;
     }
     let frac_ms = if frac.is_empty() { 0 } else { frac.parse::<u32>().ok()? * 10u32.pow(3 - frac.len() as u32) };
-    Some(m * 60_000 + sec * 1000 + frac_ms)
+    m.checked_mul(60_000)?.checked_add(sec * 1000 + frac_ms)
 }
 
 impl Lrc {

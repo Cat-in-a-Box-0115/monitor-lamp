@@ -101,7 +101,6 @@ fn find_port() -> Option<String> {
 }
 
 fn serve<T: std::io::Read + std::io::Write>(io: T, snap: &Arc<Mutex<Snapshot>>, rx: &Receiver<Out>, on_msg: &(dyn Fn(Msg) + Send)) -> std::io::Result<()> {
-    drain(rx);
     let current = snap.lock().unwrap().clone();
     let mut s = Session::new(io, &current)?;
     loop {
@@ -142,6 +141,7 @@ pub fn start(
             match open_tcp(&addr) {
                 Ok(io) => {
                     crate::winutil::log(&format!("knob: connected over tcp to {addr} (test mode)"));
+                    drain(&rx);
                     on_conn(true);
                     let r = serve(io, &snap, &rx, &on_msg);
                     crate::winutil::log(&format!("knob: disconnected ({})", r.err().map(|e| e.to_string()).unwrap_or_default()));
@@ -155,6 +155,7 @@ pub fn start(
                     // TinyUSB's CDC only sends once the host raises DTR
                     let _ = port.write_data_terminal_ready(true);
                     crate::winutil::log(&format!("knob: connected on {name}"));
+                    drain(&rx);
                     on_conn(true);
                     let r = serve(Port(port), &snap, &rx, &on_msg);
                     crate::winutil::log(&format!("knob: disconnected ({})", r.err().map(|e| e.to_string()).unwrap_or_default()));

@@ -1070,6 +1070,7 @@ dependencies = [
  "md-5",
  "png 0.17.16",
  "raw-window-handle",
+ "roxmltree",
  "serde",
  "serde_json",
  "serialport",

@@ -5,7 +5,7 @@ use detent::apps::{self, Session};
 use detent::protocol::AudioApp;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{Interface, GUID, HRESULT};
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
@@ -58,6 +58,13 @@ unsafe fn mic(en: &IMMDeviceEnumerator) -> Option<IAudioEndpointVolume> {
     en.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?.Activate(CLSCTX_ALL, None).ok()
 }
 
+unsafe fn master_volume(en: &IMMDeviceEnumerator) -> Option<(u8, bool)> {
+    let endpoint: IAudioEndpointVolume = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?.Activate(CLSCTX_ALL, None).ok()?;
+    let value = endpoint.GetMasterVolumeLevelScalar().ok()?;
+    let muted = endpoint.GetMute().ok()?.as_bool();
+    Some(((value.clamp(0.0, 1.0) * 100.0).round() as u8, muted))
+}
+
 unsafe fn read(en: &IMMDeviceEnumerator) -> Audio {
     let list: Vec<Session> = sessions(en)
         .unwrap_or_default()
@@ -92,7 +99,10 @@ unsafe fn apply(en: &IMMDeviceEnumerator, cmd: Cmd) {
 }
 
 /// Starts the audio thread. `on_change` gets the apps and mic state at start and whenever they change.
-pub fn start(on_change: impl Fn(Audio) + Send + 'static) -> Sender<Cmd> {
+pub fn start(
+    on_change: impl Fn(Audio) + Send + 'static,
+    on_volume: impl Fn(Option<(u8, bool)>) + Send + 'static,
+) -> Sender<Cmd> {
     let (tx, rx) = mpsc::channel::<Cmd>();
     thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -104,22 +114,35 @@ pub fn start(on_change: impl Fn(Audio) + Send + 'static) -> Sender<Cmd> {
             }
         };
         let mut last: Option<Audio> = None;
+        let mut last_volume = None;
+        let mut next_mixer_read = Instant::now();
+        let mut mixer_dirty = true;
         loop {
-            match rx.recv_timeout(Duration::from_millis(500)) {
+            let volume = master_volume(&en);
+            if last_volume != Some(volume) {
+                last_volume = Some(volume);
+                on_volume(volume);
+            }
+            if mixer_dirty || Instant::now() >= next_mixer_read {
+                let now = read(&en);
+                if last.as_ref() != Some(&now) {
+                    last = Some(now.clone());
+                    on_change(now);
+                }
+                mixer_dirty = false;
+                next_mixer_read = Instant::now() + Duration::from_millis(500);
+            }
+            match rx.recv_timeout(Duration::from_millis(125)) {
                 Ok(cmd) => {
                     apply(&en, cmd);
                     // A turn sends many changes: apply them all before reading back
                     while let Ok(cmd) = rx.try_recv() {
                         apply(&en, cmd);
                     }
+                    mixer_dirty = true;
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
-            }
-            let now = read(&en);
-            if last.as_ref() != Some(&now) {
-                last = Some(now.clone());
-                on_change(now);
             }
         }
     });

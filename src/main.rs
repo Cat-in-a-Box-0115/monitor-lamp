@@ -333,7 +333,15 @@ fn on_knob(m: detent::protocol::Msg) {
             }
             ui_do(move |ui| ui.set_knob_text(format!("connected over usb · firmware {version}").into()));
         }
-        Msg::Log(text) => log(&format!("knob says: {text}")),
+        Msg::Log(text) => {
+            log(&format!("knob says: {text}"));
+            match text.as_str() {
+                "Weather location saved" | "Weather location save failed" | "Invalid weather coordinates" => {
+                    ui_do(move |ui| ui.set_weather_result(text.into()));
+                }
+                _ => {}
+            }
+        }
         _ => {}
     }
 }
@@ -542,6 +550,20 @@ fn wire_popup(p: &Popup, ui: &AppWindow) {
             "plug the knob in first"
         };
         ui.set_provision_result(msg.into());
+    });
+    ui.on_weather_location(|lat, lon| {
+        let coordinates = lat.trim().parse::<f64>().ok().zip(lon.trim().parse::<f64>().ok());
+        let msg = match coordinates {
+            Some((lat, lon)) if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) => {
+                if companion::set_weather_location(lat, lon) {
+                    "waiting for the knob to save the location"
+                } else {
+                    "plug the knob in first"
+                }
+            }
+            _ => "enter latitude and longitude in decimal degrees",
+        };
+        app().ui.unwrap().set_weather_result(msg.into());
     });
 }
 

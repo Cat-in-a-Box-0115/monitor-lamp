@@ -587,6 +587,7 @@ export component AppWindow inherits Window {
     in property <string> knob-text: "not connected";
     in property <bool> knob-up;
     in-out property <string> provision-result;
+    in property <string> weather-result;
     in property <string> fw-result;
     in property <string> modes-text;
 
@@ -610,6 +611,7 @@ export component AppWindow inherits Window {
     callback open-log();
     callback settings-opened();
     callback provision(string, string); // Wi-Fi name, password
+    callback weather-location(string, string);
     callback update-firmware();
 
     if root.view == 0: main-scroll := ScrollView {
@@ -997,6 +999,21 @@ export component AppWindow inherits Window {
                     }
                 }
                 Muted { text: root.provision-result; font-size: 11px; wrap: word-wrap; horizontal-stretch: 1; }
+            }
+            Rectangle { height: 12px; }
+            HorizontalLayout {
+                spacing: 16px;
+                weather-lat := Field { label: "weather latitude"; }
+                weather-lon := Field { label: "weather longitude"; }
+            }
+            Rectangle { height: 12px; }
+            HorizontalLayout {
+                spacing: 12px;
+                Button {
+                    text: "set weather location";
+                    clicked => { root.weather-location(weather-lat.text, weather-lon.text); }
+                }
+                Muted { text: root.weather-result; font-size: 11px; wrap: word-wrap; horizontal-stretch: 1; }
             }
             Rectangle { height: 12px; }
             HorizontalLayout {
