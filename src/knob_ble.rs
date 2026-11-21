@@ -16,7 +16,7 @@ use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattWriteOption,
 };
 use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothConnectionStatus, BluetoothLEDevice};
-use windows::Devices::Enumeration::DeviceInformation;
+use windows::Devices::Enumeration::{DeviceInformation, DeviceInformationKind};
 use windows::Foundation::{AsyncStatus, EventRegistrationToken, IAsyncOperation, TypedEventHandler};
 use windows::Storage::Streams::{DataReader, DataWriter};
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
@@ -115,7 +115,12 @@ impl GattPort {
         let apartment = Apartment::enter()?;
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true).map_err(win_error)?;
-        let devices = complete(DeviceInformation::FindAllAsyncAqsFilter(&selector).map_err(win_error)?, deadline)?;
+        let devices = complete(
+            DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
+                &selector, None, DeviceInformationKind::AssociationEndpoint,
+            ).map_err(win_error)?,
+            deadline,
+        )?;
         let mut matches = Vec::new();
         for item in devices {
             let id = item.Id().map_err(win_error)?;
@@ -133,8 +138,10 @@ impl GattPort {
             _ => return Err(io::Error::new(ErrorKind::InvalidInput, "set DETENT_KNOB_BLE_ID to the exact paired Windows device ID")),
         };
         let device = complete(BluetoothLEDevice::FromIdAsync(id).map_err(win_error)?, deadline)?;
+        // Windows can reject an uncached service lookup on the paired knob.
+        // Characteristic discovery and the protocol handshake still use the live link.
         let found = complete(
-            device.GetGattServicesForUuidWithCacheModeAsync(SERVICE, BluetoothCacheMode::Uncached)
+            device.GetGattServicesForUuidWithCacheModeAsync(SERVICE, BluetoothCacheMode::Cached)
                 .map_err(win_error)?,
             deadline,
         )?;
