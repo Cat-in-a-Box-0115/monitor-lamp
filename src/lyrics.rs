@@ -163,7 +163,7 @@ mod tests {
         let generation = tracker.track(Some(key.clone()), now).fetch.unwrap();
         tracker.install(generation, Ok(Some(lyrics)), now);
         assert!(matches!(tracker.line(4100, false), Some(crate::protocol::Msg::Lyrics { cur, .. }) if cur == "星が降る"));
-        assert!(matches!(tracker.line(4100, true), Some(crate::protocol::Msg::Lyrics { cur, .. }) if cur == "星が降る\n星星落下"));
+        assert!(matches!(tracker.line(4100, true), Some(crate::protocol::Msg::LyricsTranslated { cur, translation, .. }) if cur == "星が降る" && translation == "星星落下"));
         assert!(tracker.line(4100, true).is_none());
         assert!(tracker.line(4100, false).is_some());
         key.artist = "Another artist".into();
@@ -300,16 +300,18 @@ impl Tracker {
             return None;
         }
         self.last_line = Some(id);
-        let cur = match translation {
-            Some(text) => {
-                // Reserve space for both lines inside the protocol's 95-byte current-line field.
-                let original = utf8_prefix(cur, 60.max(94usize.saturating_sub(text.len())).min(94));
-                format!("{original}\n{}", utf8_prefix(text, 94 - original.len()))
-            }
-            None => cur.into(),
-        };
-        Some(crate::protocol::Msg::Lyrics { line_id: id, prev: prev.into(), cur, next: next.into() })
+        Some(match translation {
+            Some(text) => crate::protocol::Msg::LyricsTranslated {
+                line_id: id, prev: prev.into(), cur: cur.into(), next: next.into(), translation: text.into()
+            },
+            None => crate::protocol::Msg::Lyrics { line_id: id, prev: prev.into(), cur: cur.into(), next: next.into() },
+        })
     }
+}
+
+pub(crate) fn legacy_translation(cur: &str, translation: &str) -> String {
+    let original = utf8_prefix(cur, 60.max(94usize.saturating_sub(translation.len())).min(94));
+    format!("{original}\n{}", utf8_prefix(translation, 94 - original.len()))
 }
 
 fn utf8_prefix(text: &str, limit: usize) -> &str {

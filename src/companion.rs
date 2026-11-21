@@ -10,7 +10,10 @@ use crate::winutil::log;
 use detent::apps::{self, AppRule};
 use detent::link::{nothing_playing, Snapshot};
 use detent::lyrics::{self, Found, TrackKey, Tracker};
-use detent::protocol::Msg;
+use detent::protocol::{
+    Msg, DIAL_AUTO, DIAL_BRUSH_UNDO, DIAL_SCROLL, DIAL_VOLUME, DIAL_ZOOM,
+    MAX_APP, MODE_BRUSH_UNDO, MODE_SCROLL, MODE_VOLUME, MODE_ZOOM,
+};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -23,10 +26,31 @@ struct Playing {
 }
 
 /// The program in front and the FOCUS it gave
+#[derive(Default)]
 struct Focus {
-    pid: u32,
+    foreground: Option<crate::focus::Foreground>,
+    id: u32,
+    exe: String,
     mode: u8,
     label: String,
+    selection: u8,
+    app: String,
+}
+
+impl Focus {
+    fn accepts_choice(&self, mode: u8, app: &str, id: u32,
+                      current: Option<crate::focus::Foreground>) -> bool {
+        mode <= DIAL_BRUSH_UNDO && id != 0 && id == self.id && self.app == app
+            && !app.is_empty() && !self.exe.is_empty() && current.is_some() && self.foreground == current
+    }
+
+    fn turn_target(&self, mode: u8, focus_id: Option<u32>) -> Option<crate::focus::Foreground> {
+        if mode != self.mode || focus_id.is_some_and(|id| id == 0 || id != self.id)
+            || (mode == MODE_BRUSH_UNDO && focus_id.is_none()) {
+            return None;
+        }
+        self.foreground
+    }
 }
 
 struct Companion {
@@ -112,15 +136,13 @@ fn fetch_lyrics(generation: u64, key: TrackKey) {
 
 /// Asks the tracker whether lyrics need clearing or fetching for what's playing now
 fn check_lyrics() {
-    let co = c();
-    let (change, key) = {
-        let mut p = co.playing.lock().unwrap();
-        let key = key_of(&p.media);
-        (p.lyrics.track(key.clone(), Instant::now()), key)
-    };
+    let mut playing = c().playing.lock().unwrap();
+    let key = key_of(&playing.media);
+    let change = playing.lyrics.track(key.clone(), Instant::now());
     if change.new_track {
         set_lyrics(Msg::LyricsNone);
     }
+    drop(playing);
     if let (Some(g), Some(k)) = (change.fetch, key) {
         fetch_lyrics(g, k);
     }
@@ -128,22 +150,49 @@ fn check_lyrics() {
 
 fn on_media(m: Option<Media>, show: &(dyn Fn(Option<Media>) + Send + Sync)) {
     let co = c();
-    co.playing.lock().unwrap().media = m.clone();
+    let mut playing = co.playing.lock().unwrap();
+    playing.media = m.clone();
+    let key = key_of(&playing.media);
+    let lyrics = playing.lyrics.track(key.clone(), Instant::now());
+    let source = Msg::MediaSource {
+        name: m.as_ref().map(|m| m.source.clone()).unwrap_or_default(),
+        can_seek: m.as_ref().is_some_and(|m| m.can_seek && m.dur_ms != 0),
+        accent: m.as_ref().map_or(0xe0a126, |m| m.accent),
+        track_id: m.as_ref().map_or(0, |m| m.track_id),
+    };
     {
         let mut s = co.snap.lock().unwrap();
         s.now = Some(m.as_ref().map(now_playing).unwrap_or_else(nothing_playing));
+        if lyrics.new_track {
+            s.lyrics = Msg::LyricsNone;
+        }
+        s.media_source = Some(source.clone());
+        s.media_background = m.as_ref().and_then(|m| Some((m.art_id, m.background.clone()?)));
         s.cover = m.as_ref().and_then(|m| Some((m.art_id, ART_KNOB as u16, ART_KNOB as u16, m.art_rgb565.clone()?)));
     }
     match &m {
         Some(m) => {
             send(now_playing(m));
+            send(source);
             if let Some(px) = &m.art_rgb565 {
                 let _ = co.tx.send(Out::Cover(m.art_id, ART_KNOB as u16, ART_KNOB as u16, px.clone()));
             }
+            if let Some(px) = &m.background {
+                let _ = co.tx.send(Out::Background(m.art_id, px.clone()));
+            }
         }
-        None => send(nothing_playing()),
+        None => {
+            send(nothing_playing());
+            send(source);
+        }
     }
-    check_lyrics();
+    if lyrics.new_track {
+        send(Msg::LyricsNone);
+    }
+    drop(playing);
+    if let (Some(g), Some(k)) = (lyrics.fetch, key) {
+        fetch_lyrics(g, k);
+    }
     show(m);
 }
 
@@ -159,23 +208,20 @@ fn ticker() {
             tick += 1;
             let co = c();
             let translations = crate::app().settings.lock().unwrap().lyric_translations;
-            let (media, line) = {
+            {
                 let mut p = co.playing.lock().unwrap();
                 let line = p.media.as_ref().map(|m| m.pos_now()).and_then(|pos| p.lyrics.line(pos, translations));
-                (p.media.clone(), line)
-            };
-            if let Some(l) = line {
-                set_lyrics(l);
-            }
-            check_focus();
-            if let Some(m) = &media {
-                if m.playing && last_np.elapsed() >= Duration::from_secs(5) {
+                if let Some(l) = line {
+                    set_lyrics(l);
+                }
+                if let Some(m) = p.media.as_ref().filter(|m| m.playing && last_np.elapsed() >= Duration::from_secs(5)) {
                     last_np = Instant::now();
                     let np = now_playing(m);
                     co.snap.lock().unwrap().now = Some(np.clone());
                     send(np);
                 }
             }
+            check_focus();
             if tick % 5 == 0 {
                 co.snap.lock().unwrap().time = Some(time_msg());
                 // retries a failed lyrics lookup once it's due
@@ -194,33 +240,94 @@ fn ticker() {
 
 /// Tells the knob when the program in front changes, and what a turn does there
 fn check_focus() {
+    refresh_focus(false);
+}
+
+fn refresh_focus(force: bool) {
     let co = c();
-    let pid = crate::focus::foreground_pid();
-    if pid == 0 || pid == co.focus.lock().unwrap().pid {
+    let mut f = co.focus.lock().unwrap();
+    let foreground = crate::focus::foreground();
+    let changed = f.foreground != foreground;
+    if !force && !changed && (foreground.is_none() || !f.exe.is_empty()) { return; }
+    let exe = foreground.and_then(|target| crate::winutil::exe_of(target.pid)).unwrap_or_default();
+    let (base_mode, label) = apps::focus_for(&exe, &RULES.lock().unwrap());
+    let selection = if exe.is_empty() { DIAL_AUTO } else {
+        crate::settings().dial_modes.get(&exe.to_lowercase()).copied()
+            .filter(|mode| *mode <= DIAL_BRUSH_UNDO).unwrap_or(DIAL_AUTO)
+    };
+    let mode = effective_mode(selection, base_mode);
+    let app = dial_label(apps::display_name(&exe));
+    if changed || f.exe != exe || f.id == 0 {
+        f.id = f.id.wrapping_add(1).max(1);
+    }
+    if !force && !changed && f.exe == exe && f.mode == mode && f.label == label
+        && f.selection == selection && f.app == app {
         return;
     }
-    let exe = crate::winutil::exe_of(pid).unwrap_or_default();
-    let (mode, label) = apps::focus_for(&exe, &RULES.lock().unwrap());
-    let mut f = co.focus.lock().unwrap();
-    f.pid = pid;
-    if (mode, &label) != (f.mode, &f.label) {
-        f.mode = mode;
-        f.label = label.clone();
-        let m = Msg::Focus { mode, label };
-        co.snap.lock().unwrap().focus = Some(m.clone());
-        send(m);
+    let focus = Msg::Focus { mode, label: label.clone() };
+    let dial_mode = Msg::DialMode { mode: selection, app: app.clone(), focus_id: f.id };
+    f.foreground = foreground;
+    f.exe = exe;
+    f.mode = mode;
+    f.label = label;
+    f.selection = selection;
+    f.app = app;
+    {
+        let mut s = co.snap.lock().unwrap();
+        s.focus = Some(focus.clone());
+        s.dial_mode = Some(dial_mode.clone());
+    }
+    // FOCUS arrives first; a turn with the new mode but the old identity is rejected.
+    send(focus);
+    send(dial_mode);
+}
+
+fn effective_mode(selection: u8, default: u8) -> u8 {
+    match selection {
+        DIAL_VOLUME => MODE_VOLUME,
+        DIAL_SCROLL => MODE_SCROLL,
+        DIAL_ZOOM => MODE_ZOOM,
+        DIAL_BRUSH_UNDO => MODE_BRUSH_UNDO,
+        _ => default,
     }
 }
 
-/// A knob turn in an app mode becomes wheel input in the program in front. A turn made in another mode than
-/// the one in front now (sent before the knob heard about the switch) is dropped.
-fn turn(knob_mode: u8, steps: i8) {
-    let mode = c().focus.lock().unwrap().mode;
-    if knob_mode != mode {
-        return;
+fn dial_label(mut name: String) -> String {
+    let mut end = name.len().min(MAX_APP);
+    while !name.is_char_boundary(end) { end -= 1; }
+    name.truncate(end);
+    name
+}
+
+fn update_dial_preference(settings: &mut detent::settings::Settings, exe: &str, mode: u8) {
+    let key = exe.to_lowercase();
+    if mode == DIAL_AUTO {
+        settings.dial_modes.remove(&key);
+    } else if mode <= DIAL_BRUSH_UNDO {
+        settings.dial_modes.insert(key, mode);
     }
-    if let Some(w) = apps::wheel_for(mode, steps) {
-        crate::focus::inject(&w);
+}
+
+fn set_dial_mode(mode: u8, app: &str, focus_id: u32) {
+    let co = c();
+    {
+        let f = co.focus.lock().unwrap();
+        if !f.accepts_choice(mode, app, focus_id, crate::focus::foreground()) {
+            return;
+        }
+        crate::update_settings(true, |s| update_dial_preference(s, &f.exe, mode));
+    }
+    refresh_focus(true);
+}
+
+/// Applies a turn only when it matches the advertised mode and foreground window.
+fn turn(knob_mode: u8, steps: i8, focus_id: Option<u32>) {
+    let f = c().focus.lock().unwrap();
+    let Some(target) = f.turn_target(knob_mode, focus_id) else { return };
+    if f.mode == MODE_BRUSH_UNDO {
+        crate::focus::inject_history(target, steps);
+    } else if let Some(w) = apps::wheel_for(f.mode, steps) {
+        crate::focus::inject(target, &w);
     }
 }
 
@@ -238,7 +345,16 @@ fn from_knob(m: Msg, rest: &(dyn Fn(Msg) + Send)) {
         Msg::SetMonitor { bright } => {
             let _ = co.display.send(bright.min(100));
         }
-        Msg::Turn { mode, steps } => turn(mode, steps),
+        Msg::Turn { mode, steps } => turn(mode, steps, None),
+        Msg::ScopedTurn { mode, steps, focus_id } => turn(mode, steps, Some(focus_id)),
+        Msg::SetDialMode { mode, app, focus_id } => set_dial_mode(mode, &app, focus_id),
+        Msg::Seek { position_ms, track_id } => media::seek(position_ms, track_id),
+        Msg::MediaControl { action, track_id } => match action {
+            0 => media::key_for(media::MediaKey::PlayPause, Some(track_id)),
+            1 => media::key_for(media::MediaKey::Next, Some(track_id)),
+            2 => media::key_for(media::MediaKey::Prev, Some(track_id)),
+            _ => {}
+        },
         m => rest(m),
     }
 }
@@ -304,7 +420,7 @@ pub fn start(
         connection,
         audio,
         display,
-        focus: Mutex::new(Focus { pid: 0, mode: 0, label: String::new() }),
+        focus: Mutex::new(Focus::default()),
     });
     media::start(move |m| on_media(m, &show_media));
     ticker();
@@ -339,9 +455,7 @@ pub fn set_weather_location(lat: f64, lon: f64) -> bool {
 /// The per-app knob modes (from settings); the program in front is checked again
 pub fn set_rules(rules: Vec<AppRule>) {
     *RULES.lock().unwrap() = rules;
-    if let Some(co) = C.get() {
-        co.focus.lock().unwrap().pid = 0;
-    }
+    if C.get().is_some() { refresh_focus(true); }
 }
 
 /// Monitor brightness from the popup
@@ -382,5 +496,39 @@ mod tests {
         let hello = Msg::Hello { proto: 2, caps: 0, version: "test".into() };
         from_knob(hello.clone(), &|m| *received.lock().unwrap() = Some(m));
         assert_eq!(*received.lock().unwrap(), Some(hello));
+    }
+
+    #[test]
+    fn dial_override_is_executable_specific_and_auto_restores_the_rule() {
+        let mut settings = detent::settings::Settings::default();
+        let exe = r"C:\Apps\Plot.exe";
+        update_dial_preference(&mut settings, exe, DIAL_VOLUME);
+        let profile = settings.dial_modes[&exe.to_lowercase()];
+        assert_eq!(effective_mode(profile, MODE_ZOOM), MODE_VOLUME);
+        assert!(!settings.dial_modes.contains_key(r"d:\apps\plot.exe"));
+        update_dial_preference(&mut settings, r"c:\APPS\plot.exe", DIAL_AUTO);
+        assert!(settings.dial_modes.is_empty());
+        assert_eq!(effective_mode(DIAL_AUTO, MODE_ZOOM), MODE_ZOOM);
+        update_dial_preference(&mut settings, exe, 200);
+        assert!(settings.dial_modes.is_empty());
+    }
+
+    #[test]
+    fn stale_dial_choices_and_history_turns_are_rejected() {
+        use crate::focus::Foreground;
+        let target = Foreground::test_window(55, 7);
+        let other = Foreground::test_window(56, 7);
+        let f = Focus { foreground: Some(target), id: 8, exe: "Plot.exe".into(),
+            mode: MODE_BRUSH_UNDO, app: "Plot".into(), ..Focus::default() };
+        assert!(f.accepts_choice(DIAL_AUTO, "Plot", 8, Some(target)));
+        assert!(!f.accepts_choice(DIAL_AUTO, "Plot", 7, Some(target)));
+        assert!(!f.accepts_choice(DIAL_AUTO, "Plot", 8, Some(other)));
+        assert!(!f.accepts_choice(DIAL_AUTO, "Other", 8, Some(target)));
+        assert!(!f.accepts_choice(DIAL_AUTO, "Plot", 8, None));
+        assert_eq!(f.turn_target(MODE_BRUSH_UNDO, None), None);
+        assert_eq!(f.turn_target(MODE_BRUSH_UNDO, Some(7)), None);
+        assert_eq!(f.turn_target(MODE_ZOOM, Some(8)), None);
+        assert_eq!(f.turn_target(MODE_BRUSH_UNDO, Some(8)), Some(target));
+        assert_eq!(dial_label("abcd測試測試測試測試".into()), "abcd測試測試測試");
     }
 }

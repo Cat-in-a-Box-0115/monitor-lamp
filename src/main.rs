@@ -397,7 +397,7 @@ fn show_media(_ui: &AppWindow, m: Option<media::Media>) {
     p.set_has_media(m.is_some());
     if let Some(m) = m {
         p.set_song(m.title.into());
-        p.set_artist(m.artist.into());
+        p.set_artist(if m.artist.is_empty() { m.source.into() } else { m.artist.into() });
         p.set_playing(m.playing);
         match &m.art_rgba {
             Some(px) => {
@@ -682,6 +682,8 @@ fn show_settings(ui: &AppWindow) {
         start_hidden: st.start_hidden,
         close_to_tray: st.close_to_tray,
         lyric_translations: st.lyric_translations,
+        show_browser_media: st.show_browser_media,
+        media_allow_list: st.media_allow_list.join(", ").into(),
         on_at_login: st.on_at_login,
         off_at_shutdown: st.off_at_shutdown,
         sleep_wake: st.sleep_wake,
@@ -992,6 +994,7 @@ fn wire_callbacks(ui: &AppWindow) {
             "startHidden" => s.start_hidden = v,
             "closeToTray" => s.close_to_tray = v,
             "lyricTranslations" => s.lyric_translations = v,
+            "showBrowserMedia" => s.show_browser_media = v,
             "onAtLogin" => s.on_at_login = v,
             "offAtShutdown" => s.off_at_shutdown = v,
             "sleepWake" => s.sleep_wake = v,
@@ -1042,6 +1045,14 @@ fn wire_callbacks(ui: &AppWindow) {
     let u = w.clone();
     ui.on_set_text(move |key, t| {
         let t = t.trim().to_string();
+        if key == "mediaAllowList" {
+            update_settings(true, |s| {
+                s.media_allow_list = t.split(',').map(str::trim).filter(|n| !n.is_empty())
+                    .take(32).map(str::to_owned).collect();
+            });
+            show_settings(&u.unwrap());
+            return;
+        }
         if circadian::to_minutes(&t).is_none() {
             return;
         }

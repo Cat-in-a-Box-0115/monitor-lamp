@@ -6,6 +6,8 @@
 pub const VID: u16 = 0x303A;
 pub const PID: u16 = 0x8D01;
 pub const PROTO_VER: u8 = 2;
+pub const CAP_MEDIA_EXT: u32 = 1 << 8;
+pub const CAP_DIAL_MODE: u32 = 1 << 9;
 
 /// LAMP_STATE `changed` bits: which values the knob just changed
 pub const CHANGED_POWER: u8 = 1;
@@ -42,6 +44,13 @@ pub const MODE_VOLUME: u8 = 0;
 pub const MODE_SCROLL: u8 = 1;
 pub const MODE_ZOOM: u8 = 2;
 pub const MODE_SIDEWAYS: u8 = 3;
+pub const MODE_BRUSH_UNDO: u8 = 4;
+
+pub const DIAL_AUTO: u8 = 0;
+pub const DIAL_VOLUME: u8 = 1;
+pub const DIAL_SCROLL: u8 = 2;
+pub const DIAL_ZOOM: u8 = 3;
+pub const DIAL_BRUSH_UNDO: u8 = 4;
 
 /// FW_STATUS states
 pub const FW_OK: u8 = 0;
@@ -92,6 +101,11 @@ pub enum Msg {
     Focus { mode: u8, label: String },
     /// 0x19, default Windows playback volume. 0xff is unavailable.
     Volume { value: Option<u8>, muted: bool },
+    /// 0x1a, optional display name for the selected Windows media source.
+    MediaSource { name: String, can_seek: bool, accent: u32, track_id: u32 },
+    MediaBackground { art_id: u32, w: u16, h: u16, chunk: u16, chunks: u16, data: Vec<u8> },
+    LyricsTranslated { line_id: u32, prev: String, cur: String, next: String, translation: String },
+    DialMode { mode: u8, app: String, focus_id: u32 },
     /// 0x22, optional weather configuration independent of Wi-Fi credentials.
     WeatherLocation { lat: String, lon: String },
     /// 0x32, knob -> app
@@ -102,6 +116,10 @@ pub enum Msg {
     SetMonitor { bright: u8 },
     /// 0x35, knob -> app: detents turned in an app mode (the knob's MODE_*, from the last FOCUS), positive = clockwise
     Turn { mode: u8, steps: i8 },
+    Seek { position_ms: u32, track_id: u32 },
+    MediaControl { action: u8, track_id: u32 },
+    SetDialMode { mode: u8, app: String, focus_id: u32 },
+    ScopedTurn { mode: u8, steps: i8, focus_id: u32 },
     /// 0x40
     FwBegin { size: u32, crc32: u32, version: String },
     /// 0x41
@@ -129,14 +147,22 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             w.str(artist, MAX_ARTIST);
             0x10
         }
-        Msg::Cover { art_id, w: cw, h, chunk, chunks, data } => {
+        Msg::MediaSource { name, can_seek, accent, track_id } => {
+            w.str(name, 23);
+            w.u8(*can_seek as u8);
+            w.u32(*accent);
+            w.u32(*track_id);
+            0x1a
+        }
+        Msg::Cover { art_id, w: cw, h, chunk, chunks, data }
+        | Msg::MediaBackground { art_id, w: cw, h, chunk, chunks, data } => {
             w.u32(*art_id);
             w.u16(*cw);
             w.u16(*h);
             w.u16(*chunk);
             w.u16(*chunks);
             w.0.extend_from_slice(&data[..data.len().min(COVER_CHUNK)]);
-            0x11
+            if matches!(m, Msg::Cover { .. }) { 0x11 } else { 0x1b }
         }
         Msg::Lyrics { line_id, prev, cur, next } => {
             w.u32(*line_id);
@@ -144,6 +170,14 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             w.str(cur, MAX_LYRIC_CUR);
             w.str(next, MAX_LYRIC);
             0x12
+        }
+        Msg::LyricsTranslated { line_id, prev, cur, next, translation } => {
+            w.u32(*line_id);
+            w.str(prev, MAX_LYRIC);
+            w.str(cur, MAX_LYRIC_CUR);
+            w.str(next, MAX_LYRIC);
+            w.str(translation, MAX_LYRIC_CUR);
+            0x1c
         }
         Msg::LyricsNone => 0x13,
         Msg::PcStats { cpu_pct, cpu_c, gpu_pct, gpu_c, ram_pct, host } => {
@@ -202,6 +236,12 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             w.str(label, MAX_APP);
             0x18
         }
+        Msg::DialMode { mode, app, focus_id } | Msg::SetDialMode { mode, app, focus_id } => {
+            w.u8(*mode);
+            w.str(app, MAX_APP);
+            w.u32(*focus_id);
+            if matches!(m, Msg::DialMode { .. }) { 0x1d } else { 0x38 }
+        }
         Msg::Volume { value, muted } => {
             w.u8(value.unwrap_or(0xff));
             w.u8(u8::from(*muted));
@@ -230,6 +270,14 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             w.u8(*mode);
             w.u8(*steps as u8);
             0x35
+        }
+        Msg::Seek { position_ms, track_id } => { w.u32(*position_ms); w.u32(*track_id); 0x36 }
+        Msg::MediaControl { action, track_id } => { w.u8(*action); w.u32(*track_id); 0x37 }
+        Msg::ScopedTurn { mode, steps, focus_id } => {
+            w.u8(*mode);
+            w.u8(*steps as u8);
+            w.u32(*focus_id);
+            0x39
         }
         Msg::FwBegin { size, crc32, version } => {
             w.u32(*size);
@@ -273,6 +321,9 @@ fn decode(raw: &[u8]) -> Option<Msg> {
     let m = match raw[0] {
         0x01 => Msg::Hello { proto: r.u8()?, caps: r.u32()?, version: r.str()? },
         0x10 => Msg::NowPlaying { playing: r.u8()? != 0, pos_ms: r.u32()?, dur_ms: r.u32()?, title: r.str()?, artist: r.str()? },
+        0x1a => Msg::MediaSource { name: r.str()?, can_seek: r.u8()? != 0, accent: r.u32()?, track_id: r.u32()? },
+        0x1b => Msg::MediaBackground { art_id: r.u32()?, w: r.u16()?, h: r.u16()?, chunk: r.u16()?, chunks: r.u16()?, data: r.rest() },
+        0x1c => Msg::LyricsTranslated { line_id: r.u32()?, prev: r.str()?, cur: r.str()?, next: r.str()?, translation: r.str()? },
         0x11 => Msg::Cover { art_id: r.u32()?, w: r.u16()?, h: r.u16()?, chunk: r.u16()?, chunks: r.u16()?, data: r.rest() },
         0x12 => Msg::Lyrics { line_id: r.u32()?, prev: r.str()?, cur: r.str()?, next: r.str()? },
         0x13 => Msg::LyricsNone,
@@ -302,6 +353,14 @@ fn decode(raw: &[u8]) -> Option<Msg> {
         0x16 => Msg::Mic { muted: match r.u8()? { 0xFF => None, b => Some(b != 0) } },
         0x17 => Msg::Monitor { bright: match r.u8()? { 0xFF => None, b => Some(b) } },
         0x18 => Msg::Focus { mode: r.u8()?, label: r.str()? },
+        0x1d | 0x38 => {
+            let mode = r.u8()?;
+            let app = r.str()?;
+            let focus_id = r.u32()?;
+            if mode > DIAL_BRUSH_UNDO || app.len() > MAX_APP { return None; }
+            if raw[0] == 0x1d { Msg::DialMode { mode, app, focus_id } }
+            else { Msg::SetDialMode { mode, app, focus_id } }
+        }
         0x22 => Msg::WeatherLocation { lat: r.str()?, lon: r.str()? },
         0x19 => {
             let value = match r.u8()? {
@@ -320,6 +379,17 @@ fn decode(raw: &[u8]) -> Option<Msg> {
         0x33 => Msg::SetMic { muted: r.u8()? != 0 },
         0x34 => Msg::SetMonitor { bright: r.u8()? },
         0x35 => Msg::Turn { mode: r.u8()?, steps: r.u8()? as i8 },
+        0x36 => Msg::Seek { position_ms: r.u32()?, track_id: r.u32()? },
+        0x37 => {
+            let action = r.u8()?;
+            if action > 2 { return None; }
+            Msg::MediaControl { action, track_id: r.u32()? }
+        }
+        0x39 => {
+            let mode = r.u8()?;
+            if mode > MODE_BRUSH_UNDO { return None; }
+            Msg::ScopedTurn { mode, steps: r.u8()? as i8, focus_id: r.u32()? }
+        }
         0x40 => Msg::FwBegin { size: r.u32()?, crc32: r.u32()?, version: r.str()? },
         0x41 => Msg::FwData { offset: r.u32()?, data: r.rest() },
         0x42 => Msg::FwEnd,
@@ -487,6 +557,7 @@ mod tests {
         vec![
             Msg::Hello { proto: 1, version: "3.0.0".into(), caps: 0b101 },
             Msg::NowPlaying { playing: true, pos_ms: 102_000, dur_ms: 238_000, title: "Night Ferry".into(), artist: "Mono Lake".into() },
+            Msg::MediaSource { name: "Melodia".into(), can_seek: true, accent: 0xe0a126, track_id: 12 },
             Msg::Cover { art_id: 0xDEADBEEF, w: 180, h: 180, chunk: 3, chunks: 64, data: vec![0, 1, 2, 0, 255, 0] },
             Msg::Lyrics { line_id: 7, prev: "the harbour lights".into(), cur: "fold into the water".into(), next: "".into() },
             Msg::LyricsNone,
@@ -506,6 +577,7 @@ mod tests {
             Msg::Monitor { bright: Some(0) },
             Msg::Monitor { bright: None },
             Msg::Focus { mode: MODE_ZOOM, label: "Fusion 360".into() },
+            Msg::DialMode { mode: DIAL_AUTO, app: "Fusion 360".into(), focus_id: 0x51208 },
             Msg::Volume { value: Some(37), muted: true },
             Msg::Volume { value: None, muted: false },
             Msg::WeatherLocation { lat: "43.800000".into(), lon: "-79.500000".into() },
@@ -513,6 +585,10 @@ mod tests {
             Msg::SetMic { muted: true },
             Msg::SetMonitor { bright: 70 },
             Msg::Turn { mode: MODE_SCROLL, steps: -3 },
+            Msg::SetDialMode { mode: DIAL_BRUSH_UNDO, app: "Fusion 360".into(), focus_id: 0x51208 },
+            Msg::ScopedTurn { mode: MODE_BRUSH_UNDO, steps: -2, focus_id: 0x51208 },
+            Msg::Seek { position_ms: 65_000, track_id: 12 },
+            Msg::MediaControl { action: 2, track_id: 12 },
             Msg::Turn { mode: MODE_ZOOM, steps: 127 },
             Msg::FwBegin { size: 1_400_000, crc32: 0xCBF4_3926, version: "0.4.1".into() },
             Msg::FwData { offset: 4096, data: vec![0xE9, 0, 1, 2, 0] },

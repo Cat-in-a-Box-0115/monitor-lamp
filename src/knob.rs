@@ -17,6 +17,7 @@ pub enum Out {
     Msg(Msg),
     /// (art_id, w, h, RGB565): sent only if the knob doesn't have this cover yet
     Cover(u32, u16, u16, Vec<u8>),
+    Background(u32, std::sync::Arc<[u8]>),
     /// A new knob firmware image and its version; `report` follows the update
     Firmware { image: Vec<u8>, version: String, generation: u64, report: Report },
 }
@@ -202,6 +203,7 @@ fn serve(
         match rx.recv_timeout(Duration::from_millis(40)) {
             Ok(Out::Msg(m)) => s.send(&m)?,
             Ok(Out::Cover(id, w, h, px)) => s.send_cover(id, w, h, &px)?,
+            Ok(Out::Background(id, px)) => s.send_background(id, &px, Some(on_msg))?,
             Ok(Out::Firmware { image, version, generation: requested, report }) => {
                 if requested != generation {
                     report(FwEvent::Failed("the knob connection changed; select the image again".into()));

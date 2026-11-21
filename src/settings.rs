@@ -2,6 +2,7 @@
 // Electron predecessor); the old file is copied across once by `migrate_from`.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -13,6 +14,9 @@ pub struct Settings {
     pub start_hidden: bool,
     pub close_to_tray: bool,
     pub lyric_translations: bool,
+    pub show_browser_media: bool,
+    /// Additional source app names or Windows media session IDs.
+    pub media_allow_list: Vec<String>,
     pub on_at_login: bool,
     pub backlight_with_main: bool,
     pub off_at_shutdown: bool,
@@ -27,6 +31,8 @@ pub struct Settings {
     pub circadian: Circadian,
     /// Programs where a knob turn scrolls or zooms instead of changing the volume
     pub app_modes: Vec<crate::apps::AppRule>,
+    /// Manual dial choices keyed by normalized executable path. Auto removes the override.
+    pub dial_modes: BTreeMap<String, u8>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -56,7 +62,9 @@ impl Default for Settings {
             open_at_login: true,
             start_hidden: true,
             close_to_tray: true,
-            lyric_translations: false,
+            lyric_translations: true,
+            show_browser_media: false,
+            media_allow_list: Vec::new(),
             on_at_login: true,
             backlight_with_main: true,
             off_at_shutdown: true,
@@ -68,6 +76,7 @@ impl Default for Settings {
             sync_smoothing: 3,
             circadian: Circadian::default(),
             app_modes: crate::apps::default_rules(),
+            dial_modes: BTreeMap::new(),
         }
     }
 }

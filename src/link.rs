@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 pub struct Snapshot {
     pub time: Option<Msg>,
     pub now: Option<Msg>,
+    pub media_source: Option<Msg>,
+    pub media_background: Option<(u32, std::sync::Arc<[u8]>)>,
     /// (art_id, w, h, RGB565)
     pub cover: Option<(u32, u16, u16, Vec<u8>)>,
     pub lyrics: Msg,
@@ -19,6 +21,7 @@ pub struct Snapshot {
     pub mic: Option<Msg>,
     pub monitor: Option<Msg>,
     pub focus: Option<Msg>,
+    pub dial_mode: Option<Msg>,
     pub volume: Option<Msg>,
 }
 
@@ -32,6 +35,8 @@ impl Default for Snapshot {
         Snapshot {
             time: None,
             now: Some(nothing_playing()),
+            media_source: None,
+            media_background: None,
             cover: None,
             lyrics: Msg::LyricsNone,
             stats: None,
@@ -39,6 +44,7 @@ impl Default for Snapshot {
             mic: None,
             monitor: None,
             focus: None,
+            dial_mode: None,
             volume: None,
         }
     }
@@ -48,6 +54,9 @@ pub struct Session<T: Read + Write> {
     io: T,
     dec: Decoder,
     sent_art: Option<u32>,
+    sent_background: Option<u32>,
+    track_id: u32,
+    peer_caps: u32,
     /// Messages read but not handed out yet (a firmware wait stops at FW_STATUS mid-batch)
     pending: VecDeque<Msg>,
 }
@@ -55,8 +64,9 @@ pub struct Session<T: Read + Write> {
 impl<T: Read + Write> Session<T> {
     /// Opens a session by sending only Detent's HELLO.
     pub fn new(io: T) -> io::Result<Self> {
-        let mut s = Session { io, dec: Decoder::new(), sent_art: None, pending: VecDeque::new() };
-        s.send(&Msg::Hello { proto: PROTO_VER, version: env!("CARGO_PKG_VERSION").into(), caps: 0 })?;
+        let mut s = Session { io, dec: Decoder::new(), sent_art: None, sent_background: None, track_id: 0, peer_caps: 0, pending: VecDeque::new() };
+        s.send(&Msg::Hello { proto: PROTO_VER, version: env!("CARGO_PKG_VERSION").into(),
+            caps: crate::protocol::CAP_MEDIA_EXT | crate::protocol::CAP_DIAL_MODE })?;
         Ok(s)
     }
 
@@ -67,10 +77,11 @@ impl<T: Read + Write> Session<T> {
                 return Err(io::Error::new(ErrorKind::TimedOut, "knob HELLO timed out"));
             }
             while let Some(msg) = self.pending.pop_front() {
-                if let Msg::Hello { proto, .. } = &msg {
+                if let Msg::Hello { proto, caps, .. } = &msg {
                     if *proto != PROTO_VER {
                         return Err(io::Error::new(ErrorKind::InvalidData, format!("knob protocol {proto}; expected {PROTO_VER}")));
                     }
+                    self.peer_caps = *caps;
                     return Ok(msg);
                 }
             }
@@ -82,14 +93,17 @@ impl<T: Read + Write> Session<T> {
     }
 
     pub fn send_snapshot(&mut self, snap: &Snapshot) -> io::Result<()> {
-        for m in snap.volume.iter().chain(snap.time.iter()).chain(snap.now.iter()) {
+        for m in snap.volume.iter().chain(snap.time.iter()).chain(snap.now.iter()).chain(snap.media_source.iter()) {
             self.send(m)?;
         }
         if let Some((id, w, h, px)) = &snap.cover {
             self.send_cover(*id, *w, *h, px)?;
         }
         self.send(&snap.lyrics)?;
-        for m in [&snap.stats, &snap.apps, &snap.mic, &snap.monitor, &snap.focus].into_iter().flatten() {
+        if let Some((id, px)) = &snap.media_background {
+            self.send_background(*id, px, None)?;
+        }
+        for m in [&snap.stats, &snap.apps, &snap.mic, &snap.monitor, &snap.focus, &snap.dial_mode].into_iter().flatten() {
             self.send(m)?;
         }
         Ok(())
@@ -97,6 +111,34 @@ impl<T: Read + Write> Session<T> {
 
     /// Sends one message
     pub fn send(&mut self, m: &Msg) -> io::Result<()> {
+        let dial_legacy;
+        let m = if self.peer_caps & crate::protocol::CAP_DIAL_MODE == 0 {
+            match m {
+                Msg::DialMode { .. } => return Ok(()),
+                Msg::Focus { mode: crate::protocol::MODE_BRUSH_UNDO, label } => {
+                    dial_legacy = Msg::Focus { mode: crate::protocol::MODE_VOLUME, label: label.clone() };
+                    &dial_legacy
+                }
+                _ => m,
+            }
+        } else { m };
+        if let Msg::MediaSource { track_id, .. } = m {
+            if self.track_id != *track_id {
+                self.track_id = *track_id;
+                self.sent_art = None;
+                self.sent_background = None;
+            }
+            if self.peer_caps & crate::protocol::CAP_MEDIA_EXT == 0 { return Ok(()); }
+        }
+        let legacy;
+        let m = match (self.peer_caps & crate::protocol::CAP_MEDIA_EXT == 0, m) {
+            (true, Msg::LyricsTranslated { line_id, prev, cur, next, translation }) => {
+                legacy = Msg::Lyrics { line_id: *line_id, prev: prev.clone(),
+                    cur: crate::lyrics::legacy_translation(cur, translation), next: next.clone() };
+                &legacy
+            }
+            _ => m,
+        };
         self.io.write_all(&encode(m))?;
         self.io.flush()
     }
@@ -114,6 +156,26 @@ impl<T: Read + Write> Session<T> {
         }
         self.io.write_all(&buf)?;
         self.io.flush()
+    }
+
+    pub fn send_background(&mut self, id: u32, rgb565: &[u8], on_msg: Option<&dyn Fn(Msg)>) -> io::Result<()> {
+        if self.peer_caps & crate::protocol::CAP_MEDIA_EXT == 0 || self.sent_background == Some(id) {
+            return Ok(());
+        }
+        let stride = crate::protocol::COVER_CHUNK;
+        let chunks = rgb565.len().div_ceil(stride) as u16;
+        for (chunk, pixels) in rgb565.chunks(stride).enumerate() {
+            self.send(&Msg::MediaBackground { art_id: id, w: 360, h: 360, chunk: chunk as u16,
+                chunks, data: pixels.to_vec() })?;
+            // A full background spans hundreds of frames. Read input while streaming it.
+            if let Some(on_msg) = on_msg.filter(|_| chunk % 24 == 23) {
+                for msg in self.poll()? {
+                    on_msg(msg);
+                }
+            }
+        }
+        self.sent_background = Some(id);
+        Ok(())
     }
 
     /// Reads whatever has arrived. A timeout means nothing arrived; other errors mean the knob is gone.
@@ -323,6 +385,8 @@ mod tests {
         Snapshot {
             time: Some(Msg::Time { unix: 1_794_758_659, tz_min: -480 }),
             now: Some(Msg::NowPlaying { playing: true, pos_ms: 1000, dur_ms: 200_000, title: "Glass Garden".into(), artist: "The Placeholders".into() }),
+            media_source: None,
+            media_background: None,
             cover: Some((77, 4, 4, vec![9; 32])),
             lyrics: Msg::Lyrics { line_id: 1, prev: "".into(), cur: "paper moons".into(), next: "over a glass garden".into() },
             stats: Some(Msg::PcStats { cpu_pct: Some(5), cpu_c: None, gpu_pct: Some(1), gpu_c: Some(40), ram_pct: Some(50), host: "DESK".into() }),
@@ -330,6 +394,7 @@ mod tests {
             mic: Some(Msg::Mic { muted: Some(false) }),
             monitor: Some(Msg::Monitor { bright: Some(60) }),
             focus: Some(Msg::Focus { mode: 0, label: "Chrome".into() }),
+            dial_mode: None,
             volume: Some(Msg::Volume { value: Some(37), muted: false }),
         }
     }
@@ -375,6 +440,26 @@ mod tests {
         s.io.inp.extend(encode(&hello(PROTO_VER + 1)));
         assert_eq!(s.await_hello(Instant::now() + Duration::from_millis(50)).unwrap_err().kind(), ErrorKind::InvalidData);
         assert_eq!(sent(&s.io).len(), 1);
+    }
+
+    #[test]
+    fn dial_mode_snapshot_requires_peer_support() {
+        let mut snap = snap();
+        snap.focus = Some(Msg::Focus { mode: crate::protocol::MODE_BRUSH_UNDO, label: "Plot".into() });
+        snap.dial_mode = Some(Msg::DialMode { mode: crate::protocol::DIAL_BRUSH_UNDO,
+            app: "Plot".into(), focus_id: 11 });
+        let messages = sent(&connected(&snap).io);
+        assert!(messages.contains(&Msg::Focus { mode: crate::protocol::MODE_VOLUME, label: "Plot".into() }));
+        assert!(!messages.iter().any(|m| matches!(m, Msg::DialMode { .. })));
+
+        let mut s = Session::new(Pipe::default()).unwrap();
+        let hello = Msg::Hello { proto: PROTO_VER, version: "new".into(), caps: crate::protocol::CAP_DIAL_MODE };
+        s.io.inp.extend(encode(&hello));
+        s.await_hello(Instant::now() + Duration::from_millis(50)).unwrap();
+        s.send_snapshot(&snap).unwrap();
+        let messages = sent(&s.io);
+        assert_eq!(messages[messages.len() - 2], snap.focus.unwrap());
+        assert_eq!(messages[messages.len() - 1], snap.dial_mode.unwrap());
     }
 
     #[test]
@@ -529,7 +614,7 @@ mod tests {
     }
 
     fn update(knob: FwKnob, image: &[u8]) -> (Result<(), FwFail>, Session<FwKnob>, Vec<(usize, usize)>, Vec<Msg>) {
-        let mut s = Session { io: knob, dec: Decoder::new(), sent_art: None, pending: VecDeque::new() };
+        let mut s = Session { io: knob, dec: Decoder::new(), sent_art: None, sent_background: None, track_id: 0, peer_caps: 0, pending: VecDeque::new() };
         let (mut prog, mut other) = (vec![], vec![]);
         let r = s.update_firmware(image, fast(), &mut |a, b| prog.push((a, b)), &mut |m| other.push(m), &mut |_, _| {});
         (r, s, prog, other)
@@ -599,7 +684,7 @@ mod tests {
     fn firmware_prepare_uses_its_own_timeout_and_reports_transfer_phases() {
         let mut knob = FwKnob::new();
         knob.prepare_delay = Duration::from_millis(20);
-        let mut s = Session { io: knob, dec: Decoder::new(), sent_art: None, pending: VecDeque::new() };
+        let mut s = Session { io: knob, dec: Decoder::new(), sent_art: None, sent_background: None, track_id: 0, peer_caps: 0, pending: VecDeque::new() };
         let img = crate::fw::fake_image("0.4.1", "knob_v0", FW_CHUNK + 10);
         let waits = FwTimeouts { begin: Duration::from_millis(500), chunk: Duration::from_millis(5), end: Duration::from_millis(5) };
         let mut phases = Vec::new();
@@ -610,7 +695,7 @@ mod tests {
 
     #[test]
     fn firmware_for_another_project_is_rejected_before_any_bytes_are_sent() {
-        let mut s = Session { io: Pipe::default(), dec: Decoder::new(), sent_art: None, pending: VecDeque::new() };
+        let mut s = Session { io: Pipe::default(), dec: Decoder::new(), sent_art: None, sent_background: None, track_id: 0, peer_caps: 0, pending: VecDeque::new() };
         let img = crate::fw::fake_image("0.4.1", "wrong", 4000);
         assert!(s.update_firmware(&img, fast(), &mut |_, _| {}, &mut |_| {}, &mut |_, _| {}).is_err());
         assert!(s.io.out.is_empty());

@@ -51,6 +51,7 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_System_WinRT",
     "Foundation",
+    "Foundation_Collections",
     "Media_Control",
     "Storage_Streams",
     "Win32_Media_Audio",

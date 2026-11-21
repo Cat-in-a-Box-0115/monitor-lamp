@@ -19,6 +19,8 @@ export struct Prefs {
     start-hidden: bool,
     close-to-tray: bool,
     lyric-translations: bool,
+    show-browser-media: bool,
+    media-allow-list: string,
     on-at-login: bool,
     off-at-shutdown: bool,
     sleep-wake: bool,
@@ -1037,6 +1039,24 @@ export component AppWindow inherits Window {
                 label: "show lyric translations";
                 checked: root.prefs.lyric-translations;
                 toggled(v) => { root.set-bool("lyricTranslations", v); }
+            }
+            Toggle {
+                label: "show browser media";
+                checked: root.prefs.show-browser-media;
+                toggled(v) => { root.set-bool("showBrowserMedia", v); }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                allowed-media := Field {
+                    label: "allowed media apps";
+                    placeholder: "e.g. Chrome, Firefox";
+                    text: root.prefs.media-allow-list;
+                    accepted(t) => { root.set-text("mediaAllowList", t); }
+                }
+                Button {
+                    text: "save";
+                    clicked => { root.set-text("mediaAllowList", allowed-media.text); }
+                }
             }
             Rectangle { height: 6px; }
             Muted { text: "cpu temperature needs afterburner's cpu sensor on"; font-size: 11px; wrap: word-wrap; }

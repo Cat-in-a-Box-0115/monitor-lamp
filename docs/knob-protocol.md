@@ -36,8 +36,12 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
 | 0x15 | AUDIO_APPS | app → knob | `n u8 (≤ 8)`, then n × `id u32, vol u8 (0–100), muted u8, name str[23]` |
 | 0x16 | MIC | app → knob | `state u8`: 0 on, 1 muted, 0xFF no microphone |
 | 0x17 | MONITOR | app → knob | `bright opt8` (0–100); missing = no monitor takes brightness over DDC/CI |
-| 0x18 | FOCUS | app → knob | `mode u8, label str[23]`: the program in front. Modes: 0 volume, 1 scroll, 2 zoom, 3 sideways |
+| 0x18 | FOCUS | app → knob | `mode u8, label str[23]`: the program in front. Modes: 0 volume, 1 scroll, 2 zoom, 3 sideways, 4 undo/redo (dial extension only) |
 | 0x19 | VOLUME | app → knob | `value opt8` (0–100), `mute u8` (0 or 1). Default Windows playback endpoint. |
+| 0x1a | MEDIA_SOURCE | app → knob | `name str[23], can_seek u8, accent_rgb u32, track_id u32`. Empty clears the source. |
+| 0x1b | MEDIA_BACKGROUND | app → knob | Same chunk format as COVER, for the 360 × 360 darkened colour wash. |
+| 0x1c | LYRICS_TRANSLATED | app → knob | LYRICS fields plus `translation str[95]`. |
+| 0x1d | DIAL_MODE | app → knob | `selection u8, app str[23], focus_id u32`: current picker choice and foreground identity. An empty app means no selectable window. |
 | 0x20 | PROVISION | app → knob | `ssid str[32], pass str[64], lamp_ip str[15], lamp_token str[32]` (token as 32 hex chars) |
 | 0x21 | TIME | app → knob | `unix u32, tz_min i16` (minutes east of UTC) |
 | 0x22 | WEATHER_LOCATION | app → knob | `latitude str[12], longitude str[12]` (decimal degrees, signed). |
@@ -47,12 +51,28 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
 | 0x33 | SET_MIC | knob → app | `muted u8` |
 | 0x34 | SET_MONITOR | knob → app | `bright u8` (0–100) |
 | 0x35 | TURN | knob → app | `mode u8, steps i8`: detents turned in an app mode (the mode from the last FOCUS), positive = clockwise |
+| 0x36 | SEEK | knob → app | `position_ms u32, track_id u32`. Position is relative to the selected session's start. |
+| 0x37 | MEDIA_CONTROL | knob → app | `action u8, track_id u32`. Actions are 0 play/pause, 1 next, 2 previous. |
+| 0x38 | SET_DIAL_MODE | knob → app | `selection u8, app str[23], focus_id u32`: choice for the advertised foreground window. |
+| 0x39 | SCOPED_TURN | knob → app | `mode u8, steps i8, focus_id u32`: detents for the advertised foreground window. Positive = clockwise. |
 | 0x40 | FW_BEGIN | app → knob | `size u32, crc32 u32, version str[15]` |
 | 0x41 | FW_DATA | app → knob | `offset u32, data[≤1024]` |
 | 0x42 | FW_END | app → knob | (empty) |
 | 0x43 | FW_STATUS | knob → app | `state u8, offset u32, text str[63]`. States: 0 ok, 1 error, 2 done |
 
 ## Rules
+
+- **Media extensions:** HELLO capability bit 8 advertises source metadata, artwork backgrounds,
+  separate translations and selected-session commands. Older firmware ignores MEDIA_SOURCE and
+  receives the existing combined original/translated LYRICS message. Older Detent keeps HID media
+  controls and provides no scrub capability. Each artwork stream has its own chunk assembly.
+
+- **Dial mode extension:** HELLO capability bit 9 advertises the picker and scoped turns. FOCUS describes the
+  effective behavior, and DIAL_MODE describes the saved choice: 0 auto, 1 volume, 2 scroll, 3 zoom, 4 brush/undo.
+  Auto uses the configured per-app rule. Other choices are saved for the full executable path.
+  Detent publishes FOCUS before DIAL_MODE, verifies the window identity and app label on selection, and
+  drops scoped turns whose identity or mode is stale. Counter-clockwise undo sends Ctrl+Z and clockwise redo
+  sends Ctrl+Y. Older knobs get legacy FOCUS/TURN with volume in place of undo/redo.
 
 - **On connect:**
   - Both sides send HELLO.
