@@ -12,6 +12,13 @@ path = "src/lib.rs"
 name = "detent"
 path = "src/main.rs"
 
+[features]
+experimental-ble = [
+    "windows/Devices_Bluetooth",
+    "windows/Devices_Bluetooth_GenericAttributeProfile",
+    "windows/Devices_Enumeration",
+]
+
 [dependencies]
 # Software renderer only: the GPU renderers pull in graphics drivers that
 # cost ~150 MB of memory for a window this simple.

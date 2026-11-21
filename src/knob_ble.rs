@@ -1,0 +1,238 @@
+//! Paired-knob GATT byte stream. Only the connection worker should open/use it.
+//! Selection, HELLO, and USB/firmware policy live above this transport.
+
+use std::io::{self, ErrorKind, Read, Write};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, TryRecvError},
+    Arc,
+};
+use std::thread;
+use std::time::{Duration, Instant};
+use windows::core::{GUID, RuntimeType};
+use windows::Devices::Bluetooth::GenericAttributeProfile::{
+    GattCharacteristic, GattClientCharacteristicConfigurationDescriptorValue as Cccd,
+    GattCommunicationStatus, GattDeviceService, GattSession, GattValueChangedEventArgs,
+    GattWriteOption,
+};
+use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothConnectionStatus, BluetoothLEDevice};
+use windows::Devices::Enumeration::DeviceInformation;
+use windows::Foundation::{AsyncStatus, EventRegistrationToken, IAsyncOperation, TypedEventHandler};
+use windows::Storage::Streams::{DataReader, DataWriter};
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+
+const SERVICE: GUID = GUID::from_u128(0xedd51a29_b9f2_449c_82e4_b84640dfc3af);
+const RX: GUID = GUID::from_u128(0xedd51a2a_b9f2_449c_82e4_b84640dfc3af);
+const TX: GUID = GUID::from_u128(0xedd51a2b_b9f2_449c_82e4_b84640dfc3af);
+const MAX_CHUNK: usize = 244;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn win_error(e: windows::core::Error) -> io::Error { io::Error::other(e) }
+
+fn complete<T: RuntimeType + 'static>(op: IAsyncOperation<T>, deadline: Instant) -> io::Result<T> {
+    while op.Status().map_err(win_error)? == AsyncStatus::Started {
+        if Instant::now() >= deadline {
+            let _ = op.Cancel();
+            return Err(io::Error::new(ErrorKind::TimedOut, "Windows GATT operation timed out"));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    op.GetResults().map_err(win_error)
+}
+
+fn require_success(status: GattCommunicationStatus) -> io::Result<()> {
+    if status == GattCommunicationStatus::Success { return Ok(()); }
+    let kind = if status == GattCommunicationStatus::AccessDenied {
+        ErrorKind::PermissionDenied
+    } else if status == GattCommunicationStatus::Unreachable {
+        ErrorKind::BrokenPipe
+    } else {
+        ErrorKind::Other
+    };
+    Err(io::Error::new(kind, format!("Windows GATT status {}", status.0)))
+}
+
+struct Apartment;
+impl Apartment {
+    fn enter() -> io::Result<Self> {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(win_error)?;
+        Ok(Self)
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) { unsafe { RoUninitialize() }; }
+}
+
+fn characteristic(service: &GattDeviceService, id: GUID, deadline: Instant) -> io::Result<GattCharacteristic> {
+    let found = complete(
+        service.GetCharacteristicsForUuidWithCacheModeAsync(id, BluetoothCacheMode::Uncached)
+            .map_err(win_error)?,
+        deadline,
+    )?;
+    require_success(found.Status().map_err(win_error)?)?;
+    let chars = found.Characteristics().map_err(win_error)?;
+    if chars.Size().map_err(win_error)? != 1 {
+        return Err(io::Error::new(ErrorKind::NotFound, "missing or ambiguous knob characteristic"));
+    }
+    chars.GetAt(0).map_err(win_error)
+}
+
+struct Notifications {
+    characteristic: GattCharacteristic,
+    token: EventRegistrationToken,
+    enabled: bool,
+}
+impl Drop for Notifications {
+    fn drop(&mut self) {
+        let _ = self.characteristic.RemoveValueChanged(self.token);
+        if self.enabled {
+            if let Ok(op) = self.characteristic.WriteClientCharacteristicConfigurationDescriptorAsync(Cccd::None) {
+                let _ = complete(op, Instant::now() + Duration::from_millis(500));
+            }
+        }
+    }
+}
+
+pub struct GattPort {
+    notifications: Notifications,
+    rx: GattCharacteristic,
+    session: GattSession,
+    device: BluetoothLEDevice,
+    incoming: Receiver<Vec<u8>>,
+    bad_stream: Arc<AtomicBool>,
+    partial: Vec<u8>,
+    offset: usize,
+    // Release WinRT handles before balancing RoInitialize.
+    _apartment: Apartment,
+}
+
+impl GattPort {
+    /// Open the paired device selected by its exact Windows ID, or the only
+    /// paired device named Knob. Never pair or pick among ambiguous matches.
+    pub fn open(selected_id: Option<&str>) -> io::Result<Self> {
+        let apartment = Apartment::enter()?;
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true).map_err(win_error)?;
+        let devices = complete(DeviceInformation::FindAllAsyncAqsFilter(&selector).map_err(win_error)?, deadline)?;
+        let mut matches = Vec::new();
+        for item in devices {
+            let id = item.Id().map_err(win_error)?;
+            let wanted = match selected_id {
+                Some(expected) => id.to_string() == expected,
+                None => item.Name().map_err(win_error)?.to_string().eq_ignore_ascii_case("Knob"),
+            };
+            if wanted && item.Pairing().and_then(|p| p.IsPaired()).unwrap_or(false) {
+                matches.push(id);
+            }
+        }
+        let id = match matches.as_slice() {
+            [id] => id,
+            [] => return Err(io::Error::new(ErrorKind::NotFound, "no paired BLE knob")),
+            _ => return Err(io::Error::new(ErrorKind::InvalidInput, "choose a paired BLE knob in Settings")),
+        };
+        let device = complete(BluetoothLEDevice::FromIdAsync(id).map_err(win_error)?, deadline)?;
+        let found = complete(
+            device.GetGattServicesForUuidWithCacheModeAsync(SERVICE, BluetoothCacheMode::Uncached)
+                .map_err(win_error)?,
+            deadline,
+        )?;
+        require_success(found.Status().map_err(win_error)?)?;
+        let services = found.Services().map_err(win_error)?;
+        if services.Size().map_err(win_error)? != 1 {
+            return Err(io::Error::new(ErrorKind::NotFound, "missing or ambiguous knob BLE service"));
+        }
+        let service = services.GetAt(0).map_err(win_error)?;
+        let rx = characteristic(&service, RX, deadline)?;
+        let tx = characteristic(&service, TX, deadline)?;
+        let session = service.Session().map_err(win_error)?;
+        let (queue, incoming) = mpsc::sync_channel(32);
+        let bad_stream = Arc::new(AtomicBool::new(false));
+        let failed = bad_stream.clone();
+        let token = tx.ValueChanged(&TypedEventHandler::new(
+            move |_, args: &Option<GattValueChangedEventArgs>| {
+                let received = (|| {
+                    let args = args.as_ref()?;
+                    let buffer = args.CharacteristicValue().ok()?;
+                    let len = buffer.Length().ok()? as usize;
+                    if len == 0 || len > MAX_CHUNK { return None; }
+                    let mut chunk = vec![0; len];
+                    DataReader::FromBuffer(&buffer).ok()?.ReadBytes(&mut chunk).ok()?;
+                    queue.try_send(chunk).ok()
+                })();
+                if received.is_none() {
+                    // Dropped bytes invalidate the stream. Close/reconnect
+                    // instead of trusting later chunks after a gap.
+                    failed.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            },
+        )).map_err(win_error)?;
+        let mut notifications = Notifications { characteristic: tx, token, enabled: false };
+        let subscribe = notifications.characteristic.WriteClientCharacteristicConfigurationDescriptorAsync(Cccd::Notify)
+            .map_err(win_error)?;
+        require_success(complete(subscribe, deadline)?)?;
+        notifications.enabled = true;
+        Ok(Self { notifications, rx, session, device, incoming, bad_stream, partial: Vec::new(),
+                  offset: 0, _apartment: apartment })
+    }
+}
+
+impl Read for GattPort {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() { return Ok(0); }
+        if self.bad_stream.load(Ordering::Relaxed) {
+            return Err(io::Error::new(ErrorKind::BrokenPipe, "invalid or dropped BLE notification"));
+        }
+        if self.offset == self.partial.len() {
+            self.partial = match self.incoming.try_recv() {
+                Ok(chunk) => chunk,
+                Err(TryRecvError::Empty) if self.device.ConnectionStatus().map_err(win_error)?
+                    == BluetoothConnectionStatus::Connected =>
+                    return Err(io::Error::new(ErrorKind::TimedOut, "no BLE bytes waiting")),
+                Err(_) => return Err(io::Error::new(ErrorKind::BrokenPipe, "the BLE knob disconnected")),
+            };
+            self.offset = 0;
+        }
+        let count = out.len().min(self.partial.len() - self.offset);
+        out[..count].copy_from_slice(&self.partial[self.offset..self.offset + count]);
+        self.offset += count;
+        Ok(count)
+    }
+}
+
+impl Write for GattPort {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() { return Ok(0); }
+        let mtu = self.session.MaxPduSize().map_err(win_error)? as usize;
+        let len = bytes.len().min(mtu.saturating_sub(3)).min(MAX_CHUNK);
+        if len == 0 { return Err(io::Error::new(ErrorKind::InvalidData, "invalid GATT MTU")); }
+        let writer = DataWriter::new().map_err(win_error)?;
+        writer.WriteBytes(&bytes[..len]).map_err(win_error)?;
+        let value = writer.DetachBuffer().map_err(win_error)?;
+        let deadline = Instant::now() + WRITE_TIMEOUT;
+        loop {
+            let reply = complete(
+                self.rx.WriteValueWithResultAndOptionAsync(&value, GattWriteOption::WriteWithResponse)
+                    .map_err(win_error)?,
+                deadline,
+            )?;
+            let status = reply.Status().map_err(win_error)?;
+            // 0x11 = insufficient resources. The device explicitly rejected
+            // the entire fragment, so repeating it cannot duplicate bytes.
+            if status == GattCommunicationStatus::ProtocolError
+                && reply.ProtocolError().and_then(|error| error.Value()).ok() == Some(0x11)
+            {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(ErrorKind::TimedOut, "the knob's BLE receive queue stayed full"));
+                }
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            require_success(status)?;
+            return Ok(len);
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}

@@ -9,6 +9,9 @@ mod flow;
 mod focus;
 mod hooks;
 mod knob;
+#[cfg(feature = "experimental-ble")]
+#[allow(dead_code)] // Compiled separately until the session selector is integrated.
+mod knob_ble;
 mod lamp;
 mod media;
 mod popup;
