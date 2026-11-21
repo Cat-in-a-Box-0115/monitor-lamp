@@ -100,7 +100,7 @@ fn mode_code(mode: &str) -> u8 {
     }
 }
 
-/// The FOCUS message for the program in front: (mode, label). Programs without a rule keep the knob on volume.
+/// The FOCUS message for the program in front. In Auto, common browsers scroll and other unlisted apps use volume.
 pub fn focus_for(exe: &str, rules: &[AppRule]) -> (u8, String) {
     let file = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
     match rules.iter().find(|r| r.exe.eq_ignore_ascii_case(file)) {
@@ -108,7 +108,14 @@ pub fn focus_for(exe: &str, rules: &[AppRule]) -> (u8, String) {
             let label = if r.label.is_empty() { display_name(file) } else { r.label.clone() };
             (mode_code(&r.mode), label)
         }
-        None => (MODE_VOLUME, display_name(file)),
+        None => {
+            const BROWSERS: &[&str] = &[
+                "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
+                "vivaldi.exe", "chromium.exe", "zen.exe", "arc.exe", "waterfox.exe",
+            ];
+            let browser = BROWSERS.iter().any(|name| file.eq_ignore_ascii_case(name));
+            (if browser { MODE_SCROLL } else { MODE_VOLUME }, display_name(file))
+        }
     }
 }
 
@@ -160,7 +167,10 @@ mod tests {
         let rules = default_rules();
         assert_eq!(focus_for(r"C:\x\Fusion360.exe", &rules), (MODE_SCROLL, "Fusion · zoom".into()));
         assert_eq!(focus_for("PHOTOSHOP.EXE", &rules).0, MODE_ZOOM);
-        assert_eq!(focus_for("chrome.exe", &rules), (MODE_VOLUME, "Chrome".into()));
+        assert_eq!(focus_for("chrome.exe", &rules), (MODE_SCROLL, "Chrome".into()));
+        assert_eq!(focus_for("spotify.exe", &rules), (MODE_VOLUME, "Spotify".into()));
+        let rule = AppRule { exe: "Chrome.exe".into(), mode: "volume".into(), label: String::new() };
+        assert_eq!(focus_for("chrome.exe", &[rule]), (MODE_VOLUME, "Chrome".into()));
         let custom = vec![AppRule { exe: "excel.exe".into(), mode: "sideways".into(), label: String::new() }];
         assert_eq!(focus_for("EXCEL.EXE", &custom), (MODE_SIDEWAYS, "EXCEL".into()));
     }
