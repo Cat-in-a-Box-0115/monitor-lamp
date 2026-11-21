@@ -4,6 +4,8 @@
 pub struct Lrc {
     /// (time in ms, text), sorted by time; blank text = an instrumental gap
     pub lines: Vec<(u32, String)>,
+    /// Optional translated text aligned with the original timed lines.
+    pub translations: Vec<Option<String>>,
 }
 
 /// None if the text has no timed lines (plain lyrics or nothing)
@@ -35,7 +37,7 @@ pub fn parse(text: &str) -> Option<Lrc> {
         l.0 = (l.0 as i64 - offset).clamp(0, u32::MAX as i64) as u32;
     }
     lines.sort_by_key(|l| l.0);
-    Some(Lrc { lines })
+    Some(Lrc { lines, translations: Vec::new() })
 }
 
 /// "mm:ss", "mm:ss.x", "mm:ss.xx" or "mm:ss.xxx" in ms

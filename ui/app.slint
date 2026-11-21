@@ -18,6 +18,7 @@ export struct Prefs {
     open-at-login: bool,
     start-hidden: bool,
     close-to-tray: bool,
+    lyric-translations: bool,
     on-at-login: bool,
     off-at-shutdown: bool,
     sleep-wake: bool,
@@ -1032,6 +1033,11 @@ export component AppWindow inherits Window {
             }
             Rectangle { height: 10px; }
             Muted { text: root.modes-text; font-size: 11px; wrap: word-wrap; }
+            Toggle {
+                label: "show lyric translations";
+                checked: root.prefs.lyric-translations;
+                toggled(v) => { root.set-bool("lyricTranslations", v); }
+            }
             Rectangle { height: 6px; }
             Muted { text: "cpu temperature needs afterburner's cpu sensor on"; font-size: 11px; wrap: word-wrap; }
 

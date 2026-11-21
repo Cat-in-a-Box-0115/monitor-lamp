@@ -132,7 +132,7 @@ pub fn start(
                 mixer_dirty = false;
                 next_mixer_read = Instant::now() + Duration::from_millis(500);
             }
-            match rx.recv_timeout(Duration::from_millis(125)) {
+            match rx.recv_timeout(Duration::from_millis(40)) {
                 Ok(cmd) => {
                     apply(&en, cmd);
                     // A turn sends many changes: apply them all before reading back

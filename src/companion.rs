@@ -158,9 +158,10 @@ fn ticker() {
             thread::sleep(Duration::from_millis(200));
             tick += 1;
             let co = c();
+            let translations = crate::app().settings.lock().unwrap().lyric_translations;
             let (media, line) = {
                 let mut p = co.playing.lock().unwrap();
-                let line = p.media.as_ref().map(|m| m.pos_now()).and_then(|pos| p.lyrics.line(pos));
+                let line = p.media.as_ref().map(|m| m.pos_now()).and_then(|pos| p.lyrics.line(pos, translations));
                 (p.media.clone(), line)
             };
             if let Some(l) = line {

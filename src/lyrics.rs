@@ -41,7 +41,7 @@ fn parse_melodia(text: &str, key: &TrackKey) -> Option<Lrc> {
     }
     let mut lines = Vec::new();
     for p in doc.descendants().filter(|n| n.has_tag_name("p")) {
-        let Some(ms) = p.attribute("begin").and_then(lrc::stamp) else { continue };
+        let Some(ms) = p.attribute("begin").and_then(ttml_stamp) else { continue };
         let text: String = p.descendants().filter(|n| {
             n.is_text() && !n.ancestors().take_while(|a| *a != p).any(|a| {
                 a.attributes().any(|attr| attr.name() == "role")
@@ -49,14 +49,36 @@ fn parse_melodia(text: &str, key: &TrackKey) -> Option<Lrc> {
         }).filter_map(|n| n.text()).collect();
         let text = text.trim();
         if !text.is_empty() {
-            lines.push((ms, text.to_owned()));
+            let translated: Vec<_> = p.descendants().filter(|n| {
+                n.is_element() && n.attributes().any(|a| a.name() == "role" && a.value() == "x-translation")
+                    && !n.ancestors().skip(1).take_while(|a| *a != p).any(|a| a.attributes().any(|attr| attr.name() == "role"))
+            }).map(|n| n.descendants().filter(|child| child.is_text()).filter_map(|child| child.text()).collect::<String>())
+                .collect();
+            let translated = translated.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+            lines.push(((ms, text.to_owned()), (!translated.is_empty()).then_some(translated)));
         }
     }
-    lines.sort_by_key(|l| l.0);
-    if key.dur_s != 0 && lines.last()?.0 / 1000 > key.dur_s.saturating_add(3) {
+    lines.sort_by_key(|(line, _)| line.0);
+    if key.dur_s != 0 && lines.last()?.0.0 / 1000 > key.dur_s.saturating_add(3) {
         return None;
     }
-    (!lines.is_empty()).then_some(Lrc { lines })
+    if lines.is_empty() { return None; }
+    let (lines, translations) = lines.into_iter().unzip();
+    Some(Lrc { lines, translations })
+}
+
+fn ttml_stamp(value: &str) -> Option<u32> {
+    // Melodia's AMLL cache uses both clock time and bare decimal seconds.
+    if value.contains(':') {
+        return lrc::stamp(value);
+    }
+    let value = value.strip_suffix('s').unwrap_or(value);
+    if !value.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+        return None;
+    }
+    let seconds: f64 = value.parse().ok()?;
+    let ms = (seconds * 1000.0).round();
+    (ms <= u32::MAX as f64).then_some(ms as u32)
 }
 
 fn cache_file(dir: &Path, title: &str, artist: &str, dur_s: u32) -> PathBuf {
@@ -71,6 +93,9 @@ fn cache_file(dir: &Path, title: &str, artist: &str, dur_s: u32) -> PathBuf {
 /// Lyrics for a track: from the cache in `cache_dir`, else from LRCLIB. `Err` = couldn't ask (offline, timeout),
 /// which isn't cached so it's tried again next time the track plays.
 pub fn get(cache_dir: &Path, title: &str, artist: &str, dur_s: u32) -> Result<Found, String> {
+    if artist.trim().is_empty() {
+        return Ok(Found::None);
+    }
     let file = cache_file(cache_dir, title, artist, dur_s);
     if let Ok(text) = std::fs::read_to_string(&file) {
         return Ok(lrc::parse(&text).map(Found::Synced).unwrap_or(Found::None));
@@ -127,12 +152,30 @@ mod tests {
           <head><metadata><amll:meta key="musicName" value="夜空"/>
             <amll:meta key="artists" value="星のバンド"/></metadata></head>
           <body><div><p begin="00:04.100"><span begin="00:04.100">星が</span><span>降る</span>
-          <span ttm:role="x-translation">Stars fall</span><span ttm:role="x-bg">(echo)</span></p></div></body>
+          <span ttm:role="x-translation">星星落下</span><span ttm:role="x-bg">(echo)</span></p></div></body>
         </tt>"#;
         let mut key = TrackKey { title: " 夜空 ".into(), artist: "星のバンド".into(), dur_s: 200 };
-        assert_eq!(parse_melodia(xml, &key).unwrap().lines, vec![(4100, "星が降る".into())]);
+        let lyrics = parse_melodia(xml, &key).unwrap();
+        assert_eq!(lyrics.lines, vec![(4100, "星が降る".into())]);
+        assert_eq!(lyrics.translations, vec![Some("星星落下".into())]);
+        let now = std::time::Instant::now();
+        let mut tracker = Tracker::default();
+        let generation = tracker.track(Some(key.clone()), now).fetch.unwrap();
+        tracker.install(generation, Ok(Some(lyrics)), now);
+        assert!(matches!(tracker.line(4100, false), Some(crate::protocol::Msg::Lyrics { cur, .. }) if cur == "星が降る"));
+        assert!(matches!(tracker.line(4100, true), Some(crate::protocol::Msg::Lyrics { cur, .. }) if cur == "星が降る\n星星落下"));
+        assert!(tracker.line(4100, true).is_none());
+        assert!(tracker.line(4100, false).is_some());
         key.artist = "Another artist".into();
         assert!(parse_melodia(xml, &key).is_none());
+    }
+
+    #[test]
+    fn reads_bare_second_timestamps_from_amll() {
+        assert_eq!(ttml_stamp("15.385"), Some(15_385));
+        assert_eq!(ttml_stamp("22.676s"), Some(22_676));
+        assert_eq!(ttml_stamp("00:18.855"), Some(18_855));
+        assert_eq!(ttml_stamp("-1.5"), None);
     }
 
     #[test]
@@ -244,16 +287,36 @@ impl Tracker {
     }
 
     /// The lyric message for `pos_ms`, only when the line changed since the last call
-    pub fn line(&mut self, pos_ms: u32) -> Option<crate::protocol::Msg> {
-        let (id, prev, cur, next) = self.lrc.as_ref()?.at(pos_ms)?;
+    pub fn line(&mut self, pos_ms: u32, translated: bool) -> Option<crate::protocol::Msg> {
+        let lrc = self.lrc.as_ref()?;
+        let (id, prev, cur, next) = lrc.at(pos_ms)?;
+        let translation = id.checked_sub(1)
+            .and_then(|index| lrc.translations.get(index as usize))
+            .and_then(Option::as_deref)
+            .filter(|_| translated);
+        // The receiver redraws on line identity changes, including a toggle on the same line.
+        let id = if translation.is_some() { id | (1 << 31) } else { id };
         if self.last_line == Some(id) {
             return None;
         }
         self.last_line = Some(id);
-        Some(crate::protocol::Msg::Lyrics { line_id: id, prev: prev.into(), cur: cur.into(), next: next.into() })
+        let cur = match translation {
+            Some(text) => {
+                // Reserve space for both lines inside the protocol's 95-byte current-line field.
+                let original = utf8_prefix(cur, 60.max(94usize.saturating_sub(text.len())).min(94));
+                format!("{original}\n{}", utf8_prefix(text, 94 - original.len()))
+            }
+            None => cur.into(),
+        };
+        Some(crate::protocol::Msg::Lyrics { line_id: id, prev: prev.into(), cur, next: next.into() })
     }
 }
 
+fn utf8_prefix(text: &str, limit: usize) -> &str {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) { end -= 1; }
+    &text[..end]
+}
 #[cfg(test)]
 mod tracker_tests {
     use super::*;
@@ -275,9 +338,9 @@ mod tracker_tests {
         let b = t.track(key("Slow Orbit", 200), now);
         assert!(b.new_track);
         assert!(!t.install(a, Ok(Some(lrc())), now));
-        assert_eq!(t.line(1500), None);
+        assert_eq!(t.line(1500, false), None);
         assert!(t.install(b.fetch.unwrap(), Ok(Some(lrc())), now));
-        assert!(matches!(t.line(1500), Some(Msg::Lyrics { line_id: 1, .. })));
+        assert!(matches!(t.line(1500, false), Some(Msg::Lyrics { line_id: 1, .. })));
     }
 
     #[test]
@@ -324,13 +387,13 @@ mod tracker_tests {
         let now = Instant::now();
         let g = t.track(key("Glass Garden", 200), now).fetch.unwrap();
         t.install(g, Ok(Some(lrc())), now);
-        assert!(matches!(t.line(1200), Some(Msg::Lyrics { line_id: 1, .. })));
-        assert_eq!(t.line(1300), None);
-        assert!(matches!(t.line(2100), Some(Msg::Lyrics { line_id: 2, .. })));
+        assert!(matches!(t.line(1200, false), Some(Msg::Lyrics { line_id: 1, .. })));
+        assert_eq!(t.line(1300, false), None);
+        assert!(matches!(t.line(2100, false), Some(Msg::Lyrics { line_id: 2, .. })));
         // seek back
-        assert!(matches!(t.line(1100), Some(Msg::Lyrics { line_id: 1, .. })));
+        assert!(matches!(t.line(1100, false), Some(Msg::Lyrics { line_id: 1, .. })));
         // nothing playing clears it
         assert!(t.track(None, now).new_track);
-        assert_eq!(t.line(1100), None);
+        assert_eq!(t.line(1100, false), None);
     }
 }
