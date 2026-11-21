@@ -140,7 +140,8 @@ fn decode_art(bytes: &[u8]) -> Option<CoverArt> {
         (max >= 130 && max <= 245 && max - min >= 55)
             .then_some((max - min, u32::from_be_bytes([0, p[0], p[1], p[2]])))
     }).max_by_key(|(score, _)| *score).map_or(0xe0a126, |(_, color)| color);
-    let mut background = image::imageops::resize(&low, 360, 360, image::imageops::FilterType::Triangle);
+    let edge = u32::from(detent::protocol::MEDIA_BACKGROUND_EDGE);
+    let mut background = image::imageops::resize(&low, edge, edge, image::imageops::FilterType::Triangle);
     for p in background.as_mut() { *p = (u16::from(*p) * 35 / 100) as u8; }
     Some(CoverArt { small, sharp: rgb565(&big), background: rgb565(&background).into(), accent })
 }

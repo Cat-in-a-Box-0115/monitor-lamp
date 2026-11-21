@@ -96,12 +96,12 @@ impl<T: Read + Write> Session<T> {
         for m in snap.volume.iter().chain(snap.time.iter()).chain(snap.now.iter()).chain(snap.media_source.iter()) {
             self.send(m)?;
         }
-        if let Some((id, w, h, px)) = &snap.cover {
-            self.send_cover(*id, *w, *h, px)?;
-        }
         self.send(&snap.lyrics)?;
         if let Some((id, px)) = &snap.media_background {
             self.send_background(*id, px, None)?;
+        }
+        if let Some((id, w, h, px)) = &snap.cover {
+            self.send_cover(*id, *w, *h, px)?;
         }
         for m in [&snap.stats, &snap.apps, &snap.mic, &snap.monitor, &snap.focus, &snap.dial_mode].into_iter().flatten() {
             self.send(m)?;
@@ -162,13 +162,13 @@ impl<T: Read + Write> Session<T> {
         if self.peer_caps & crate::protocol::CAP_MEDIA_EXT == 0 || self.sent_background == Some(id) {
             return Ok(());
         }
+        let edge = crate::protocol::MEDIA_BACKGROUND_EDGE;
         let stride = crate::protocol::COVER_CHUNK;
         let chunks = rgb565.len().div_ceil(stride) as u16;
         for (chunk, pixels) in rgb565.chunks(stride).enumerate() {
-            self.send(&Msg::MediaBackground { art_id: id, w: 360, h: 360, chunk: chunk as u16,
+            self.send(&Msg::MediaBackground { art_id: id, w: edge, h: edge, chunk: chunk as u16,
                 chunks, data: pixels.to_vec() })?;
-            // A full background spans hundreds of frames. Read input while streaming it.
-            if let Some(on_msg) = on_msg.filter(|_| chunk % 24 == 23) {
+            if let Some(on_msg) = on_msg.filter(|_| chunk % 8 == 7) {
                 for msg in self.poll()? {
                     on_msg(msg);
                 }
@@ -415,8 +415,8 @@ mod tests {
         assert_eq!(got[1], Msg::Volume { value: Some(37), muted: false });
         assert!(matches!(got[2], Msg::Time { .. }));
         assert!(matches!(got[3], Msg::NowPlaying { .. }));
-        assert!(matches!(got[4], Msg::Cover { art_id: 77, chunk: 0, chunks: 1, .. }));
-        assert!(matches!(got[5], Msg::Lyrics { line_id: 1, .. }));
+        assert!(matches!(got[4], Msg::Lyrics { line_id: 1, .. }));
+        assert!(matches!(got[5], Msg::Cover { art_id: 77, chunk: 0, chunks: 1, .. }));
         assert!(matches!(got[6], Msg::PcStats { .. }));
         assert!(matches!(got[7], Msg::AudioApps(_)));
         assert!(matches!(got[8], Msg::Mic { .. }));
@@ -431,6 +431,31 @@ mod tests {
         assert_eq!(got.len(), 3);
         assert_eq!(got[1], Msg::NowPlaying { playing: false, pos_ms: 0, dur_ms: 0, title: String::new(), artist: String::new() });
         assert_eq!(got[2], Msg::LyricsNone);
+    }
+
+    #[test]
+    fn snapshot_sends_the_compact_blur_before_the_sharp_cover() {
+        let mut s = Session::new(Pipe::default()).unwrap();
+        s.peer_caps = crate::protocol::CAP_MEDIA_EXT;
+        let mut snapshot = snap();
+        let pixels = usize::from(crate::protocol::MEDIA_BACKGROUND_EDGE).pow(2) * 2;
+        snapshot.media_background = Some((77, vec![42; pixels].into()));
+        s.send_snapshot(&snapshot).unwrap();
+        let msgs = sent(&s.io);
+        let (first, chunks) = msgs.iter().enumerate().find_map(|(i, msg)| {
+            match msg {
+                Msg::MediaBackground { w: 120, h: 120, chunk: 0, chunks, .. } => Some((i, *chunks)),
+                _ => None,
+            }
+        }).unwrap();
+        assert_eq!(pixels, 28_800);
+        assert_eq!(chunks, 29);
+        assert!(matches!(msgs[first + usize::from(chunks)], Msg::Cover { art_id: 77, .. }));
+        let size: usize = msgs[first..first + usize::from(chunks)].iter().map(|msg| match msg {
+            Msg::MediaBackground { data, .. } => data.len(),
+            _ => panic!("expected background chunks to be consecutive"),
+        }).sum();
+        assert_eq!(size, pixels);
     }
 
     #[test]

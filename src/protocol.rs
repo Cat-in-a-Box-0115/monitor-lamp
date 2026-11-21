@@ -18,6 +18,8 @@ pub const CHANGED_BG_RGB: u8 = 16;
 
 /// Bytes per COVER chunk
 pub const COVER_CHUNK: usize = 1024;
+/// Side of the transmitted blur. The knob scales it to its display.
+pub const MEDIA_BACKGROUND_EDGE: u16 = 120;
 
 // String limits in bytes, matching the knob's buffers (one less than the C array, for the NUL)
 pub const MAX_TITLE: usize = 39;

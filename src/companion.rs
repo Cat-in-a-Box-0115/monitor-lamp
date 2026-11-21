@@ -113,12 +113,17 @@ fn key_of(m: &Option<Media>) -> Option<TrackKey> {
 }
 
 /// Starts a lyrics lookup for generation `generation` on its own thread; never blocks the caller
-fn fetch_lyrics(generation: u64, key: TrackKey) {
+fn fetch_lyrics(generation: u64, key: TrackKey, local_only: bool) {
     thread::spawn(move || {
         let dir = detent::settings::dir().join("lyrics");
         let melodia = std::env::var_os("LOCALAPPDATA")
             .map(|p| std::path::PathBuf::from(p).join("Melodia/cache/lyrics/amll"));
         let local = || melodia.as_ref().and_then(|p| lyrics::melodia_cached(p, &key));
+        if local_only {
+            let found = local();
+            c().playing.lock().unwrap().lyrics.install_melodia(generation, found, Instant::now());
+            return;
+        }
         let result = local().map(Found::Synced).map_or_else(
             || lyrics::get(&dir, &key.title, &key.artist, key.dur_s),
             Ok,
@@ -128,7 +133,7 @@ fn fetch_lyrics(generation: u64, key: TrackKey) {
             Ok(Found::None) => Ok(local()),
             Err(e) => {
                 log(&format!("lyrics: {e}"));
-                Err(())
+                local().map(Some).ok_or(())
             }
         };
         // Installed only if the track hasn't changed meanwhile (checked under the same lock)
@@ -140,13 +145,19 @@ fn fetch_lyrics(generation: u64, key: TrackKey) {
 fn check_lyrics() {
     let mut playing = c().playing.lock().unwrap();
     let key = key_of(&playing.media);
-    let change = playing.lyrics.track(key.clone(), Instant::now());
+    let now = Instant::now();
+    let change = playing.lyrics.track(key.clone(), now);
     if change.new_track {
         set_lyrics(Msg::LyricsNone);
     }
+    let delayed_melodia = if change.fetch.is_none() && playing.media.as_ref().is_some_and(|m| m.source == "Melodia") {
+        playing.lyrics.recheck_melodia(now)
+    } else {
+        None
+    };
     drop(playing);
-    if let (Some(g), Some(k)) = (change.fetch, key) {
-        fetch_lyrics(g, k);
+    if let (Some(g), Some(k)) = (change.fetch.or(delayed_melodia), key) {
+        fetch_lyrics(g, k, delayed_melodia.is_some());
     }
 }
 
@@ -172,28 +183,22 @@ fn on_media(m: Option<Media>, show: &(dyn Fn(Option<Media>) + Send + Sync)) {
         s.media_background = m.as_ref().and_then(|m| Some((m.art_id, m.background.clone()?)));
         s.cover = m.as_ref().and_then(|m| Some((m.art_id, ART_KNOB as u16, ART_KNOB as u16, m.art_rgb565.clone()?)));
     }
-    match &m {
-        Some(m) => {
-            send(now_playing(m));
-            send(source);
-            if let Some(px) = &m.art_rgb565 {
-                let _ = co.tx.send(Out::Cover(m.art_id, ART_KNOB as u16, ART_KNOB as u16, px.clone()));
-            }
-            if let Some(px) = &m.background {
-                let _ = co.tx.send(Out::Background(m.art_id, px.clone()));
-            }
-        }
-        None => {
-            send(nothing_playing());
-            send(source);
-        }
-    }
+    send(m.as_ref().map(now_playing).unwrap_or_else(nothing_playing));
+    send(source);
     if lyrics.new_track {
         send(Msg::LyricsNone);
     }
+    if let Some(m) = &m {
+        if let Some(px) = &m.background {
+            let _ = co.tx.send(Out::Background(m.art_id, px.clone()));
+        }
+        if let Some(px) = &m.art_rgb565 {
+            let _ = co.tx.send(Out::Cover(m.art_id, ART_KNOB as u16, ART_KNOB as u16, px.clone()));
+        }
+    }
     drop(playing);
     if let (Some(g), Some(k)) = (lyrics.fetch, key) {
-        fetch_lyrics(g, k);
+        fetch_lyrics(g, k, false);
     }
     show(m);
 }

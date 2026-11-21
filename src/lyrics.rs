@@ -29,14 +29,16 @@ pub fn melodia_cached(dir: &Path, key: &TrackKey) -> Option<Lrc> {
 
 fn parse_melodia(text: &str, key: &TrackKey) -> Option<Lrc> {
     let doc = roxmltree::Document::parse(text).ok()?;
-    let matches_meta = |name, expected: &str| {
-        let expected = expected.trim().to_lowercase();
-        !expected.is_empty() && doc.descendants().any(|n| {
-            n.has_tag_name("meta") && n.attribute("key") == Some(name) &&
-                n.attribute("value").is_some_and(|v| v.trim().to_lowercase() == expected)
-        })
-    };
-    if !matches_meta("musicName", &key.title) || !matches_meta("artists", &key.artist) {
+    let metadata = |name| doc.descendants().filter_map(move |n| {
+        (n.has_tag_name("meta") && n.attribute("key") == Some(name))
+            .then(|| n.attribute("value")).flatten()
+            .map(|value| value.trim().to_lowercase()).filter(|value| !value.is_empty())
+    });
+    let title = key.title.trim().to_lowercase();
+    let artist = key.artist.trim().to_lowercase();
+    if !metadata("musicName").any(|name| name == title) ||
+        !matches_melodia_artists(metadata("artists").collect(), &artist)
+    {
         return None;
     }
     let mut lines = Vec::new();
@@ -65,6 +67,17 @@ fn parse_melodia(text: &str, key: &TrackKey) -> Option<Lrc> {
     if lines.is_empty() { return None; }
     let (lines, translations) = lines.into_iter().unzip();
     Some(Lrc { lines, translations })
+}
+
+// Melodia joins SMTC credits with commas; AMLL can store each credit in its own meta tag.
+fn matches_melodia_artists(mut cached: Vec<String>, artist: &str) -> bool {
+    if cached.len() == 1 {
+        return cached[0] == artist;
+    }
+    let mut credits: Vec<&str> = artist.split(',').map(str::trim).collect();
+    credits.sort_unstable();
+    cached.sort_unstable();
+    credits.into_iter().eq(cached.iter().map(String::as_str))
 }
 
 fn ttml_stamp(value: &str) -> Option<u32> {
@@ -179,6 +192,48 @@ mod tests {
     }
 
     #[test]
+    fn matches_separate_amll_credits_to_melodias_combined_artist() {
+        let xml = r#"<tt xmlns:amll="urn:amll" xmlns:ttm="urn:ttm">
+          <head><metadata><amll:meta key="musicName" value="夜空"/>
+          <amll:meta key="artists" value="Singer A"/><amll:meta key="artists" value="歌手B"/>
+          </metadata></head><body><div><p begin="4.100">星が降る
+          <span ttm:role="x-translation">星星落下</span></p></div></body></tt>"#;
+        let mut key = TrackKey { title: "夜空".into(), artist: "歌手B, singer a".into(), dur_s: 200 };
+        let lyrics = parse_melodia(xml, &key).unwrap();
+        assert_eq!(lyrics.translations, vec![Some("星星落下".into())]);
+        key.artist = "Singer A, Singer C".into();
+        assert!(parse_melodia(xml, &key).is_none());
+        key.artist = "Singer A".into();
+        assert!(parse_melodia(xml, &key).is_none());
+    }
+
+    #[test]
+    fn delayed_melodia_sheet_upgrades_originals_without_clearing_them_on_a_miss() {
+        let key = TrackKey { title: "夜空".into(), artist: "Singer".into(), dur_s: 200 };
+        let now = std::time::Instant::now();
+        let mut tracker = Tracker::default();
+        let initial = tracker.track(Some(key), now).fetch.unwrap();
+        tracker.install(initial, Ok(lrc::parse("[00:01.00]星が降る")), now);
+        assert!(tracker.recheck_melodia(now).is_none());
+
+        let first_check = now + MELODIA_RECHECK_AFTER;
+        let pending = tracker.recheck_melodia(first_check).unwrap();
+        assert!(tracker.recheck_melodia(first_check).is_none());
+        tracker.install_melodia(pending, None, first_check);
+        assert!(matches!(tracker.line(1100, true), Some(crate::protocol::Msg::Lyrics { .. })));
+
+        let second_check = first_check + MELODIA_RECHECK_AFTER;
+        let pending = tracker.recheck_melodia(second_check).unwrap();
+        let mut translated = lrc::parse("[00:01.00]星が降る").unwrap();
+        translated.translations = vec![Some("星星落下".into())];
+        tracker.install_melodia(initial, Some(translated.clone()), second_check);
+        assert!(tracker.line(1100, true).is_none());
+        tracker.install_melodia(pending, Some(translated), second_check);
+        assert!(matches!(tracker.line(1100, true), Some(crate::protocol::Msg::LyricsTranslated { .. })));
+        assert!(tracker.recheck_melodia(second_check + MELODIA_RECHECK_AFTER).is_none());
+    }
+
+    #[test]
     fn cache_hit_skips_network_and_caches_none() {
         let dir = std::env::temp_dir().join(format!("detent-lyrics-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -222,12 +277,18 @@ pub struct Tracker {
     key: Option<TrackKey>,
     lrc: Option<Lrc>,
     failed_at: Option<std::time::Instant>,
+    last_melodia_check: Option<std::time::Instant>,
     fetching: bool,
     last_line: Option<u32>,
 }
 
 /// How long to wait before asking LRCLIB again after a failed (not "no lyrics") lookup
 pub const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+const MELODIA_RECHECK_AFTER: Duration = Duration::from_secs(15);
+
+fn has_translation(lrc: &Lrc) -> bool {
+    lrc.translations.iter().any(Option::is_some)
+}
 
 impl Tracker {
     /// Call on every now-playing change (None = nothing playing)
@@ -241,6 +302,7 @@ impl Tracker {
             self.generation += 1;
             self.lrc = None;
             self.failed_at = None;
+            self.last_melodia_check = None;
             self.last_line = None;
             self.fetching = key.is_some();
             let fetch = key.is_some().then_some(self.generation);
@@ -275,6 +337,7 @@ impl Tracker {
             return false;
         }
         self.fetching = false;
+        self.last_melodia_check = Some(now);
         match found {
             Ok(l) => {
                 self.lrc = l;
@@ -284,6 +347,32 @@ impl Tracker {
             Err(()) => self.failed_at = Some(now),
         }
         true
+    }
+
+    /// Melodia may cache its AMLL sheet after SMTC announced the track. Recheck only
+    /// the local cache, and preserve a working original when the sheet is still absent.
+    pub fn recheck_melodia(&mut self, now: std::time::Instant) -> Option<u64> {
+        if self.fetching || self.key.is_none() || self.lrc.as_ref().is_some_and(has_translation) ||
+            !self.last_melodia_check.is_some_and(|t| now.duration_since(t) >= MELODIA_RECHECK_AFTER)
+        {
+            return None;
+        }
+        self.generation += 1;
+        self.fetching = true;
+        Some(self.generation)
+    }
+
+    pub fn install_melodia(&mut self, generation: u64, sheet: Option<Lrc>, now: std::time::Instant) {
+        if generation != self.generation {
+            return;
+        }
+        self.fetching = false;
+        self.last_melodia_check = Some(now);
+        if let Some(lrc) = sheet.filter(|lrc| self.lrc.is_none() || has_translation(lrc)) {
+            self.lrc = Some(lrc);
+            self.failed_at = None;
+            self.last_line = None;
+        }
     }
 
     /// The lyric message for `pos_ms`, only when the line changed since the last call

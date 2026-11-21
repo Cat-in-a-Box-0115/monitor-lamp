@@ -42,7 +42,7 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
 | 0x18 | FOCUS | app → knob | `mode u8, label str[23]`: the program in front. Modes: 0 volume, 1 scroll, 2 zoom, 3 sideways, 4 undo/redo (dial extension only) |
 | 0x19 | VOLUME | app → knob | `value opt8` (0–100), `mute u8` (0 or 1). Default Windows playback endpoint. |
 | 0x1a | MEDIA_SOURCE | app → knob | `name str[23], can_seek u8, accent_rgb u32, track_id u32`. Empty clears the source. |
-| 0x1b | MEDIA_BACKGROUND | app → knob | Same chunk format as COVER, for the 360 × 360 darkened colour wash. |
+| 0x1b | MEDIA_BACKGROUND | app → knob | Same chunk format as COVER, for the darkened colour wash. Detent sends 120 × 120, scaled to fit the display. |
 | 0x1c | LYRICS_TRANSLATED | app → knob | LYRICS fields plus `translation str[95]`. |
 | 0x1d | DIAL_MODE | app → knob | `selection u8, app str[23], focus_id u32`: current picker choice and foreground identity. An empty app means no selectable window. |
 | 0x20 | PROVISION | app → knob | `ssid str[32], pass str[64], lamp_ip str[15], lamp_token str[32]` (token as 32 hex chars) |
