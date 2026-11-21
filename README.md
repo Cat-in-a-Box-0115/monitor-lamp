@@ -45,6 +45,22 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
 If the linker fails with `LNK1104` because the project's path is very long, point cargo's
 `target-dir` at a short folder in `.cargo/config.toml`.
 
+### Experimental Bluetooth
+
+Use BLE-enabled knob firmware and enable pairing on the knob before pairing it in Windows.
+Exit any running Detent instance, then launch the test build from PowerShell.
+
+```powershell
+cargo build --locked --features experimental-ble
+$env:DETENT_KNOB_BLE = '1'
+.\target\debug\detent.exe
+```
+
+Detent selects the sole paired device named `Knob`. If Windows has several candidates, set
+`DETENT_KNOB_BLE_ID` to the intended paired device's exact Windows ID before launching. A
+compatible USB connection takes priority. Setup details, weather location, and firmware updates
+are available over USB.
+
 ## Files
 - `src/main.rs`: window, tray, startup, scheduling, UI wiring
 - `src/miio.rs`: miIO protocol client; `src/lamp.rs` is the lamp wrapper and colour streaming

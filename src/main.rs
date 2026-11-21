@@ -10,7 +10,6 @@ mod focus;
 mod hooks;
 mod knob;
 #[cfg(feature = "experimental-ble")]
-#[allow(dead_code)] // Compiled separately until the session selector is integrated.
 mod knob_ble;
 mod lamp;
 mod media;
@@ -334,7 +333,12 @@ fn on_knob(m: detent::protocol::Msg) {
             if proto != detent::protocol::PROTO_VER {
                 log(&format!("knob: protocol {proto} differs from Detent's {}; update one of them", detent::protocol::PROTO_VER));
             }
-            ui_do(move |ui| ui.set_knob_text(format!("connected over usb · firmware {version}").into()));
+            ui_do(move |ui| {
+                if ui.get_knob_up() {
+                    let transport = if ui.get_knob_wired() { knob::Transport::Usb } else { knob::Transport::Bluetooth };
+                    ui.set_knob_text(format!("connected over {} · firmware {version}", transport.label()).into());
+                }
+            });
         }
         Msg::Log(text) => {
             log(&format!("knob says: {text}"));
@@ -413,11 +417,14 @@ fn show_media(_ui: &AppWindow, m: Option<media::Media>) {
     }
 }
 
-fn show_knob(ui: &AppWindow, up: bool) {
-    ui.set_knob_up(up);
-    ui.set_knob_text(if up { "connected over usb" } else { "not connected" }.into());
+fn show_knob(ui: &AppWindow, transport: Option<knob::Transport>) {
+    ui.set_knob_up(transport.is_some());
+    ui.set_knob_wired(transport == Some(knob::Transport::Usb));
+    ui.set_knob_text(transport.map_or_else(|| "not connected".into(),
+        |kind| format!("connected over {}", kind.label())).into());
     if let Some(p) = app().popup.upgrade() {
-        p.set_knob_text(if up { "knob usb" } else { "no knob" }.into());
+        p.set_knob_text(transport.map_or_else(|| "no knob".into(),
+            |kind| format!("knob {}", kind.label())).into());
     }
 }
 
@@ -549,7 +556,7 @@ fn wire_popup(p: &Popup, ui: &AppWindow) {
 
     ui.on_update_firmware(|| {
         let ui = app().ui.unwrap();
-        if ui.get_knob_up() && !ui.get_fw_busy() {
+        if ui.get_knob_wired() && !ui.get_fw_busy() {
             ui.set_fw_busy(true);
             thread::spawn(update_firmware);
         }

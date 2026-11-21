@@ -8,8 +8,11 @@ This is the shared reference for Detent (this repo, `src/protocol.rs`) and the k
 - **USB:** the knob is a composite device with **VID `0x303A`** (Espressif) and **PID `0x8D01`** (this project).
   - HID consumer control: volume up/down, mute, play/pause, next, previous. Windows handles these without the app.
   - CDC serial: the data channel below. Detent finds the port by VID/PID and ignores the baud rate.
-- **BLE (wireless builds, later):** HID-over-GATT carries the same keys, and a custom GATT service carries the same
-  frames, split across writes and notifications.
+- **Bluetooth (experimental):** HID-over-GATT carries the same keys. The encrypted custom service
+  `edd51a29-b9f2-449c-82e4-b84640dfc3af` carries the same frames, split across writes with response
+  (`edd51a2a-b9f2-449c-82e4-b84640dfc3af`) and notifications (`edd51a2b-b9f2-449c-82e4-b84640dfc3af`).
+  Detent uses a paired device and switches to USB after a compatible HELLO. Firmware transfers,
+  provisioning, weather location, time sync, cover art and media backgrounds use USB.
 
 ## Framing
 

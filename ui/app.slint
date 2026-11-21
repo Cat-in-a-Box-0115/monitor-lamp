@@ -591,6 +591,7 @@ export component AppWindow inherits Window {
     // knob
     in property <string> knob-text: "not connected";
     in property <bool> knob-up;
+    in property <bool> knob-wired;
     in-out property <string> provision-result;
     in property <string> weather-result;
     in property <string> fw-result;
@@ -999,7 +1000,7 @@ export component AppWindow inherits Window {
                 spacing: 12px;
                 Button {
                     text: "set up knob";
-                    enabled: root.knob-up && !root.fw-busy;
+                    enabled: root.knob-wired && !root.fw-busy;
                     clicked => {
                         root.provision(ssid.text, pass.text);
                         pass.text = "";
@@ -1018,7 +1019,7 @@ export component AppWindow inherits Window {
                 spacing: 12px;
                 Button {
                     text: "set weather location";
-                    enabled: root.knob-up && !root.fw-busy;
+                    enabled: root.knob-wired && !root.fw-busy;
                     clicked => { root.weather-location(weather-lat.text, weather-lon.text); }
                 }
                 Muted { text: root.weather-result; font-size: 11px; wrap: word-wrap; horizontal-stretch: 1; }
@@ -1028,7 +1029,7 @@ export component AppWindow inherits Window {
                 spacing: 12px;
                 Button {
                     text: "update firmware";
-                    enabled: root.knob-up && !root.fw-busy;
+                    enabled: root.knob-wired && !root.fw-busy;
                     clicked => { root.update-firmware(); }
                 }
                 Muted { text: root.fw-result; font-size: 11px; wrap: word-wrap; horizontal-stretch: 1; }

@@ -95,9 +95,10 @@ impl Drop for Notifications {
 }
 
 pub struct GattPort {
-    notifications: Notifications,
+    _notifications: Notifications,
     rx: GattCharacteristic,
     session: GattSession,
+    _service: GattDeviceService,
     device: BluetoothLEDevice,
     incoming: Receiver<Vec<u8>>,
     bad_stream: Arc<AtomicBool>,
@@ -129,7 +130,7 @@ impl GattPort {
         let id = match matches.as_slice() {
             [id] => id,
             [] => return Err(io::Error::new(ErrorKind::NotFound, "no paired BLE knob")),
-            _ => return Err(io::Error::new(ErrorKind::InvalidInput, "choose a paired BLE knob in Settings")),
+            _ => return Err(io::Error::new(ErrorKind::InvalidInput, "set DETENT_KNOB_BLE_ID to the exact paired Windows device ID")),
         };
         let device = complete(BluetoothLEDevice::FromIdAsync(id).map_err(win_error)?, deadline)?;
         let found = complete(
@@ -173,8 +174,8 @@ impl GattPort {
             .map_err(win_error)?;
         require_success(complete(subscribe, deadline)?)?;
         notifications.enabled = true;
-        Ok(Self { notifications, rx, session, device, incoming, bad_stream, partial: Vec::new(),
-                  offset: 0, _apartment: apartment })
+        Ok(Self { _notifications: notifications, rx, session, _service: service, device, incoming,
+                  bad_stream, partial: Vec::new(), offset: 0, _apartment: apartment })
     }
 }
 
@@ -184,21 +185,34 @@ impl Read for GattPort {
         if self.bad_stream.load(Ordering::Relaxed) {
             return Err(io::Error::new(ErrorKind::BrokenPipe, "invalid or dropped BLE notification"));
         }
-        if self.offset == self.partial.len() {
-            self.partial = match self.incoming.try_recv() {
-                Ok(chunk) => chunk,
-                Err(TryRecvError::Empty) if self.device.ConnectionStatus().map_err(win_error)?
-                    == BluetoothConnectionStatus::Connected =>
-                    return Err(io::Error::new(ErrorKind::TimedOut, "no BLE bytes waiting")),
-                Err(_) => return Err(io::Error::new(ErrorKind::BrokenPipe, "the BLE knob disconnected")),
-            };
-            self.offset = 0;
+        match copy_notifications(&self.incoming, &mut self.partial, &mut self.offset, out) {
+            Ok(count) => Ok(count),
+            Err(TryRecvError::Empty) if self.device.ConnectionStatus().map_err(win_error)?
+                == BluetoothConnectionStatus::Connected =>
+                Err(io::Error::new(ErrorKind::TimedOut, "no BLE bytes waiting")),
+            Err(_) => Err(io::Error::new(ErrorKind::BrokenPipe, "the BLE knob disconnected")),
         }
-        let count = out.len().min(self.partial.len() - self.offset);
-        out[..count].copy_from_slice(&self.partial[self.offset..self.offset + count]);
-        self.offset += count;
-        Ok(count)
     }
+}
+
+fn copy_notifications(queue: &Receiver<Vec<u8>>, partial: &mut Vec<u8>, offset: &mut usize,
+                      out: &mut [u8]) -> Result<usize, TryRecvError> {
+    let mut filled = 0;
+    while filled < out.len() {
+        if *offset == partial.len() {
+            match queue.try_recv() {
+                Ok(chunk) => *partial = chunk,
+                Err(_) if filled > 0 => break,
+                Err(error) => return Err(error),
+            }
+            *offset = 0;
+        }
+        let count = (out.len() - filled).min(partial.len() - *offset);
+        out[filled..filled + count].copy_from_slice(&partial[*offset..*offset + count]);
+        *offset += count;
+        filled += count;
+    }
+    Ok(filled)
 }
 
 impl Write for GattPort {
@@ -235,4 +249,24 @@ impl Write for GattPort {
     }
 
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combines_notifications_and_preserves_partial_fragment() {
+        let (tx, rx) = mpsc::sync_channel(3);
+        tx.send(vec![1, 2]).unwrap();
+        tx.send(vec![3]).unwrap();
+        tx.send(vec![4, 5, 6]).unwrap();
+        let (mut pending, mut offset) = (Vec::new(), 0);
+        let mut out = [0; 4];
+        assert_eq!(copy_notifications(&rx, &mut pending, &mut offset, &mut out), Ok(4));
+        assert_eq!(out, [1, 2, 3, 4]);
+        assert_eq!(copy_notifications(&rx, &mut pending, &mut offset, &mut out), Ok(2));
+        assert_eq!(&out[..2], &[5, 6]);
+        assert_eq!(copy_notifications(&rx, &mut pending, &mut offset, &mut out), Err(TryRecvError::Empty));
+    }
 }

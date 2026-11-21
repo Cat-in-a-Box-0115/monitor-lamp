@@ -3,7 +3,7 @@
 // The snapshot always holds the latest state, so a (re)connected knob gets everything at once.
 
 use crate::audio::{self, Cmd};
-use crate::knob::{self, FwEvent, Out};
+use crate::knob::{self, FwEvent, Out, Transport};
 use crate::media::{self, Media, ART_KNOB};
 use crate::stats::Sampler;
 use crate::winutil::log;
@@ -65,16 +65,18 @@ struct Companion {
 
 #[derive(Default)]
 struct Connection {
-    up: bool,
+    transport: Option<Transport>,
     generation: u64,
 }
 
 impl Connection {
+    fn wired(&self) -> bool { self.transport == Some(Transport::Usb) }
+
     fn admit_update(&mut self, generation: u64) -> bool {
-        if !self.up || self.generation != generation {
+        if !self.wired() || self.generation != generation {
             return false;
         }
-        self.up = false;
+        self.transport = None;
         true
     }
 }
@@ -230,7 +232,7 @@ fn ticker() {
             if tick % 10 == 0 {
                 let st = sampler.sample();
                 co.snap.lock().unwrap().stats = Some(st.clone());
-                if co.connection.lock().unwrap().up {
+                if co.connection.lock().unwrap().transport.is_some() {
                     send(st);
                 }
             }
@@ -365,7 +367,7 @@ fn from_knob(m: Msg, rest: &(dyn Fn(Msg) + Send)) {
 /// `show_monitor` runs when the monitor's brightness is first read and whenever it changes.
 pub fn start(
     show_media: impl Fn(Option<Media>) + Send + Sync + 'static,
-    on_conn: impl Fn(bool) + Send + 'static,
+    on_conn: impl Fn(Option<Transport>) + Send + 'static,
     on_knob: impl Fn(Msg) + Send + 'static,
     show_monitor: impl Fn(Option<u8>) + Send + 'static,
 ) {
@@ -375,9 +377,9 @@ pub fn start(
     let tx = knob::start(
         snap.clone(),
         move |m| from_knob(m, &on_knob),
-        move |up, generation| {
-            *link_connection.lock().unwrap() = Connection { up, generation };
-            on_conn(up);
+        move |transport, generation| {
+            *link_connection.lock().unwrap() = Connection { transport, generation };
+            on_conn(transport);
         },
     );
     // These report from their own threads, possibly before C is set, so they use their own handles
@@ -429,27 +431,29 @@ pub fn start(
 /// Identifies the verified session when the picker opens; a reconnect invalidates it.
 pub fn update_target() -> Option<u64> {
     let state = C.get()?.connection.lock().unwrap();
-    state.up.then_some(state.generation)
+    state.wired().then_some(state.generation)
 }
 
 /// Sends Wi-Fi and lamp details to the knob ("Set up knob"). The password isn't kept anywhere.
 pub fn provision(ssid: String, pass: String, lamp_ip: String, lamp_token: String) -> bool {
     let Some(co) = C.get() else { return false };
     let state = co.connection.lock().unwrap();
-    if !state.up {
+    if !state.wired() {
         return false;
     }
     log("knob: sending set-up details");
-    co.tx.send(Out::Msg(Msg::Provision { ssid, pass, lamp_ip, lamp_token })).is_ok()
+    co.tx.send(Out::Wired { msg: Msg::Provision { ssid, pass, lamp_ip, lamp_token },
+        generation: state.generation }).is_ok()
 }
 
 pub fn set_weather_location(lat: f64, lon: f64) -> bool {
     let Some(co) = C.get() else { return false };
     let state = co.connection.lock().unwrap();
-    if !state.up {
+    if !state.wired() {
         return false;
     }
-    co.tx.send(Out::Msg(Msg::WeatherLocation { lat: format!("{lat:.6}"), lon: format!("{lon:.6}") })).is_ok()
+    co.tx.send(Out::Wired { msg: Msg::WeatherLocation { lat: format!("{lat:.6}"), lon: format!("{lon:.6}") },
+        generation: state.generation }).is_ok()
 }
 
 /// The per-app knob modes (from settings); the program in front is checked again
@@ -481,11 +485,13 @@ mod tests {
 
     #[test]
     fn firmware_admission_rejects_device_changes_and_closes_control_admission() {
-        let mut state = Connection { up: true, generation: 2 };
+        let mut state = Connection { transport: Some(Transport::Bluetooth), generation: 2 };
+        assert!(!state.admit_update(2));
+        state.transport = Some(Transport::Usb);
         assert!(!state.admit_update(1));
-        assert!(state.up);
+        assert!(state.wired());
         assert!(state.admit_update(2));
-        assert!(!state.up);
+        assert!(!state.wired());
         assert!(!state.admit_update(2));
     }
 
