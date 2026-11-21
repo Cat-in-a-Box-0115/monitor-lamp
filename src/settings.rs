@@ -13,10 +13,10 @@ pub struct Settings {
     pub open_at_login: bool,
     pub start_hidden: bool,
     pub close_to_tray: bool,
+    /// Index into KNOB_COLOURS, with Teal at index zero for older settings.
+    pub knob_colour: usize,
     pub lyric_translations: bool,
     pub show_browser_media: bool,
-    /// Additional source app names or Windows media session IDs.
-    pub media_allow_list: Vec<String>,
     pub on_at_login: bool,
     pub backlight_with_main: bool,
     pub off_at_shutdown: bool,
@@ -54,6 +54,26 @@ pub struct Circadian {
     pub night_level: u32,
 }
 
+pub const KNOB_COLOURS: [(&str, u32); 7] = [
+    ("Teal", crate::protocol::DEFAULT_UI_ACCENT),
+    ("Blue", 0x4c8dff),
+    ("Violet", 0x9b7bff),
+    ("Pink", 0xff6fa8),
+    ("Lime", 0xa6e05a),
+    ("Amber", 0xf2a93b),
+    ("White", 0xe8e8e8),
+];
+
+impl Settings {
+    pub fn knob_colour_index(&self) -> usize {
+        if self.knob_colour < KNOB_COLOURS.len() { self.knob_colour } else { 0 }
+    }
+
+    pub fn knob_accent(&self) -> u32 {
+        KNOB_COLOURS[self.knob_colour_index()].1
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -62,9 +82,9 @@ impl Default for Settings {
             open_at_login: true,
             start_hidden: true,
             close_to_tray: true,
+            knob_colour: 0,
             lyric_translations: true,
             show_browser_media: false,
-            media_allow_list: Vec::new(),
             on_at_login: true,
             backlight_with_main: true,
             off_at_shutdown: true,

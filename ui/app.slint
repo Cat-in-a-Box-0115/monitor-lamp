@@ -14,13 +14,15 @@ export struct FlowItem {
     c1: color, c2: color, c3: color, c4: color, c5: color,
 }
 
+export struct KnobColour { name: string, fill: color }
+
 export struct Prefs {
+    knob-colour: int,
     open-at-login: bool,
     start-hidden: bool,
     close-to-tray: bool,
     lyric-translations: bool,
     show-browser-media: bool,
-    media-allow-list: string,
     on-at-login: bool,
     off-at-shutdown: bool,
     sleep-wake: bool,
@@ -579,6 +581,8 @@ export component AppWindow inherits Window {
 
     // settings
     in property <Prefs> prefs;
+    in property <[KnobColour]> knob-colours;
+    callback set-knob-colour(int);
     in-out property <float> wind-down: 180;
     in-out property <float> day-temp: 5000;
     in-out property <float> night-temp: 2700;
@@ -1036,6 +1040,21 @@ export component AppWindow inherits Window {
             }
             Rectangle { height: 10px; }
             Muted { text: root.modes-text; font-size: 11px; wrap: word-wrap; }
+            Muted {
+                text: "Knob colour · " + root.knob-colours[root.prefs.knob-colour].name;
+            }
+            HorizontalLayout {
+                spacing: 14px;
+                for preset[i] in root.knob-colours: Swatch {
+                    fill: preset.fill;
+                    selected: root.prefs.knob-colour == i;
+                    accessible-role: button;
+                    accessible-label: preset.name;
+                    accessible-action-default => { root.set-knob-colour(i); }
+                    clicked => { root.set-knob-colour(i); }
+                }
+            }
+            Rectangle { height: 6px; }
             Toggle {
                 label: "show lyric translations";
                 checked: root.prefs.lyric-translations;
@@ -1045,19 +1064,6 @@ export component AppWindow inherits Window {
                 label: "show browser media";
                 checked: root.prefs.show-browser-media;
                 toggled(v) => { root.set-bool("showBrowserMedia", v); }
-            }
-            HorizontalLayout {
-                spacing: 12px;
-                allowed-media := Field {
-                    label: "allowed media apps";
-                    placeholder: "e.g. Chrome, Firefox";
-                    text: root.prefs.media-allow-list;
-                    accepted(t) => { root.set-text("mediaAllowList", t); }
-                }
-                Button {
-                    text: "save";
-                    clicked => { root.set-text("mediaAllowList", allowed-media.text); }
-                }
             }
             Rectangle { height: 6px; }
             Muted { text: "cpu temperature needs afterburner's cpu sensor on"; font-size: 11px; wrap: word-wrap; }

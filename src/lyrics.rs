@@ -12,48 +12,96 @@ pub enum Found {
     None,
 }
 
-/// Melodia's Windows AMLL cache names files by service ID. Match the song metadata
-/// inside the TTML because Windows media sessions carry the title and artist.
-pub fn melodia_cached(dir: &Path, key: &TrackKey) -> Option<Lrc> {
-    const MAX_SHEET: u64 = 512 * 1024;
-    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
-        let path = entry.path();
-        if path.extension()?.to_str()? != "ttml" || !entry.file_type().ok()?.is_file() {
-            return None;
-        }
-        let mut text = String::new();
-        std::fs::File::open(path).ok()?.take(MAX_SHEET + 1).read_to_string(&mut text).ok()?;
-        (text.len() as u64 <= MAX_SHEET).then(|| parse_melodia(&text, key)).flatten()
-    })
+pub struct MelodiaSheet {
+    pub path: PathBuf,
+    pub lyrics: Lrc,
 }
 
-fn parse_melodia(text: &str, key: &TrackKey) -> Option<Lrc> {
-    let doc = roxmltree::Document::parse(text).ok()?;
+/// The cache is keyed by service IDs. Match TTML metadata against the Windows session.
+pub fn melodia_cached(dir: &Path, key: &TrackKey) -> Result<MelodiaSheet, String> {
+    const MAX_SHEET: u64 = 512 * 1024;
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("cache unavailable ({e})"))?;
+    let mut reason = SheetMiss::NoTtml;
+    let mut best: Option<(usize, MelodiaSheet)> = None;
+    let title = normalize_metadata(&key.title);
+    let artist = normalize_metadata(&key.artist);
+    for entry in entries {
+        let Ok(entry) = entry else { reason = reason.max(SheetMiss::Unreadable); continue };
+        let path = entry.path();
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ttml")) {
+            continue;
+        }
+        let mut text = String::new();
+        let parsed = (|| {
+            if !entry.file_type().map_err(|_| SheetMiss::Unreadable)?.is_file() {
+                return Err(SheetMiss::NoTtml);
+            }
+            std::fs::File::open(&path).map_err(|_| SheetMiss::Unreadable)?
+                .take(MAX_SHEET + 1).read_to_string(&mut text).map_err(|_| SheetMiss::Unreadable)?;
+            if text.len() as u64 > MAX_SHEET { return Err(SheetMiss::Unreadable); }
+            parse_melodia(&text, &title, &artist, key.dur_s)
+        })();
+        match parsed {
+            Ok(lyrics) => {
+                let count = lyrics.translations.iter().flatten().count();
+                if best.as_ref().is_none_or(|(n, old)| count > *n || (count == *n && path < old.path)) {
+                    best = Some((count, MelodiaSheet { path, lyrics }));
+                }
+            }
+            Err(miss) => reason = reason.max(miss),
+        }
+    }
+    best.map(|(_, sheet)| sheet).ok_or_else(|| reason.describe().into())
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum SheetMiss { NoTtml, Unreadable, InvalidXml, Title, Artist, NoTimedLines, Duration }
+
+impl SheetMiss {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::NoTtml => "cache has no TTML files",
+            Self::Unreadable => "TTML files unreadable or too large",
+            Self::InvalidXml => "invalid TTML XML",
+            Self::Title => "no TTML title matches",
+            Self::Artist => "TTML title matches but artist credits differ",
+            Self::NoTimedLines => "matching TTML has no timed originals",
+            Self::Duration => "matching TTML extends past the track duration",
+        }
+    }
+}
+
+fn normalize_metadata(value: &str) -> String {
+    icu_normalizer::ComposingNormalizer::new_nfkc().normalize(value)
+        .replace('〜', "~").to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn role<'a>(node: roxmltree::Node<'a, '_>) -> Option<&'a str> {
+    node.attributes().find(|attr| attr.name() == "role").map(|attr| attr.value())
+}
+
+fn parse_melodia(text: &str, title: &str, artist: &str, dur_s: u32) -> Result<Lrc, SheetMiss> {
+    let doc = roxmltree::Document::parse(text).map_err(|_| SheetMiss::InvalidXml)?;
     let metadata = |name| doc.descendants().filter_map(move |n| {
         (n.has_tag_name("meta") && n.attribute("key") == Some(name))
             .then(|| n.attribute("value")).flatten()
-            .map(|value| value.trim().to_lowercase()).filter(|value| !value.is_empty())
+            .map(normalize_metadata).filter(|value| !value.is_empty())
     });
-    let title = key.title.trim().to_lowercase();
-    let artist = key.artist.trim().to_lowercase();
-    if !metadata("musicName").any(|name| name == title) ||
-        !matches_melodia_artists(metadata("artists").collect(), &artist)
-    {
-        return None;
-    }
+    if !metadata("musicName").any(|name| name == title) { return Err(SheetMiss::Title); }
+    if !matches_melodia_artists(metadata("artists").collect(), artist) { return Err(SheetMiss::Artist); }
     let mut lines = Vec::new();
     for p in doc.descendants().filter(|n| n.has_tag_name("p")) {
         let Some(ms) = p.attribute("begin").and_then(ttml_stamp) else { continue };
         let text: String = p.descendants().filter(|n| {
             n.is_text() && !n.ancestors().take_while(|a| *a != p).any(|a| {
-                a.attributes().any(|attr| attr.name() == "role")
+                matches!(role(a), Some("x-bg" | "x-translation" | "x-roman" | "x-romanization"))
             })
         }).filter_map(|n| n.text()).collect();
         let text = text.trim();
         if !text.is_empty() {
             let translated: Vec<_> = p.descendants().filter(|n| {
-                n.is_element() && n.attributes().any(|a| a.name() == "role" && a.value() == "x-translation")
-                    && !n.ancestors().skip(1).take_while(|a| *a != p).any(|a| a.attributes().any(|attr| attr.name() == "role"))
+                role(*n) == Some("x-translation") && !n.ancestors().skip(1).take_while(|a| *a != p)
+                    .any(|a| matches!(role(a), Some("x-bg" | "x-translation")))
             }).map(|n| n.descendants().filter(|child| child.is_text()).filter_map(|child| child.text()).collect::<String>())
                 .collect();
             let translated = translated.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
@@ -61,28 +109,33 @@ fn parse_melodia(text: &str, key: &TrackKey) -> Option<Lrc> {
         }
     }
     lines.sort_by_key(|(line, _)| line.0);
-    if key.dur_s != 0 && lines.last()?.0.0 / 1000 > key.dur_s.saturating_add(3) {
-        return None;
-    }
-    if lines.is_empty() { return None; }
+    let Some(last) = lines.last() else { return Err(SheetMiss::NoTimedLines) };
+    if dur_s != 0 && last.0.0 / 1000 > dur_s.saturating_add(3) { return Err(SheetMiss::Duration); }
     let (lines, translations) = lines.into_iter().unzip();
-    Some(Lrc { lines, translations })
+    Ok(Lrc { lines, translations })
 }
 
-// Melodia joins SMTC credits with commas; AMLL can store each credit in its own meta tag.
-fn matches_melodia_artists(mut cached: Vec<String>, artist: &str) -> bool {
-    if cached.len() == 1 {
-        return cached[0] == artist;
-    }
-    let mut credits: Vec<&str> = artist.split(',').map(str::trim).collect();
+fn artist_credits(value: &str) -> impl Iterator<Item = &str> {
+    value.split([',', '、', ';']).flat_map(|credit| credit.split(" / "))
+        .map(str::trim).filter(|credit| !credit.is_empty())
+}
+
+// SMTC and AMLL can put the same credits in one string or in separate metadata tags.
+fn matches_melodia_artists(cached: Vec<String>, artist: &str) -> bool {
+    let mut credits: Vec<_> = artist_credits(artist).collect();
+    let mut cached: Vec<_> = cached.iter().flat_map(|credit| artist_credits(credit)).collect();
     credits.sort_unstable();
     cached.sort_unstable();
-    credits.into_iter().eq(cached.iter().map(String::as_str))
+    !credits.is_empty() && cached == credits
 }
 
 fn ttml_stamp(value: &str) -> Option<u32> {
-    // Melodia's AMLL cache uses both clock time and bare decimal seconds.
-    if value.contains(':') {
+    // TTML can have an hour field, while AMLL also uses LRC-style and bare-second times.
+    if let Some((first, rest)) = value.split_once(':') {
+        if let Some((minutes, _)) = rest.split_once(':') {
+            if minutes.parse::<u32>().ok()? >= 60 { return None; }
+            return first.parse::<u32>().ok()?.checked_mul(3_600_000)?.checked_add(lrc::stamp(rest)?);
+        }
         return lrc::stamp(value);
     }
     let value = value.strip_suffix('s').unwrap_or(value);
@@ -159,6 +212,10 @@ fn fetch(title: &str, artist: &str, dur_s: u32) -> Result<Option<String>, String
 mod tests {
     use super::*;
 
+    fn parse_fixture(xml: &str, key: &TrackKey) -> Result<Lrc, SheetMiss> {
+        parse_melodia(xml, &normalize_metadata(&key.title), &normalize_metadata(&key.artist), key.dur_s)
+    }
+
     #[test]
     fn reads_melodia_original_lines_for_matching_track() {
         let xml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:amll="urn:amll" xmlns:ttm="urn:ttm">
@@ -168,7 +225,7 @@ mod tests {
           <span ttm:role="x-translation">星星落下</span><span ttm:role="x-bg">(echo)</span></p></div></body>
         </tt>"#;
         let mut key = TrackKey { title: " 夜空 ".into(), artist: "星のバンド".into(), dur_s: 200 };
-        let lyrics = parse_melodia(xml, &key).unwrap();
+        let lyrics = parse_fixture(xml, &key).unwrap();
         assert_eq!(lyrics.lines, vec![(4100, "星が降る".into())]);
         assert_eq!(lyrics.translations, vec![Some("星星落下".into())]);
         let now = std::time::Instant::now();
@@ -180,7 +237,7 @@ mod tests {
         assert!(tracker.line(4100, true).is_none());
         assert!(tracker.line(4100, false).is_some());
         key.artist = "Another artist".into();
-        assert!(parse_melodia(xml, &key).is_none());
+        assert!(parse_fixture(xml, &key).is_err());
     }
 
     #[test]
@@ -188,6 +245,9 @@ mod tests {
         assert_eq!(ttml_stamp("15.385"), Some(15_385));
         assert_eq!(ttml_stamp("22.676s"), Some(22_676));
         assert_eq!(ttml_stamp("00:18.855"), Some(18_855));
+        assert_eq!(ttml_stamp("00:00:04.100"), Some(4_100));
+        assert_eq!(ttml_stamp("01:01:04.100"), Some(3_664_100));
+        assert_eq!(ttml_stamp("00:60:00.001"), None);
         assert_eq!(ttml_stamp("-1.5"), None);
     }
 
@@ -198,13 +258,35 @@ mod tests {
           <amll:meta key="artists" value="Singer A"/><amll:meta key="artists" value="歌手B"/>
           </metadata></head><body><div><p begin="4.100">星が降る
           <span ttm:role="x-translation">星星落下</span></p></div></body></tt>"#;
-        let mut key = TrackKey { title: "夜空".into(), artist: "歌手B, singer a".into(), dur_s: 200 };
-        let lyrics = parse_melodia(xml, &key).unwrap();
+        let mut key = TrackKey { title: "夜空".into(), artist: "歌手Ｂ、Ｓｉｎｇｅｒ　Ａ".into(), dur_s: 200 };
+        let lyrics = parse_fixture(xml, &key).unwrap();
         assert_eq!(lyrics.translations, vec![Some("星星落下".into())]);
         key.artist = "Singer A, Singer C".into();
-        assert!(parse_melodia(xml, &key).is_none());
+        assert!(parse_fixture(xml, &key).is_err());
         key.artist = "Singer A".into();
-        assert!(parse_melodia(xml, &key).is_none());
+        assert!(parse_fixture(xml, &key).is_err());
+    }
+
+    #[test]
+    fn cache_prefers_translated_sheet_and_reports_artist_mismatches() {
+        let dir = std::env::temp_dir().join(format!("detent-melodia-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("a.ttml");
+        let translated = dir.join("b.TTML");
+        let xml = r#"<tt xmlns:amll="urn:amll" xmlns:ttm="urn:ttm"><head><metadata>
+            <amll:meta key="musicName" value="迷星叫〜ライブ"/>
+            <amll:meta key="artists" value="MyGO!!!!!, Guest"/>
+            </metadata></head><body><div><p begin="0.1"><span ttm:role="x-vocal">歌</span>{}</p></div></body></tt>"#;
+        std::fs::write(&plain, xml.replace("{}", "")).unwrap();
+        std::fs::write(&translated, xml.replace("{}", r#"<span ttm:role="x-vocal">
+            <span ttm:role="x-translation">歌曲</span></span>"#)).unwrap();
+        let mut key = TrackKey { title: "迷星叫～ﾗｲﾌﾞ".into(), artist: "Guest，ＭｙＧＯ！！！！！".into(), dur_s: 200 };
+        let found = melodia_cached(&dir, &key).unwrap();
+        assert_eq!(found.path, translated);
+        assert_eq!(found.lyrics.lines, [(100, "歌".into())]);
+        assert_eq!(found.lyrics.translations, [Some("歌曲".into())]);
+        key.artist = "Another artist".into();
+        assert_eq!(melodia_cached(&dir, &key).err().as_deref(), Some("TTML title matches but artist credits differ"));
     }
 
     #[test]
@@ -224,13 +306,18 @@ mod tests {
 
         let second_check = first_check + MELODIA_RECHECK_AFTER;
         let pending = tracker.recheck_melodia(second_check).unwrap();
+        let local = lrc::parse("[00:01.00]星").unwrap();
+        tracker.install_melodia(pending, Some(local), second_check);
+        assert!(matches!(tracker.line(1100, true), Some(crate::protocol::Msg::Lyrics { cur, .. }) if cur == "星"));
+        let third_check = second_check + MELODIA_RECHECK_AFTER;
+        let pending = tracker.recheck_melodia(third_check).unwrap();
         let mut translated = lrc::parse("[00:01.00]星が降る").unwrap();
         translated.translations = vec![Some("星星落下".into())];
-        tracker.install_melodia(initial, Some(translated.clone()), second_check);
+        tracker.install_melodia(initial, Some(translated.clone()), third_check);
         assert!(tracker.line(1100, true).is_none());
-        tracker.install_melodia(pending, Some(translated), second_check);
+        tracker.install_melodia(pending, Some(translated), third_check);
         assert!(matches!(tracker.line(1100, true), Some(crate::protocol::Msg::LyricsTranslated { .. })));
-        assert!(tracker.recheck_melodia(second_check + MELODIA_RECHECK_AFTER).is_none());
+        assert!(tracker.recheck_melodia(third_check + MELODIA_RECHECK_AFTER).is_none());
     }
 
     #[test]
@@ -368,7 +455,7 @@ impl Tracker {
         }
         self.fetching = false;
         self.last_melodia_check = Some(now);
-        if let Some(lrc) = sheet.filter(|lrc| self.lrc.is_none() || has_translation(lrc)) {
+        if let Some(lrc) = sheet.filter(|lrc| self.lrc.as_ref() != Some(lrc)) {
             self.lrc = Some(lrc);
             self.failed_at = None;
             self.last_line = None;

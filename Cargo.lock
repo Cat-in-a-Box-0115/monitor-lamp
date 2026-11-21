@@ -1066,6 +1066,7 @@ dependencies = [
  "aes",
  "cbc",
  "hex",
+ "icu_normalizer",
  "image",
  "md-5",
  "png 0.17.16",

@@ -691,9 +691,9 @@ fn show_settings(ui: &AppWindow) {
         open_at_login: st.open_at_login,
         start_hidden: st.start_hidden,
         close_to_tray: st.close_to_tray,
+        knob_colour: st.knob_colour_index() as i32,
         lyric_translations: st.lyric_translations,
         show_browser_media: st.show_browser_media,
-        media_allow_list: st.media_allow_list.join(", ").into(),
         on_at_login: st.on_at_login,
         off_at_shutdown: st.off_at_shutdown,
         sleep_wake: st.sleep_wake,
@@ -992,6 +992,19 @@ fn wire_callbacks(ui: &AppWindow) {
         if app().sync.running() { stop_sync(&ui) } else { start_sync(&ui) }
     });
 
+    ui.set_knob_colours(ModelRc::new(VecModel::from_iter(detent::settings::KNOB_COLOURS.map(|(name, rgb)| KnobColour {
+        name: name.into(), fill: slint::Color::from_argb_encoded(0xff00_0000 | rgb),
+    }))));
+    let u = w.clone();
+    ui.on_set_knob_colour(move |index| {
+        let index = index as usize;
+        if index < detent::settings::KNOB_COLOURS.len() {
+            let st = update_settings(true, |s| s.knob_colour = index);
+            companion::set_knob_accent(st.knob_accent());
+            show_settings(&u.unwrap());
+        }
+    });
+
     let u = w.clone();
     ui.on_set_bool(move |key, v| {
         let ui = u.unwrap();
@@ -1055,14 +1068,6 @@ fn wire_callbacks(ui: &AppWindow) {
     let u = w.clone();
     ui.on_set_text(move |key, t| {
         let t = t.trim().to_string();
-        if key == "mediaAllowList" {
-            update_settings(true, |s| {
-                s.media_allow_list = t.split(',').map(str::trim).filter(|n| !n.is_empty())
-                    .take(32).map(str::to_owned).collect();
-            });
-            show_settings(&u.unwrap());
-            return;
-        }
         if circadian::to_minutes(&t).is_none() {
             return;
         }

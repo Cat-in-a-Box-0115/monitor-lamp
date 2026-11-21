@@ -103,6 +103,13 @@ fn time_msg() -> Msg {
     Msg::Time { unix, tz_min: crate::winutil::utc_offset_minutes() }
 }
 
+pub fn set_knob_accent(rgb: u32) {
+    if let Some(co) = C.get() {
+        co.snap.lock().unwrap().ui_accent = rgb;
+        let _ = co.tx.send(Out::Msg(Msg::UiAccent { rgb }));
+    }
+}
+
 fn set_lyrics(m: Msg) {
     c().snap.lock().unwrap().lyrics = m.clone();
     send(m);
@@ -113,30 +120,35 @@ fn key_of(m: &Option<Media>) -> Option<TrackKey> {
 }
 
 /// Starts a lyrics lookup for generation `generation` on its own thread; never blocks the caller
-fn fetch_lyrics(generation: u64, key: TrackKey, local_only: bool) {
+fn fetch_lyrics(generation: u64, key: TrackKey, local_only: bool, log_lookup: bool) {
     thread::spawn(move || {
         let dir = detent::settings::dir().join("lyrics");
-        let melodia = std::env::var_os("LOCALAPPDATA")
-            .map(|p| std::path::PathBuf::from(p).join("Melodia/cache/lyrics/amll"));
-        let local = || melodia.as_ref().and_then(|p| lyrics::melodia_cached(p, &key));
+        let cached = std::env::var_os("LOCALAPPDATA")
+            .ok_or_else(|| "LOCALAPPDATA is unavailable".to_string())
+            .and_then(|p| lyrics::melodia_cached(&std::path::PathBuf::from(p).join("Melodia/cache/lyrics/amll"), &key));
+        if log_lookup {
+            let enabled = crate::settings().lyric_translations;
+            let (result, translated) = match &cached {
+                Ok(sheet) => (format!("matched {:?}", sheet.path), sheet.lyrics.translations.iter().flatten().count()),
+                Err(reason) => (format!("no match ({reason})"), 0),
+            };
+            log(&format!("lyrics: {:?} / {:?}: Melodia {result}, {translated} translated lines (translation enabled: {enabled})",
+                key.title, key.artist));
+        }
+        let local = cached.ok().map(|sheet| sheet.lyrics);
         if local_only {
-            let found = local();
-            c().playing.lock().unwrap().lyrics.install_melodia(generation, found, Instant::now());
+            c().playing.lock().unwrap().lyrics.install_melodia(generation, local, Instant::now());
             return;
         }
-        let result = local().map(Found::Synced).map_or_else(
-            || lyrics::get(&dir, &key.title, &key.artist, key.dur_s),
-            Ok,
-        );
-        let found = match result {
-            Ok(Found::Synced(l)) => Ok(Some(l)),
-            Ok(Found::None) => Ok(local()),
-            Err(e) => {
-                log(&format!("lyrics: {e}"));
-                local().map(Some).ok_or(())
-            }
+        let found = match local {
+            Some(sheet) => Ok(Some(sheet)),
+            None => match lyrics::get(&dir, &key.title, &key.artist, key.dur_s) {
+                Ok(Found::Synced(sheet)) => Ok(Some(sheet)),
+                Ok(Found::None) => Ok(None),
+                Err(e) => { log(&format!("lyrics: {e}")); Err(()) }
+            },
         };
-        // Installed only if the track hasn't changed meanwhile (checked under the same lock)
+        // Installed only if the track hasn’t changed while this worker was looking it up.
         c().playing.lock().unwrap().lyrics.install(generation, found, Instant::now());
     });
 }
@@ -157,48 +169,45 @@ fn check_lyrics() {
     };
     drop(playing);
     if let (Some(g), Some(k)) = (change.fetch.or(delayed_melodia), key) {
-        fetch_lyrics(g, k, delayed_melodia.is_some());
+        fetch_lyrics(g, k, delayed_melodia.is_some(), change.new_track);
     }
 }
 
 fn on_media(m: Option<Media>, show: &(dyn Fn(Option<Media>) + Send + Sync)) {
     let co = c();
     let mut playing = co.playing.lock().unwrap();
+    let now = Instant::now();
+    if let (Some(previous), Some(next)) = (&playing.media, &m) {
+        if previous.track_id != next.track_id {
+            playing.lyrics.track(None, now);
+        }
+    }
     playing.media = m.clone();
     let key = key_of(&playing.media);
-    let lyrics = playing.lyrics.track(key.clone(), Instant::now());
+    let lyrics = playing.lyrics.track(key.clone(), now);
     let source = Msg::MediaSource {
         name: m.as_ref().map(|m| m.source.clone()).unwrap_or_default(),
         can_seek: m.as_ref().is_some_and(|m| m.can_seek && m.dur_ms != 0),
         accent: m.as_ref().map_or(0xe0a126, |m| m.accent),
         track_id: m.as_ref().map_or(0, |m| m.track_id),
     };
+    let now = m.as_ref().map(now_playing).unwrap_or_else(nothing_playing);
+    let background = m.as_ref().and_then(|m| Some((m.art_id, m.background.clone()?)));
+    let cover = m.as_ref().and_then(|m| Some((m.art_id, ART_KNOB as u16, ART_KNOB as u16, m.art_rgb565.clone()?)));
     {
         let mut s = co.snap.lock().unwrap();
-        s.now = Some(m.as_ref().map(now_playing).unwrap_or_else(nothing_playing));
+        s.now = Some(now.clone());
         if lyrics.new_track {
             s.lyrics = Msg::LyricsNone;
         }
         s.media_source = Some(source.clone());
-        s.media_background = m.as_ref().and_then(|m| Some((m.art_id, m.background.clone()?)));
-        s.cover = m.as_ref().and_then(|m| Some((m.art_id, ART_KNOB as u16, ART_KNOB as u16, m.art_rgb565.clone()?)));
+        s.media_background = background.clone();
+        s.cover = cover.clone();
     }
-    send(m.as_ref().map(now_playing).unwrap_or_else(nothing_playing));
-    send(source);
-    if lyrics.new_track {
-        send(Msg::LyricsNone);
-    }
-    if let Some(m) = &m {
-        if let Some(px) = &m.background {
-            let _ = co.tx.send(Out::Background(m.art_id, px.clone()));
-        }
-        if let Some(px) = &m.art_rgb565 {
-            let _ = co.tx.send(Out::Cover(m.art_id, ART_KNOB as u16, ART_KNOB as u16, px.clone()));
-        }
-    }
+    let _ = co.tx.send(Out::Media { now, source, clear_lyrics: lyrics.new_track, cover, background });
     drop(playing);
     if let (Some(g), Some(k)) = (lyrics.fetch, key) {
-        fetch_lyrics(g, k, false);
+        fetch_lyrics(g, k, false, lyrics.new_track);
     }
     show(m);
 }
@@ -376,7 +385,7 @@ pub fn start(
     on_knob: impl Fn(Msg) + Send + 'static,
     show_monitor: impl Fn(Option<u8>) + Send + 'static,
 ) {
-    let snap = Arc::new(Mutex::new(Snapshot { time: Some(time_msg()), ..Default::default() }));
+    let snap = Arc::new(Mutex::new(Snapshot { time: Some(time_msg()), ui_accent: crate::settings().knob_accent(), ..Default::default() }));
     let connection = Arc::new(Mutex::new(Connection::default()));
     let link_connection = connection.clone();
     let tx = knob::start(

@@ -4,17 +4,21 @@
 use crate::protocol::{cover_chunks, encode, Decoder, Msg, FW_CHUNK, FW_DONE, FW_OK, PROTO_VER};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+pub type Cover = (u32, u16, u16, Arc<[u8]>);
+pub type Background = (u32, Arc<[u8]>);
 
 /// Everything the knob should know right now; sent in full on every (re)connect
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub time: Option<Msg>,
+    pub ui_accent: u32,
     pub now: Option<Msg>,
     pub media_source: Option<Msg>,
-    pub media_background: Option<(u32, std::sync::Arc<[u8]>)>,
-    /// (art_id, w, h, RGB565)
-    pub cover: Option<(u32, u16, u16, Vec<u8>)>,
+    pub media_background: Option<Background>,
+    pub cover: Option<Cover>,
     pub lyrics: Msg,
     pub stats: Option<Msg>,
     pub apps: Option<Msg>,
@@ -34,6 +38,7 @@ impl Default for Snapshot {
     fn default() -> Self {
         Snapshot {
             time: None,
+            ui_accent: crate::protocol::DEFAULT_UI_ACCENT,
             now: Some(nothing_playing()),
             media_source: None,
             media_background: None,
@@ -97,6 +102,7 @@ impl<T: Read + Write> Session<T> {
             self.send(m)?;
         }
         self.send(&snap.lyrics)?;
+        self.send(&Msg::UiAccent { rgb: snap.ui_accent })?;
         if let Some((id, px)) = &snap.media_background {
             self.send_background(*id, px, None)?;
         }
@@ -107,6 +113,10 @@ impl<T: Read + Write> Session<T> {
             self.send(m)?;
         }
         Ok(())
+    }
+
+    pub fn supports_ble_art(&self) -> bool {
+        self.peer_caps & crate::protocol::CAP_BLE_ART != 0
     }
 
     /// Sends one message
@@ -383,11 +393,12 @@ mod tests {
 
     fn snap() -> Snapshot {
         Snapshot {
+            ui_accent: crate::protocol::DEFAULT_UI_ACCENT,
             time: Some(Msg::Time { unix: 1_794_758_659, tz_min: -480 }),
             now: Some(Msg::NowPlaying { playing: true, pos_ms: 1000, dur_ms: 200_000, title: "Glass Garden".into(), artist: "The Placeholders".into() }),
             media_source: None,
             media_background: None,
-            cover: Some((77, 4, 4, vec![9; 32])),
+            cover: Some((77, 4, 4, vec![9; 32].into())),
             lyrics: Msg::Lyrics { line_id: 1, prev: "".into(), cur: "paper moons".into(), next: "over a glass garden".into() },
             stats: Some(Msg::PcStats { cpu_pct: Some(5), cpu_c: None, gpu_pct: Some(1), gpu_c: Some(40), ram_pct: Some(50), host: "DESK".into() }),
             apps: Some(Msg::AudioApps(vec![])),
@@ -416,21 +427,31 @@ mod tests {
         assert!(matches!(got[2], Msg::Time { .. }));
         assert!(matches!(got[3], Msg::NowPlaying { .. }));
         assert!(matches!(got[4], Msg::Lyrics { line_id: 1, .. }));
-        assert!(matches!(got[5], Msg::Cover { art_id: 77, chunk: 0, chunks: 1, .. }));
-        assert!(matches!(got[6], Msg::PcStats { .. }));
-        assert!(matches!(got[7], Msg::AudioApps(_)));
-        assert!(matches!(got[8], Msg::Mic { .. }));
-        assert!(matches!(got[9], Msg::Monitor { .. }));
-        assert!(matches!(got[10], Msg::Focus { .. }));
-        assert_eq!(got.len(), 11);
+        assert_eq!(got[5], Msg::UiAccent { rgb: crate::protocol::DEFAULT_UI_ACCENT });
+        assert!(matches!(got[6], Msg::Cover { art_id: 77, chunk: 0, chunks: 1, .. }));
+        assert!(matches!(got[7], Msg::PcStats { .. }));
+        assert!(matches!(got[8], Msg::AudioApps(_)));
+        assert!(matches!(got[9], Msg::Mic { .. }));
+        assert!(matches!(got[10], Msg::Monitor { .. }));
+        assert!(matches!(got[11], Msg::Focus { .. }));
+        assert_eq!(got.len(), 12);
 
         // An empty snapshot still tells the knob nothing is playing and there are no lyrics, so a knob
         // that kept an old song on screen across a reconnect clears it
         let s = connected(&Snapshot::default());
         let got = sent(&s.io);
-        assert_eq!(got.len(), 3);
+        assert_eq!(got.len(), 4);
         assert_eq!(got[1], Msg::NowPlaying { playing: false, pos_ms: 0, dur_ms: 0, title: String::new(), artist: String::new() });
         assert_eq!(got[2], Msg::LyricsNone);
+    }
+
+    #[test]
+    fn bluetooth_art_needs_its_own_capability() {
+        let mut s = Session::new(Pipe::default()).unwrap();
+        s.peer_caps = crate::protocol::CAP_MEDIA_EXT;
+        assert!(!s.supports_ble_art());
+        s.peer_caps |= crate::protocol::CAP_BLE_ART;
+        assert!(s.supports_ble_art());
     }
 
     #[test]

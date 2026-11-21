@@ -8,6 +8,7 @@ pub const PID: u16 = 0x8D01;
 pub const PROTO_VER: u8 = 2;
 pub const CAP_MEDIA_EXT: u32 = 1 << 8;
 pub const CAP_DIAL_MODE: u32 = 1 << 9;
+pub const CAP_BLE_ART: u32 = 1 << 10;
 
 /// LAMP_STATE `changed` bits: which values the knob just changed
 pub const CHANGED_POWER: u8 = 1;
@@ -20,6 +21,8 @@ pub const CHANGED_BG_RGB: u8 = 16;
 pub const COVER_CHUNK: usize = 1024;
 /// Side of the transmitted blur. The knob scales it to its display.
 pub const MEDIA_BACKGROUND_EDGE: u16 = 120;
+pub const BLE_BACKGROUND_EDGE: u16 = 60;
+pub const DEFAULT_UI_ACCENT: u32 = 0x2ec4b6;
 
 // String limits in bytes, matching the knob's buffers (one less than the C array, for the NUL)
 pub const MAX_TITLE: usize = 39;
@@ -105,6 +108,7 @@ pub enum Msg {
     Volume { value: Option<u8>, muted: bool },
     /// 0x1a, optional display name for the selected Windows media source.
     MediaSource { name: String, can_seek: bool, accent: u32, track_id: u32 },
+    UiAccent { rgb: u32 },
     MediaBackground { art_id: u32, w: u16, h: u16, chunk: u16, chunks: u16, data: Vec<u8> },
     LyricsTranslated { line_id: u32, prev: String, cur: String, next: String, translation: String },
     DialMode { mode: u8, app: String, focus_id: u32 },
@@ -173,6 +177,7 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             w.str(next, MAX_LYRIC);
             0x12
         }
+        Msg::UiAccent { rgb } => { w.u32(*rgb); 0x1e }
         Msg::LyricsTranslated { line_id, prev, cur, next, translation } => {
             w.u32(*line_id);
             w.str(prev, MAX_LYRIC);
@@ -325,6 +330,7 @@ fn decode(raw: &[u8]) -> Option<Msg> {
         0x10 => Msg::NowPlaying { playing: r.u8()? != 0, pos_ms: r.u32()?, dur_ms: r.u32()?, title: r.str()?, artist: r.str()? },
         0x1a => Msg::MediaSource { name: r.str()?, can_seek: r.u8()? != 0, accent: r.u32()?, track_id: r.u32()? },
         0x1b => Msg::MediaBackground { art_id: r.u32()?, w: r.u16()?, h: r.u16()?, chunk: r.u16()?, chunks: r.u16()?, data: r.rest() },
+        0x1e => Msg::UiAccent { rgb: r.u32()? },
         0x1c => Msg::LyricsTranslated { line_id: r.u32()?, prev: r.str()?, cur: r.str()?, next: r.str()?, translation: r.str()? },
         0x11 => Msg::Cover { art_id: r.u32()?, w: r.u16()?, h: r.u16()?, chunk: r.u16()?, chunks: r.u16()?, data: r.rest() },
         0x12 => Msg::Lyrics { line_id: r.u32()?, prev: r.str()?, cur: r.str()?, next: r.str()? },
@@ -597,6 +603,14 @@ mod tests {
             Msg::FwEnd,
             Msg::FwStatus { state: FW_ERROR, offset: 2048, text: "flash write failed".into() },
         ]
+    }
+
+    #[test]
+    fn ui_accent_matches_firmware_wire_vector() {
+        let msg = Msg::UiAccent { rgb: DEFAULT_UI_ACCENT };
+        let frame = [0x03, 0x1e, 0x04, 0x04, 0xb6, 0xc4, 0x2e, 0x01, 0];
+        assert_eq!(encode(&msg), frame);
+        assert_eq!(Decoder::new().push(&frame), [msg]);
     }
 
     #[test]

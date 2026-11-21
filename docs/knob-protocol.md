@@ -1,7 +1,7 @@
 # Knob link protocol, v2
 
 This is the shared reference for Detent (this repo, `src/protocol.rs`) and the knob firmware
-(`Cat-in-a-Box-0115/motorized-knob`). If either side changes the protocol, change this file and bump `PROTO_VER`.
+(`Cat-in-a-Box-0115/motorized-knob`). Update this file whenever either side changes the protocol. Bump `PROTO_VER` for incompatible changes.
 
 ## Transport
 
@@ -12,7 +12,7 @@ This is the shared reference for Detent (this repo, `src/protocol.rs`) and the k
   `edd51a29-b9f2-449c-82e4-b84640dfc3af` carries the same frames, split across writes with response
   (`edd51a2a-b9f2-449c-82e4-b84640dfc3af`) and notifications (`edd51a2b-b9f2-449c-82e4-b84640dfc3af`).
   Detent uses a paired device and switches to USB after a compatible HELLO. Firmware transfers,
-  provisioning, weather location, time sync, cover art and media backgrounds use USB.
+  provisioning, weather location and time sync use USB. Both links carry media artwork and UI accent.
 
 ## Framing
 
@@ -42,9 +42,10 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
 | 0x18 | FOCUS | app → knob | `mode u8, label str[23]`: the program in front. Modes: 0 volume, 1 scroll, 2 zoom, 3 sideways, 4 undo/redo (dial extension only) |
 | 0x19 | VOLUME | app → knob | `value opt8` (0–100), `mute u8` (0 or 1). Default Windows playback endpoint. |
 | 0x1a | MEDIA_SOURCE | app → knob | `name str[23], can_seek u8, accent_rgb u32, track_id u32`. Empty clears the source. |
-| 0x1b | MEDIA_BACKGROUND | app → knob | Same chunk format as COVER, for the darkened colour wash. Detent sends 120 × 120, scaled to fit the display. |
+| 0x1b | MEDIA_BACKGROUND | app → knob | Same chunk format as COVER, for the darkened colour wash. Detent sends 120 × 120 on USB and 60 × 60 over Bluetooth. The knob scales either to fit. |
 | 0x1c | LYRICS_TRANSLATED | app → knob | LYRICS fields plus `translation str[95]`. |
 | 0x1d | DIAL_MODE | app → knob | `selection u8, app str[23], focus_id u32`: current picker choice and foreground identity. An empty app means no selectable window. |
+| 0x1e | UI_ACCENT | app → knob | `rgb u32` (0xRRGGBB). Knob UI colour, independent of the cover accent in MEDIA_SOURCE. |
 | 0x20 | PROVISION | app → knob | `ssid str[32], pass str[64], lamp_ip str[15], lamp_token str[32]` (token as 32 hex chars) |
 | 0x21 | TIME | app → knob | `unix u32, tz_min i16` (minutes east of UTC) |
 | 0x22 | WEATHER_LOCATION | app → knob | `latitude str[12], longitude str[12]` (decimal degrees, signed). |
@@ -70,6 +71,9 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
   receives the existing combined original/translated LYRICS message. Older Detent keeps HID media
   controls and provides no scrub capability. Each artwork stream has its own chunk assembly.
 
+- **Bluetooth artwork:** HELLO capability bit 10 means the knob can receive artwork over Bluetooth.
+  Detent skips Bluetooth images on older knobs that advertise only the media extensions bit.
+
 - **Dial mode extension:** HELLO capability bit 9 advertises the picker and scoped turns. FOCUS describes the
   effective behavior, and DIAL_MODE describes the saved choice: 0 auto, 1 volume, 2 scroll, 3 zoom, 4 brush/undo.
   Auto uses the configured per-app rule. Other choices are saved for the full executable path.
@@ -79,21 +83,31 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
 
 - **On connect:**
   - Both sides send HELLO.
-  - The app then sends a full snapshot: TIME, NOW_PLAYING, the COVER (if there is one), LYRICS or LYRICS_NONE,
-    PC_STATS, AUDIO_APPS, MIC, MONITOR, FOCUS and VOLUME (each once it is known).
+  - The app sends current VOLUME, TIME (USB), NOW_PLAYING, MEDIA_SOURCE, LYRICS or LYRICS_NONE,
+    UI_ACCENT, artwork, PC_STATS, AUDIO_APPS, MIC, MONITOR, FOCUS and DIAL_MODE (each once known and supported).
+    Bluetooth queues artwork after the live state snapshot.
   - Detent waits up to 5 s for the knob's HELLO before sending the snapshot or enabling firmware updates.
     A different `proto` ends the session with a logged error; update the older side.
   - After a reconnect, the app sends everything again. When nothing is playing, the snapshot still includes an empty,
     stopped NOW_PLAYING so the knob clears an old song.
 - **COVER:**
-  - Sent only when `art_id` changes (and in the snapshot).
+  - Detent sends NOW_PLAYING and MEDIA_SOURCE before the first image chunk for each track.
+    It sends the background first, then the 150 × 150 cover. A new track cancels queued Bluetooth artwork.
+  - Image IDs are deduplicated per track and connection. The receiver accepts square edges up to 360 px.
+  - Bluetooth checks for live messages and incoming traffic between artwork chunks. Detent logs elapsed time
+    from the first chunk to the final acknowledged write for each completed Bluetooth image.
   - The knob shows a cover only once all `chunks` chunks for one `art_id` have arrived. A new `art_id` throws away
     a half-received cover.
+- **UI_ACCENT:** Sent in the snapshot and whenever the Detent selection changes. Old firmware ignores this type.
+  The knob can use its built-in theme colour until it receives the setting. Detent defaults to Teal (`#2EC4B6`).
 - **NOW_PLAYING:**
   - Sent on every change, and every 5 s while playing, so the knob's position doesn't drift.
   - The knob extrapolates the position between messages while `playing`.
+  - Detent excludes sessions reporting SMTC Video. Browser media requires the Show browser media setting, off by default.
 - **LYRICS:**
-  - Sent when the line changes.
+  - Sent when the line or its translation changes. Detent uses LYRICS_TRANSLATED with capability bit 8
+    when translations are enabled and the active line has a translation. Melodia cache matches take priority
+    over LRCLIB. Detent records the initial cache lookup result and translated line count per track.
   - `line_id` 0 means "before the first line". Any other change of `line_id` means a new line, even if the text is
     the same.
 - **PC_STATS:** sent every 2 s.

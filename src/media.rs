@@ -15,7 +15,7 @@ use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
 /// Cover sizes: square, for the popup (42 px at 2x) and for the knob
 pub const ART_POPUP: u32 = 84;
-pub const ART_KNOB: u32 = 180;
+pub const ART_KNOB: u32 = 150;
 
 #[derive(Clone, Debug)]
 pub struct Media {
@@ -34,7 +34,7 @@ pub struct Media {
     /// Changes whenever the track or its cover changes (0 = no cover)
     pub art_id: u32,
     pub art_rgba: Option<Vec<u8>>,
-    pub art_rgb565: Option<Vec<u8>>,
+    pub art_rgb565: Option<std::sync::Arc<[u8]>>,
 }
 
 impl Media {
@@ -101,14 +101,8 @@ fn source_info(id: &str) -> (SourceKind, String) {
     (SourceKind::Other, if name.is_empty() { "Media".into() } else { name })
 }
 
-fn allow_media(id: &str, name: &str, kind: SourceKind, video: bool, artist: &str, dur_ms: u32,
-               prefs: &detent::settings::Settings) -> bool {
-    if video { return false; }
-    if kind == SourceKind::Music { return true; }
-    let allowed = prefs.media_allow_list.iter()
-        .any(|entry| entry.eq_ignore_ascii_case(id) || entry.eq_ignore_ascii_case(name));
-    if kind != SourceKind::Browser || allowed { return true; }
-    prefs.show_browser_media && !artist.trim().is_empty() && (90_000..=1_200_000).contains(&dur_ms)
+fn allow_media(kind: SourceKind, video: bool, prefs: &detent::settings::Settings) -> bool {
+    !video && (kind != SourceKind::Browser || prefs.show_browser_media)
 }
 
 fn fnv(h: u32, bytes: &[u8]) -> u32 {
@@ -201,7 +195,7 @@ fn read_basic(s: &Session, prefs: &detent::settings::Settings) -> Option<(bool, 
     }
     let id = s.SourceAppUserModelId().map(|id| id.to_string()).unwrap_or_default();
     let (kind, source) = source_info(&id);
-    allow_media(&id, &source, kind, video, &artist, dur_ms, prefs)
+    allow_media(kind, video, prefs)
         .then_some((playing, title, artist, source, pos_ms, dur_ms, can_seek))
 }
 
@@ -320,7 +314,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         let art = thumb.as_deref().and_then(decode_art);
                         let id = fnv(fnv(2_166_136_261, title.as_bytes()), artist.as_bytes());
                         match art {
-                            Some(a) => (fnv(id, &a.sharp).max(1), Some(a.small), Some(a.sharp), Some(a.background), a.accent),
+                            Some(a) => (fnv(id, &a.sharp).max(1), Some(a.small), Some(a.sharp.into()), Some(a.background), a.accent),
                             None => (0, None, None, None, 0xe0a126),
                         }
                     };
@@ -440,21 +434,17 @@ mod tests {
     #[test]
     fn browser_policy_keeps_music_apps_and_rejects_video() {
         let mut prefs = detent::settings::Settings::default();
-        let check = |id: &str, video, artist: &str, duration, prefs: &detent::settings::Settings| {
-            let (kind, name) = source_info(id);
-            allow_media(id, &name, kind, video, artist, duration, prefs)
+        let check = |id: &str, video, prefs: &detent::settings::Settings| {
+            allow_media(source_info(id).0, video, prefs)
         };
-        assert!(check("C:\\Apps\\Melodia.exe", false, "", 0, &prefs));
-        assert!(!check("Chrome.exe", false, "Artist", 180_000, &prefs));
-        assert!(!check("Spotify.exe", true, "Artist", 180_000, &prefs));
-        prefs.show_browser_media = true;
-        assert!(check("Chrome.exe", false, "Artist", 90_000, &prefs));
-        assert!(!check("Chrome.exe", false, "", 180_000, &prefs));
-        assert!(!check("Chrome.exe", false, "Artist", 89_999, &prefs));
-        assert!(!check("Chrome.exe", false, "Artist", 1_200_001, &prefs));
-        prefs.show_browser_media = false;
-        prefs.media_allow_list.push("chrome".into());
-        assert!(check("Chrome.exe", false, "", 0, &prefs));
-        assert!(!check("Chrome.exe", true, "Artist", 180_000, &prefs));
+        assert!(check("C:\\Apps\\Melodia.exe", false, &prefs));
+        assert!(!check("Spotify.exe", true, &prefs));
+        for browser in ["Chrome", "msedge", "Firefox", "Opera", "Brave"] {
+            prefs.show_browser_media = false;
+            assert!(!check(browser, false, &prefs));
+            prefs.show_browser_media = true;
+            assert!(check(browser, false, &prefs));
+            assert!(!check(browser, true, &prefs));
+        }
     }
 }

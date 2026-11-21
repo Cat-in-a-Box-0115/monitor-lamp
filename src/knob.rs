@@ -1,10 +1,10 @@
 // Keeps one verified knob session over USB serial or opt-in Bluetooth.
 // Message rules are in docs/knob-protocol.md; the session logic is in detent::link (tested on any OS).
 
-use detent::link::{FwTimeouts, Session, Snapshot};
-use detent::protocol::{Msg, MAX_VERSION, PID, VID};
+use detent::link::{Background, Cover, FwTimeouts, Session, Snapshot};
+use detent::protocol::{Msg, BLE_BACKGROUND_EDGE, COVER_CHUNK, MAX_VERSION, MEDIA_BACKGROUND_EDGE, PID, VID};
 use std::io::{self, Read, Write};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,9 +16,7 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
 pub enum Out {
     Msg(Msg),
     Wired { msg: Msg, generation: u64 },
-    /// (art_id, w, h, RGB565): sent only if the knob doesn't have this cover yet
-    Cover(u32, u16, u16, Vec<u8>),
-    Background(u32, std::sync::Arc<[u8]>),
+    Media { now: Msg, source: Msg, clear_lyrics: bool, cover: Option<Cover>, background: Option<Background> },
     /// A new knob firmware image and its version; `report` follows the update
     Firmware { image: Vec<u8>, version: String, generation: u64, report: Report },
 }
@@ -40,7 +38,7 @@ impl Transport {
 
     fn sends_live_message(self, msg: &Msg) -> bool {
         self == Self::Usb || matches!(msg, Msg::NowPlaying { .. } | Msg::MediaSource { .. }
-            | Msg::Lyrics { .. } | Msg::LyricsTranslated { .. } | Msg::LyricsNone
+            | Msg::UiAccent { .. } | Msg::Lyrics { .. } | Msg::LyricsTranslated { .. } | Msg::LyricsNone
             | Msg::PcStats { .. } | Msg::AudioApps(_) | Msg::Mic { .. } | Msg::Monitor { .. }
             | Msg::Focus { .. } | Msg::DialMode { .. } | Msg::Volume { .. })
     }
@@ -53,15 +51,6 @@ impl Transport {
             || matches!(msg, Msg::Log(text) if text.starts_with("BLE heap "))
     }
 
-    fn snapshot(self, snap: &Mutex<Snapshot>) -> Snapshot {
-        let mut current = snap.lock().unwrap().clone();
-        if self == Self::Bluetooth {
-            current.time = None;
-            current.cover = None;
-            current.media_background = None;
-        }
-        current
-    }
 }
 
 pub enum FwEvent {
@@ -305,6 +294,75 @@ fn find_port(target: Option<&Endpoint>) -> Option<Endpoint> {
     })
 }
 
+#[derive(Default)]
+struct BleArtwork {
+    track_id: u32,
+    background: Option<BleImage>,
+    cover: Option<BleImage>,
+}
+
+struct BleImage {
+    art: Cover,
+    next: usize,
+    started: Option<Instant>,
+}
+
+impl BleArtwork {
+    fn queue(&mut self, track_id: u32, cover: Option<Cover>, background: Option<Background>) {
+        if self.track_id != track_id {
+            *self = Self { track_id, ..Self::default() };
+        }
+        if let Some((id, px)) = background.filter(|(id, _)| self.background.as_ref().is_none_or(|b| b.art.0 != *id)) {
+            const ROW_BYTES: usize = MEDIA_BACKGROUND_EDGE as usize * 2;
+            // The image is already blurred. Sample alternate rows and columns in RGB565.
+            let small: Vec<_> = px.chunks_exact(2 * ROW_BYTES).flat_map(|rows| {
+                rows[..ROW_BYTES].chunks_exact(4).flat_map(|pixels| pixels[..2].iter().copied())
+            }).collect();
+            self.background = Some(BleImage::new((id, BLE_BACKGROUND_EDGE, BLE_BACKGROUND_EDGE, small.into())));
+        }
+        if let Some(art) = cover.filter(|(id, ..)| self.cover.as_ref().is_none_or(|c| c.art.0 != *id)) {
+            self.cover = Some(BleImage::new(art));
+        }
+    }
+
+    fn pending(&mut self) -> Option<(&mut BleImage, bool)> {
+        if let Some(image) = self.background.as_mut().filter(|image| !image.done()) {
+            return Some((image, true));
+        }
+        self.cover.as_mut().filter(|image| !image.done()).map(|image| (image, false))
+    }
+}
+
+impl BleImage {
+    fn new(art: Cover) -> Self { Self { art, next: 0, started: None } }
+
+    fn done(&self) -> bool { self.next * COVER_CHUNK >= self.art.3.len() }
+
+    fn send_chunk<T: Read + Write>(&mut self, s: &mut Session<T>, background: bool) -> io::Result<()> {
+        let (art_id, w, h, pixels) = &self.art;
+        let start = self.next * COVER_CHUNK;
+        let data = pixels[start..(start + COVER_CHUNK).min(pixels.len())].to_vec();
+        let chunk = self.next as u16;
+        let chunks = pixels.len().div_ceil(COVER_CHUNK) as u16;
+        let (art_id, w, h) = (*art_id, *w, *h);
+        let msg = if background { Msg::MediaBackground { art_id, w, h, chunk, chunks, data } }
+                  else { Msg::Cover { art_id, w, h, chunk, chunks, data } };
+        let started = *self.started.get_or_insert_with(Instant::now);
+        s.send(&msg)?;
+        self.next += 1;
+        if self.done() {
+            let kind = if background { "background" } else { "cover" };
+            crate::winutil::log(&format!("knob: Bluetooth {kind} {art_id:08x} {w}x{h} ({} bytes) sent in {} ms",
+                self.art.3.len(), started.elapsed().as_millis()));
+        }
+        Ok(())
+    }
+}
+
+fn track_id(source: Option<&Msg>) -> u32 {
+    match source { Some(Msg::MediaSource { track_id, .. }) => *track_id, _ => 0 }
+}
+
 fn serve<T: Read + Write>(
     s: &mut Session<T>,
     rx: &Receiver<Out>,
@@ -315,6 +373,7 @@ fn serve<T: Read + Write>(
     on_conn: &impl Fn(Option<Transport>, u64),
     pending: &mut Option<Confirmation>,
     promote: &mut impl FnMut() -> Option<Wired>,
+    mut artwork: BleArtwork,
 ) -> io::Result<Option<Wired>> {
     let poll_interval = if transport == Transport::Bluetooth { 8 } else { 40 };
     loop {
@@ -323,11 +382,31 @@ fn serve<T: Read + Write>(
         for m in s.poll()? {
             if transport.receives_live_message(&m) { on_msg(m); }
         }
-        match rx.recv_timeout(Duration::from_millis(poll_interval)) {
+        let outbound = if let Some((image, background)) = artwork.pending() {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    image.send_chunk(s, background)?;
+                    continue;
+                }
+                result => result.map_err(|_| RecvTimeoutError::Disconnected),
+            }
+        } else {
+            rx.recv_timeout(Duration::from_millis(poll_interval))
+        };
+        match outbound {
             Ok(Out::Msg(m)) if transport.sends_live_message(&m) => s.send(&m)?,
             Ok(Out::Wired { msg, generation: target }) if transport == Transport::Usb && target == generation => s.send(&msg)?,
-            Ok(Out::Cover(id, w, h, px)) if transport == Transport::Usb => s.send_cover(id, w, h, &px)?,
-            Ok(Out::Background(id, px)) if transport == Transport::Usb => s.send_background(id, &px, Some(on_msg))?,
+            Ok(Out::Media { now, source, clear_lyrics, cover, background }) => {
+                s.send(&now)?;
+                s.send(&source)?;
+                if clear_lyrics { s.send(&Msg::LyricsNone)?; }
+                if transport == Transport::Usb {
+                    if let Some((id, pixels)) = background { s.send_background(id, &pixels, Some(on_msg))?; }
+                    if let Some((id, w, h, pixels)) = cover { s.send_cover(id, w, h, &pixels)?; }
+                } else if s.supports_ble_art() {
+                    artwork.queue(track_id(Some(&source)), cover, background);
+                }
+            }
             Ok(Out::Firmware { image, version, generation: requested, report }) => {
                 if transport != Transport::Usb {
                     report(FwEvent::Failed("connect the knob over USB to update its firmware".into()));
@@ -392,13 +471,22 @@ fn run_connection<T: Read + Write>(
         (p.report)(FwEvent::Updated);
     }
     drain(rx);
-    link.session.send_snapshot(&transport.snapshot(snap))?;
+    let mut current = snap.lock().unwrap().clone();
+    let mut artwork = BleArtwork::default();
+    if transport == Transport::Bluetooth {
+        current.time = None;
+        let (cover, background) = (current.cover.take(), current.media_background.take());
+        if link.session.supports_ble_art() {
+            artwork.queue(track_id(current.media_source.as_ref()), cover, background);
+        }
+    }
+    link.session.send_snapshot(&current)?;
     *generation = generation.wrapping_add(1);
     crate::winutil::log(&format!("knob: connected over {}", transport.label()));
     on_conn(Some(transport), *generation);
     on_msg(link.hello.clone());
     let result = serve(&mut link.session, rx, on_msg, version, *generation,
-                       transport, on_conn, pending, promote);
+                       transport, on_conn, pending, promote, artwork);
     on_conn(None, *generation);
     result
 }
@@ -489,6 +577,15 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> { Ok(()) }
     }
 
+    struct RecordingIo<'a> { input: &'a mut io::Cursor<Vec<u8>>, output: Arc<Mutex<Vec<u8>>> }
+    impl Read for RecordingIo<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.input.read(buf) }
+    }
+    impl Write for RecordingIo<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.output.lock().unwrap().write(buf) }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
     struct ScriptedIo(io::Cursor<Vec<u8>>);
     impl Read for ScriptedIo {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.0.read(buf) }
@@ -549,46 +646,74 @@ mod tests {
         tx.send(Out::Firmware { image: vec![], version: "new".into(), generation: 1,
             report: Box::new(move |event| *reported.lock().unwrap() = Some(event)) }).unwrap();
         drop(tx);
-        serve(&mut session, &rx, &|_| {}, "old", 2, Transport::Usb, &|_, _| {}, &mut None, &mut || None).unwrap();
+        serve(&mut session, &rx, &|_| {}, "old", 2, Transport::Usb, &|_, _| {}, &mut None, &mut || None, BleArtwork::default()).unwrap();
         assert!(bytes.lock().unwrap().is_empty());
         assert!(matches!(&*result.lock().unwrap(), Some(FwEvent::Failed(reason)) if reason.contains("connection changed")));
     }
 
     #[test]
-    fn bluetooth_filters_wired_messages_and_art_but_preserves_text_and_volume() {
+    fn bluetooth_snapshot_and_live_art_follow_track_metadata_and_yield_to_live_messages() {
         let volume = Msg::Volume { value: Some(48), muted: false };
-        let time = Msg::Time { unix: 5, tz_min: 0 };
+        let accent = Msg::UiAccent { rgb: 0x9b7bff };
+        let lyric = Msg::LyricsTranslated { line_id: 7, prev: "".into(), cur: "星が降る".into(),
+            next: "".into(), translation: "星星落下".into() };
+        let metadata = |track_id| (
+            Msg::NowPlaying { playing: true, pos_ms: 0, dur_ms: 3000, title: format!("Track {track_id}"), artist: "Artist".into() },
+            Msg::MediaSource { track_id, name: "Melodia".into(), can_seek: true, accent: 0, },
+        );
+        let (now, source) = metadata(1);
+        let background = |id| Some((id, vec![42; usize::from(MEDIA_BACKGROUND_EDGE).pow(2) * 2].into()));
         let snapshot = Mutex::new(Snapshot {
-            volume: Some(volume.clone()), time: Some(time.clone()),
-            cover: Some((1, 1, 1, vec![0, 0])),
-            media_background: Some((2, Arc::from([0u8, 0]))),
-            ..Default::default()
+            time: Some(Msg::Time { unix: 5, tz_min: 0 }), now: Some(now), media_source: Some(source),
+            cover: Some((1, 1, 1, Arc::from([0, 0]))), media_background: background(1),
+            ui_accent: 0x9b7bff, lyrics: lyric.clone(), ..Default::default()
         });
         let bytes = Arc::new(Mutex::new(Vec::new()));
-        let mut session = Session::new(MemoryIo(bytes.clone())).unwrap();
-        bytes.lock().unwrap().clear();
-        session.send_snapshot(&Transport::Bluetooth.snapshot(&snapshot)).unwrap();
+        let mut io = ScriptedIo::with_messages(&[Msg::Hello { proto: detent::protocol::PROTO_VER,
+            version: "test".into(), caps: detent::protocol::CAP_MEDIA_EXT | detent::protocol::CAP_BLE_ART }]);
+        let link = Verified::open(RecordingIo { input: &mut io.0, output: bytes.clone() },
+            Instant::now() + Duration::from_secs(1)).unwrap();
         let (tx, rx) = mpsc::channel();
-        let weather = Msg::WeatherLocation { lat: "1".into(), lon: "2".into() };
-        let result = Arc::new(Mutex::new(None));
-        let reported = result.clone();
-        for request in [
-            Out::Msg(time), Out::Wired { msg: weather, generation: 1 },
-            Out::Msg(Msg::Provision { ssid: "test".into(), pass: "test".into(), lamp_ip: String::new(), lamp_token: String::new() }),
-            Out::Cover(1, 1, 1, vec![0, 0]), Out::Background(2, Arc::from([0u8, 0])),
-            Out::Firmware { image: vec![], version: "new".into(), generation: 1,
-                report: Box::new(move |event| *reported.lock().unwrap() = Some(event)) },
-            Out::Msg(Msg::LyricsNone),
-        ] {
-            tx.send(request).unwrap();
-        }
-        drop(tx);
-        serve(&mut session, &rx, &|_| {}, "old", 1, Transport::Bluetooth, &|_, _| {}, &mut None,
-              &mut || None).unwrap();
-        let messages = detent::protocol::Decoder::new().push(&bytes.lock().unwrap());
-        assert_eq!(messages, [volume, detent::link::nothing_playing(), Msg::LyricsNone, Msg::LyricsNone]);
-        assert!(matches!(&*result.lock().unwrap(), Some(FwEvent::Failed(reason)) if reason.contains("USB")));
-        assert!(snapshot.lock().unwrap().cover.is_some());
+        let mut tx = Some(tx);
+        let mut switched = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let decode = || detent::protocol::Decoder::new().push(&bytes.lock().unwrap());
+        run_connection(link, Transport::Bluetooth, &snapshot, &rx, &|_| {}, &|_, _| {}, &mut 0, &mut None, &mut || {
+            assert!(Instant::now() < deadline, "Bluetooth test did not finish its artwork");
+            match decode().last() {
+                Some(Msg::MediaBackground { art_id: 1, chunk: 0, .. }) if !switched => {
+                    let sender = tx.as_ref().unwrap();
+                    sender.send(Out::Msg(Msg::Time { unix: 5, tz_min: 0 })).unwrap();
+                    sender.send(Out::Wired {
+                        msg: Msg::WeatherLocation { lat: "1".into(), lon: "2".into() }, generation: 1,
+                    }).unwrap();
+                    sender.send(Out::Msg(volume.clone())).unwrap();
+                    sender.send(Out::Msg(lyric.clone())).unwrap();
+                    let (now, source) = metadata(2);
+                    sender.send(Out::Media { now, source, clear_lyrics: true,
+                        cover: Some((2, 150, 150, vec![0; 45_000].into())), background: background(2) }).unwrap();
+                    switched = true;
+                }
+                Some(Msg::Cover { art_id: 2, chunk, chunks, .. }) if *chunk + 1 == *chunks => drop(tx.take()),
+                _ => {}
+            }
+            None
+        }).unwrap();
+        let messages = decode();
+        assert!(matches!(messages[0], Msg::Hello { .. }));
+        assert!(matches!(messages[1], Msg::NowPlaying { .. }));
+        assert!(matches!(messages[2], Msg::MediaSource { track_id: 1, .. }));
+        assert_eq!(messages[3], lyric);
+        assert_eq!(messages[4], accent);
+        assert!(matches!(messages[5], Msg::MediaBackground { art_id: 1, w: 60, h: 60, chunk: 0, chunks: 8, .. }));
+        assert_eq!(messages[6], volume);
+        assert_eq!(messages[7], lyric);
+        assert!(matches!(messages[8], Msg::NowPlaying { .. }));
+        assert!(matches!(messages[9], Msg::MediaSource { track_id: 2, .. }));
+        assert_eq!(messages[10], Msg::LyricsNone);
+        assert!(messages[11..19].iter().all(|msg| matches!(msg, Msg::MediaBackground { art_id: 2, .. })));
+        assert_eq!(messages[19..].len(), 44);
+        assert!(messages[19..].iter().all(|msg| matches!(msg, Msg::Cover { art_id: 2, .. })));
     }
 
     #[test]
@@ -605,7 +730,7 @@ mod tests {
         drop(tx);
         let seen = Mutex::new(Vec::new());
         serve(&mut link.session, &rx, &|msg| seen.lock().unwrap().push(msg), "test", 1,
-              Transport::Bluetooth, &|_, _| {}, &mut None, &mut || None).unwrap();
+              Transport::Bluetooth, &|_, _| {}, &mut None, &mut || None, BleArtwork::default()).unwrap();
         assert_eq!(*seen.lock().unwrap(), [live_turn]);
     }
 
