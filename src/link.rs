@@ -10,6 +10,17 @@ use std::time::{Duration, Instant};
 pub type Cover = (u32, u16, u16, Arc<[u8]>);
 pub type Background = (u32, Arc<[u8]>);
 
+#[derive(Debug)]
+pub struct UsbResumed;
+
+impl std::fmt::Display for UsbResumed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("knob restarted its USB session")
+    }
+}
+
+impl std::error::Error for UsbResumed {}
+
 /// Everything the knob should know right now; sent in full on every (re)connect
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -62,6 +73,7 @@ pub struct Session<T: Read + Write> {
     sent_background: Option<u32>,
     track_id: u32,
     peer_caps: u32,
+    watch_usb_resume: bool,
     /// Messages read but not handed out yet (a firmware wait stops at FW_STATUS mid-batch)
     pending: VecDeque<Msg>,
 }
@@ -69,9 +81,11 @@ pub struct Session<T: Read + Write> {
 impl<T: Read + Write> Session<T> {
     /// Opens a session by sending only Detent's HELLO.
     pub fn new(io: T) -> io::Result<Self> {
-        let mut s = Session { io, dec: Decoder::new(), sent_art: None, sent_background: None, track_id: 0, peer_caps: 0, pending: VecDeque::new() };
+        let mut s = Session { io, dec: Decoder::new(), sent_art: None, sent_background: None, track_id: 0,
+            peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
         s.send(&Msg::Hello { proto: PROTO_VER, version: env!("CARGO_PKG_VERSION").into(),
-            caps: crate::protocol::CAP_MEDIA_EXT | crate::protocol::CAP_DIAL_MODE })?;
+            caps: crate::protocol::CAP_MEDIA_EXT | crate::protocol::CAP_DIAL_MODE
+                | crate::protocol::CAP_USB_RESUME })?;
         Ok(s)
     }
 
@@ -95,6 +109,12 @@ impl<T: Read + Write> Session<T> {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
+    }
+
+    pub fn watch_usb_resume(&mut self) {
+        // After the initial wired handshake a second HELLO means the knob
+        // reset its session. Artwork and ordinary polling both detect it.
+        self.watch_usb_resume = self.peer_caps & crate::protocol::CAP_USB_RESUME != 0;
     }
 
     pub fn send_snapshot(&mut self, snap: &Snapshot) -> io::Result<()> {
@@ -192,6 +212,12 @@ impl<T: Read + Write> Session<T> {
     pub fn poll(&mut self) -> io::Result<Vec<Msg>> {
         let mut out: Vec<Msg> = self.pending.drain(..).collect();
         out.extend(self.read_frames()?);
+        if self.watch_usb_resume && out.iter().any(|msg| matches!(msg,
+            Msg::Hello { proto, caps, .. } if *proto == PROTO_VER
+                && caps & crate::protocol::CAP_USB_RESUME != 0))
+        {
+            return Err(io::Error::other(UsbResumed));
+        }
         Ok(out)
     }
 
@@ -381,6 +407,21 @@ mod tests {
 
     fn hello(proto: u8) -> Msg {
         Msg::Hello { proto, version: "0.4.0".into(), caps: 0 }
+    }
+
+    #[test]
+    fn wired_resume_interrupts_background_transfer() {
+        let mut s = Session::new(Pipe::default()).unwrap();
+        let caps = crate::protocol::CAP_USB_RESUME | crate::protocol::CAP_MEDIA_EXT;
+        let restart = Msg::Hello { proto: PROTO_VER, version: "resume".into(), caps };
+        s.io.inp.extend(encode(&restart));
+        s.await_hello(Instant::now() + Duration::from_millis(100)).unwrap();
+        s.watch_usb_resume();
+        s.io.inp.extend(encode(&restart));
+        let pixels = vec![0; crate::protocol::COVER_CHUNK * 9];
+        let error = s.send_background(77, &pixels, Some(&|_| {})).unwrap_err();
+        assert!(error.get_ref().is_some_and(|inner| inner.is::<UsbResumed>()));
+        assert_eq!(sent(&s.io).iter().filter(|msg| matches!(msg, Msg::MediaBackground { .. })).count(), 8);
     }
 
     fn connected(snap: &Snapshot) -> Session<Pipe> {
@@ -660,7 +701,8 @@ mod tests {
     }
 
     fn update(knob: FwKnob, image: &[u8]) -> (Result<(), FwFail>, Session<FwKnob>, Vec<(usize, usize)>, Vec<Msg>) {
-        let mut s = Session { io: knob, dec: Decoder::new(), sent_art: None, sent_background: None, track_id: 0, peer_caps: 0, pending: VecDeque::new() };
+        let mut s = Session { io: knob, dec: Decoder::new(), sent_art: None, sent_background: None, track_id: 0,
+            peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
         let (mut prog, mut other) = (vec![], vec![]);
         let r = s.update_firmware(image, fast(), &mut |a, b| prog.push((a, b)), &mut |m| other.push(m), &mut |_, _| {});
         (r, s, prog, other)
@@ -730,7 +772,8 @@ mod tests {
     fn firmware_prepare_uses_its_own_timeout_and_reports_transfer_phases() {
         let mut knob = FwKnob::new();
         knob.prepare_delay = Duration::from_millis(20);
-        let mut s = Session { io: knob, dec: Decoder::new(), sent_art: None, sent_background: None, track_id: 0, peer_caps: 0, pending: VecDeque::new() };
+        let mut s = Session { io: knob, dec: Decoder::new(), sent_art: None, sent_background: None, track_id: 0,
+            peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
         let img = crate::fw::fake_image("0.4.1", "knob_v0", FW_CHUNK + 10);
         let waits = FwTimeouts { begin: Duration::from_millis(500), chunk: Duration::from_millis(5), end: Duration::from_millis(5) };
         let mut phases = Vec::new();
@@ -741,7 +784,8 @@ mod tests {
 
     #[test]
     fn firmware_for_another_project_is_rejected_before_any_bytes_are_sent() {
-        let mut s = Session { io: Pipe::default(), dec: Decoder::new(), sent_art: None, sent_background: None, track_id: 0, peer_caps: 0, pending: VecDeque::new() };
+        let mut s = Session { io: Pipe::default(), dec: Decoder::new(), sent_art: None, sent_background: None, track_id: 0,
+            peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
         let img = crate::fw::fake_image("0.4.1", "wrong", 4000);
         assert!(s.update_firmware(&img, fast(), &mut |_, _| {}, &mut |_| {}, &mut |_, _| {}).is_err());
         assert!(s.io.out.is_empty());

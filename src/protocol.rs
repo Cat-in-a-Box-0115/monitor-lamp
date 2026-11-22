@@ -9,6 +9,7 @@ pub const PROTO_VER: u8 = 2;
 pub const CAP_MEDIA_EXT: u32 = 1 << 8;
 pub const CAP_DIAL_MODE: u32 = 1 << 9;
 pub const CAP_BLE_ART: u32 = 1 << 10;
+pub const CAP_USB_RESUME: u32 = 1 << 11;
 
 /// LAMP_STATE `changed` bits: which values the knob just changed
 pub const CHANGED_POWER: u8 = 1;

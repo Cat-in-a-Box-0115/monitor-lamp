@@ -1,7 +1,7 @@
 // Keeps one verified knob session over USB serial or opt-in Bluetooth.
 // Message rules are in docs/knob-protocol.md; the session logic is in detent::link (tested on any OS).
 
-use detent::link::{Background, Cover, FwTimeouts, Session, Snapshot};
+use detent::link::{Background, Cover, FwTimeouts, Session, Snapshot, UsbResumed};
 use detent::protocol::{Msg, BLE_BACKGROUND_EDGE, COVER_CHUNK, MAX_VERSION, MEDIA_BACKGROUND_EDGE, PID, VID};
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -376,6 +376,7 @@ fn serve<T: Read + Write>(
     mut artwork: BleArtwork,
 ) -> io::Result<Option<Wired>> {
     let poll_interval = if transport == Transport::Bluetooth { 8 } else { 40 };
+    if transport == Transport::Usb { s.watch_usb_resume(); }
     loop {
         expire_confirmation(pending);
         if let Some(wired) = promote() { return Ok(Some(wired)); }
@@ -504,6 +505,7 @@ pub fn start(
         let mut target = None;
         let mut replacement: Option<Wired> = None;
         let mut generation = 0u64;
+        let mut reopen_wired = false;
         #[cfg(feature = "experimental-ble")]
         let bluetooth = std::env::var_os("DETENT_KNOB_PORT").is_none()
             && std::env::var("DETENT_KNOB_BLE").as_deref() == Ok("1");
@@ -524,15 +526,20 @@ pub fn start(
                 // second open of the same port while it is still pending.
                 #[cfg(feature = "experimental-ble")]
                 if probe.result.is_some() { return probe.poll(); }
-                connect_wired(target.as_ref().filter(|_| pending.is_some()), pending.as_ref().map(|p| p.deadline))
+                let same_knob = std::mem::take(&mut reopen_wired) || pending.is_some();
+                connect_wired(target.as_ref().filter(|_| same_knob), pending.as_ref().map(|p| p.deadline))
             });
             if let Some(Wired { endpoint, link }) = wired {
                 let result = run_connection(link, Transport::Usb, &snap, &rx, &on_msg, &on_conn,
                                             &mut generation, &mut pending, &mut || None);
+                reopen_wired = result.as_ref().is_err_and(|error| {
+                    error.get_ref().is_some_and(|inner| inner.is::<UsbResumed>())
+                });
                 if let Err(e) = result {
                     crate::winutil::log(&format!("knob: {}: {e}", endpoint.name));
                 }
                 target = Some(endpoint);
+                if reopen_wired { continue; }
                 #[cfg(feature = "experimental-ble")]
                 if bluetooth && pending.is_none() {
                     try_bluetooth_first = true;
@@ -729,6 +736,22 @@ mod tests {
         assert!(messages[11..19].iter().all(|msg| matches!(msg, Msg::MediaBackground { art_id: 2, .. })));
         assert_eq!(messages[19..].len(), 44);
         assert!(messages[19..].iter().all(|msg| matches!(msg, Msg::Cover { art_id: 2, .. })));
+    }
+
+    #[test]
+    fn wired_resume_requires_a_new_verified_session() {
+        let hello = Msg::Hello {
+            proto: detent::protocol::PROTO_VER,
+            version: "test".into(),
+            caps: detent::protocol::CAP_USB_RESUME,
+        };
+        let io = ScriptedIo::with_messages(&[hello.clone(), hello]);
+        let mut link = Verified::open(io, Instant::now() + Duration::from_secs(1)).unwrap();
+        let (_tx, rx) = mpsc::channel();
+        let error = serve(&mut link.session, &rx, &|_| {}, "test", 1, Transport::Usb,
+                          &|_, _| {}, &mut None, &mut || None, BleArtwork::default())
+            .err().expect("the resumed wired session must reopen");
+        assert!(error.get_ref().is_some_and(|inner| inner.is::<UsbResumed>()));
     }
 
     #[test]
