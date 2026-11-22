@@ -97,6 +97,10 @@ fn source_info(id: &str) -> (SourceKind, String) {
     }
     let file = id.rsplit(['\\', '/']).next().unwrap_or("");
     let name = file.split(['!', '_']).next().unwrap_or("");
+    // Windows can expose an opaque AUMID instead of the player's name.
+    if name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (SourceKind::Other, "Media".into());
+    }
     let name = detent::apps::display_name(name);
     (SourceKind::Other, if name.is_empty() { "Media".into() } else { name })
 }
@@ -135,7 +139,8 @@ fn decode_art(bytes: &[u8]) -> Option<CoverArt> {
             .then_some((max - min, u32::from_be_bytes([0, p[0], p[1], p[2]])))
     }).max_by_key(|(score, _)| *score).map_or(0xe0a126, |(_, color)| color);
     let edge = u32::from(detent::protocol::MEDIA_BACKGROUND_EDGE);
-    let mut background = image::imageops::resize(&low, edge, edge, image::imageops::FilterType::Triangle);
+    let softened = image::imageops::blur(&low, 0.85);
+    let mut background = image::imageops::resize(&softened, edge, edge, image::imageops::FilterType::Triangle);
     for p in background.as_mut() { *p = (u16::from(*p) * 35 / 100) as u8; }
     Some(CoverArt { small, sharp: rgb565(&big), background: rgb565(&background).into(), accent })
 }
@@ -159,7 +164,7 @@ fn now_ticks() -> i64 {
     (d.as_nanos() / 100) as i64 + 116_444_736_000_000_000
 }
 
-/// Everything except the cover, which is only read when the track changes
+/// Everything except the cover, which is read separately.
 fn read_basic(s: &Session, prefs: &detent::settings::Settings) -> Option<(bool, String, String, String, u32, u32, bool)> {
     let props = s.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
     let title = props.Title().map(|t| t.to_string()).unwrap_or_default();
@@ -199,10 +204,10 @@ fn read_basic(s: &Session, prefs: &detent::settings::Settings) -> Option<(bool, 
         .then_some((playing, title, artist, source, pos_ms, dur_ms, can_seek))
 }
 
-/// An event handler that only wakes the watcher
-fn wake<A>(tx: mpsc::Sender<()>) -> impl FnMut(&Option<Session>, &Option<A>) -> windows::core::Result<()> + Send + 'static {
+/// Wake the watcher and indicate if the player may have published new art.
+fn wake<A>(tx: mpsc::Sender<bool>, properties_changed: bool) -> impl FnMut(&Option<Session>, &Option<A>) -> windows::core::Result<()> + Send + 'static {
     move |_, _| {
-        let _ = tx.send(());
+        let _ = tx.send(properties_changed);
         Ok(())
     }
 }
@@ -223,15 +228,15 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                 }
             }
         };
-        let (tx, rx) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::channel::<bool>();
         let t = tx.clone();
         let _ = mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = t.send(());
+            let _ = t.send(false);
             Ok(())
         }));
         let t = tx.clone();
         let _ = mgr.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = t.send(());
+            let _ = t.send(false);
             Ok(())
         }));
 
@@ -241,6 +246,8 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
         let mut delivered: Option<Media> = None;
         let mut sent_none = false;
         let mut track_id = 0u32;
+        let mut properties_changed = false;
+        let mut retry_art_at = None;
         loop {
             let prefs = crate::settings();
             let current = mgr.GetCurrentSession().ok();
@@ -268,9 +275,9 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     let _ = s.RemoveTimelinePropertiesChanged(c);
                 }
                 if let Some(s) = &cur {
-                    let a = s.MediaPropertiesChanged(&TypedEventHandler::new(wake(tx.clone())));
-                    let b = s.PlaybackInfoChanged(&TypedEventHandler::new(wake(tx.clone())));
-                    let c = s.TimelinePropertiesChanged(&TypedEventHandler::new(wake(tx.clone())));
+                    let a = s.MediaPropertiesChanged(&TypedEventHandler::new(wake(tx.clone(), true)));
+                    let b = s.PlaybackInfoChanged(&TypedEventHandler::new(wake(tx.clone(), false)));
+                    let c = s.TimelinePropertiesChanged(&TypedEventHandler::new(wake(tx.clone(), false)));
                     if let (Ok(a), Ok(b), Ok(c)) = (a, b, c) {
                         tokens = Some((a, b, c));
                     }
@@ -280,6 +287,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
 
             match basic {
                 None => {
+                    retry_art_at = None;
                     if !sent_none {
                         *SELECTED.lock().unwrap() = None;
                         last = None;
@@ -294,6 +302,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                             && (l.dur_ms == 0 || dur_ms == 0 || l.dur_ms.abs_diff(dur_ms) <= 3_000)
                     });
                     if !same_track {
+                        retry_art_at = None;
                         track_id = track_id.wrapping_add(1).max(1);
                         *SELECTED.lock().unwrap() = session.clone().map(|session| SelectedTrack {
                             session, id: track_id, title: title.clone(), artist: artist.clone(), duration_ms: dur_ms,
@@ -303,20 +312,28 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                             track.duration_ms = dur_ms;
                         }
                     }
-                    // Reuse the cover for the same track, unless it had none yet (browsers often publish
-                    // the cover a moment after the title)
-                    let (art_id, art_rgba, art_rgb565, background, accent) = if same_track && last.as_ref().is_some_and(|l| l.art_id != 0) {
-                        let l = last.as_ref().unwrap();
+                    // A player can replace a placeholder thumbnail without changing tracks.
+                    let cached_art = last.as_ref().filter(|l| same_track && l.art_id != 0);
+                    let retry_due = retry_art_at.is_some_and(|at| Instant::now() >= at);
+                    let new_art = (properties_changed || retry_due || cached_art.is_none()).then(|| {
+                        let props = session.as_ref().and_then(|s| s.TryGetMediaPropertiesAsync().ok()?.get().ok());
+                        let thumb = props.as_ref().and_then(read_thumbnail)?;
+                        decode_art(&thumb)
+                    }).flatten();
+                    if new_art.is_some() || retry_due {
+                        retry_art_at = None;
+                    } else if properties_changed && cached_art.is_some() {
+                        // Keep the current image and try once more after its
+                        // replacement stream has had time to become readable.
+                        retry_art_at.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+                    }
+                    let (art_id, art_rgba, art_rgb565, background, accent) = if let Some(a) = new_art {
+                        let id = fnv(fnv(2_166_136_261, title.as_bytes()), artist.as_bytes());
+                        (fnv(id, &a.sharp).max(1), Some(a.small), Some(a.sharp.into()), Some(a.background), a.accent)
+                    } else if let Some(l) = cached_art {
                         (l.art_id, l.art_rgba.clone(), l.art_rgb565.clone(), l.background.clone(), l.accent)
                     } else {
-                        let props = session.as_ref().and_then(|s| s.TryGetMediaPropertiesAsync().ok()?.get().ok());
-                        let thumb = props.as_ref().and_then(read_thumbnail);
-                        let art = thumb.as_deref().and_then(decode_art);
-                        let id = fnv(fnv(2_166_136_261, title.as_bytes()), artist.as_bytes());
-                        match art {
-                            Some(a) => (fnv(id, &a.sharp).max(1), Some(a.small), Some(a.sharp.into()), Some(a.background), a.accent),
-                            None => (0, None, None, None, 0xe0a126),
-                        }
+                        (0, None, None, None, 0xe0a126)
                     };
                     let m = Media { playing, title, artist, source, can_seek, track_id, accent, background, pos_ms, dur_ms, at: Instant::now(), art_id, art_rgba, art_rgb565 };
                     // Report real changes only: state, track, cover, or the position jumping (a seek).
@@ -343,8 +360,8 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
 
             // Wait for an event; while playing, re-check every second (covers that arrive late, seeks
             // some players don't announce)
-            let _ = rx.recv_timeout(Duration::from_secs(1));
-            while rx.try_recv().is_ok() {}
+            properties_changed = rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false);
+            for event in rx.try_iter() { properties_changed |= event; }
         }
     });
 }
@@ -430,6 +447,27 @@ fn dispatch_command(command: MediaCommand) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_windows_source_ids_get_a_readable_label() {
+        assert_eq!(source_info("F0DC299D809B9700").1, "Media");
+        assert_eq!(source_info("F0DC299D809B9700!Player").1, "Media");
+        assert_eq!(source_info("Melodia.exe").1, "Melodia");
+    }
+
+    #[test]
+    fn background_softens_edges_at_the_same_transfer_size() {
+        let thumbnail = image::RgbImage::from_fn(24, 24, |x, _| {
+            image::Rgb([if x < 12 { 0 } else { 255 }; 3])
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(thumbnail).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let art = decode_art(png.get_ref()).unwrap();
+        let edge = usize::from(detent::protocol::MEDIA_BACKGROUND_EDGE);
+        assert_eq!(art.background.len(), edge * edge * 2);
+        let offset = (edge / 2 * edge + 55) * 2;
+        assert_ne!(art.background[offset..offset + 2], [0, 0]);
+    }
 
     #[test]
     fn browser_policy_keeps_music_apps_and_rejects_video() {
