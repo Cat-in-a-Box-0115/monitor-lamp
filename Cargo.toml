@@ -65,6 +65,7 @@ features = [
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
+    "Win32_UI_Shell",
 ]
 
 [target.'cfg(windows)'.dependencies.windows-sys]

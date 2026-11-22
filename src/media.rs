@@ -76,6 +76,10 @@ static COMMANDS: OnceLock<mpsc::SyncSender<MediaCommand>> = OnceLock::new();
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SourceKind { Music, Browser, Other }
 
+fn opaque_source_id(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn source_info(id: &str) -> (SourceKind, String) {
     let key = id.to_ascii_lowercase();
     let apps = [
@@ -98,11 +102,30 @@ fn source_info(id: &str) -> (SourceKind, String) {
     let file = id.rsplit(['\\', '/']).next().unwrap_or("");
     let name = file.split(['!', '_']).next().unwrap_or("");
     // Windows can expose an opaque AUMID instead of the player's name.
-    if name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if opaque_source_id(name) {
         return (SourceKind::Other, "Media".into());
     }
     let name = detent::apps::display_name(name);
     (SourceKind::Other, if name.is_empty() { "Media".into() } else { name })
+}
+
+fn registered_source_name(id: &str) -> Option<String> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY};
+
+    // Only use opaque IDs as relative names inside the Windows app catalog.
+    if !opaque_source_id(id) { return None; }
+    let path = HSTRING::from(format!("shell:AppsFolder\\{id}"));
+    // The media watcher initializes COM before it reads any sessions.
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None).ok()?;
+        let raw = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        if raw.is_null() { return None; }
+        let name = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0.cast()));
+        name.filter(|name| !name.is_empty())
+    }
 }
 
 fn allow_media(kind: SourceKind, video: bool, prefs: &detent::settings::Settings) -> bool {
@@ -165,7 +188,9 @@ fn now_ticks() -> i64 {
 }
 
 /// Everything except the cover, which is read separately.
-fn read_basic(s: &Session, prefs: &detent::settings::Settings) -> Option<(bool, String, String, String, u32, u32, bool)> {
+fn read_basic(s: &Session, prefs: &detent::settings::Settings,
+              opaque_sources: &mut std::collections::HashMap<String, (SourceKind, String)>)
+    -> Option<(bool, String, String, String, u32, u32, bool)> {
     let props = s.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
     let title = props.Title().map(|t| t.to_string()).unwrap_or_default();
     let artist = props.Artist().map(|t| t.to_string()).unwrap_or_default();
@@ -199,7 +224,13 @@ fn read_basic(s: &Session, prefs: &detent::settings::Settings) -> Option<(bool, 
         }
     }
     let id = s.SourceAppUserModelId().map(|id| id.to_string()).unwrap_or_default();
-    let (kind, source) = source_info(&id);
+    let (kind, source) = if opaque_source_id(&id) {
+        opaque_sources.entry(id.clone()).or_insert_with(|| {
+            registered_source_name(&id).map_or_else(|| source_info(&id), |name| source_info(&name))
+        }).clone()
+    } else {
+        source_info(&id)
+    };
     allow_media(kind, video, prefs)
         .then_some((playing, title, artist, source, pos_ms, dur_ms, can_seek))
 }
@@ -248,15 +279,16 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
         let mut track_id = 0u32;
         let mut properties_changed = false;
         let mut retry_art_at = None;
+        let mut opaque_sources = std::collections::HashMap::new();
         loop {
             let prefs = crate::settings();
             let current = mgr.GetCurrentSession().ok();
-            let mut chosen = current.clone().and_then(|s| read_basic(&s, &prefs).map(|basic| (s, basic)));
+            let mut chosen = current.clone().and_then(|s| read_basic(&s, &prefs, &mut opaque_sources).map(|basic| (s, basic)));
             if !chosen.as_ref().is_some_and(|(_, basic)| basic.0) {
                 if let Ok(sessions) = mgr.GetSessions() {
                     for candidate in sessions {
                         if current.as_ref() == Some(&candidate) { continue; }
-                        if let Some(basic) = read_basic(&candidate, &prefs) {
+                        if let Some(basic) = read_basic(&candidate, &prefs, &mut opaque_sources) {
                             if basic.0 || chosen.is_none() {
                                 let playing = basic.0;
                                 chosen = Some((candidate, basic));
@@ -453,6 +485,7 @@ mod tests {
         assert_eq!(source_info("F0DC299D809B9700").1, "Media");
         assert_eq!(source_info("F0DC299D809B9700!Player").1, "Media");
         assert_eq!(source_info("Melodia.exe").1, "Melodia");
+        assert!(source_info("Zen").0 == SourceKind::Browser);
     }
 
     #[test]
