@@ -487,6 +487,7 @@ fn run_connection<T: Read + Write>(
     on_msg(link.hello.clone());
     let result = serve(&mut link.session, rx, on_msg, version, *generation,
                        transport, on_conn, pending, promote, artwork);
+    crate::winutil::log(&format!("knob: disconnected from {}", transport.label()));
     on_conn(None, *generation);
     result
 }
@@ -510,9 +511,15 @@ pub fn start(
         let bluetooth_id = std::env::var("DETENT_KNOB_BLE_ID").ok();
         #[cfg(feature = "experimental-ble")]
         let mut probe = UsbProbe::new();
+        #[cfg(feature = "experimental-ble")]
+        let mut try_bluetooth_first = false;
         loop {
             expire_confirmation(&mut pending);
             let wired = replacement.take().or_else(|| {
+                // Windows can still enumerate the old COM port after a USB loss.
+                // Give the paired device an immediate chance before reopening it.
+                #[cfg(feature = "experimental-ble")]
+                if std::mem::take(&mut try_bluetooth_first) { return None; }
                 // A probe can outlive BLE. Keep its endpoint and avoid a
                 // second open of the same port while it is still pending.
                 #[cfg(feature = "experimental-ble")]
@@ -526,6 +533,12 @@ pub fn start(
                     crate::winutil::log(&format!("knob: {}: {e}", endpoint.name));
                 }
                 target = Some(endpoint);
+                #[cfg(feature = "experimental-ble")]
+                if bluetooth && pending.is_none() {
+                    try_bluetooth_first = true;
+                    probe = UsbProbe::new();
+                    continue;
+                }
             } else {
                 #[cfg(feature = "experimental-ble")]
                 if probe.result.is_some() {
@@ -535,10 +548,12 @@ pub fn start(
                 }
                 #[cfg(feature = "experimental-ble")]
                 if bluetooth && pending.is_none() {
+                    let started = Instant::now();
                     let result = crate::knob_ble::GattPort::open(bluetooth_id.as_deref())
                         .and_then(|io| Verified::open(io, Instant::now() + HELLO_TIMEOUT));
                     match result {
                         Ok(link) => {
+                            crate::winutil::log(&format!("knob: Bluetooth HELLO after {} ms", started.elapsed().as_millis()));
                             match run_connection(link, Transport::Bluetooth, &snap, &rx, &on_msg,
                                                  &on_conn, &mut generation, &mut pending,
                                                  &mut || probe.promote()) {
@@ -547,7 +562,7 @@ pub fn start(
                             }
                             if replacement.is_some() { continue; }
                         }
-                        Err(error) => crate::winutil::log(&format!("knob: Bluetooth: {error}")),
+                        Err(error) => crate::winutil::log(&format!("knob: Bluetooth after {} ms: {error}", started.elapsed().as_millis())),
                     }
                 }
             }
