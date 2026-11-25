@@ -14,7 +14,7 @@ use detent::protocol::{
     Msg, DIAL_AUTO, DIAL_BRUSH_UNDO, DIAL_SCROLL, DIAL_VOLUME, DIAL_ZOOM,
     MAX_APP, MODE_BRUSH_UNDO, MODE_SCROLL, MODE_VOLUME, MODE_ZOOM,
 };
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -57,6 +57,7 @@ struct Companion {
     snap: Arc<Mutex<Snapshot>>,
     tx: Sender<Out>,
     playing: Mutex<Playing>,
+    lyrics_wake: SyncSender<()>,
     connection: Arc<Mutex<Connection>>,
     audio: Sender<Cmd>,
     display: Sender<u8>,
@@ -138,6 +139,7 @@ fn fetch_lyrics(generation: u64, key: TrackKey, local_only: bool, log_lookup: bo
         let local = cached.ok().map(|sheet| sheet.lyrics);
         if local_only {
             c().playing.lock().unwrap().lyrics.install_melodia(generation, local, Instant::now());
+            let _ = c().lyrics_wake.try_send(());
             return;
         }
         let found = match local {
@@ -150,6 +152,7 @@ fn fetch_lyrics(generation: u64, key: TrackKey, local_only: bool, log_lookup: bo
         };
         // Installed only if the track hasn’t changed while this worker was looking it up.
         c().playing.lock().unwrap().lyrics.install(generation, found, Instant::now());
+        let _ = c().lyrics_wake.try_send(());
     });
 }
 
@@ -206,13 +209,37 @@ fn on_media(m: Option<Media>, show: &(dyn Fn(Option<Media>) + Send + Sync)) {
     }
     let _ = co.tx.send(Out::Media { now, source, clear_lyrics: lyrics.new_track, cover, background });
     drop(playing);
+    let _ = co.lyrics_wake.try_send(());
     if let (Some(g), Some(k)) = (lyrics.fetch, key) {
         fetch_lyrics(g, k, false, lyrics.new_track);
     }
     show(m);
 }
 
-/// Every 200 ms: the lyric line; every 1 s: the time in the snapshot; every 2 s: PC stats;
+fn follow_lyrics(wake: Receiver<()>) {
+    thread::spawn(move || {
+        const FALLBACK: Duration = Duration::from_secs(1);
+        loop {
+            let translations = crate::app().settings.lock().unwrap().lyric_translations;
+            let deadline = {
+                let mut playing = c().playing.lock().unwrap();
+                let Playing { media, lyrics } = &mut *playing;
+                media.as_ref().and_then(|m| {
+                    let pos = m.pos_now();
+                    if let Some(line) = lyrics.line(pos, translations) { set_lyrics(line); }
+                    if !m.playing { return None; }
+                    let next = lyrics.next_timestamp(pos)?;
+                    if m.dur_ms != 0 && next > m.dur_ms { return None; }
+                    Some(m.at + Duration::from_millis(u64::from(next.saturating_sub(m.pos_ms))))
+                })
+            };
+            let delay = deadline.map_or(FALLBACK, |due| due.saturating_duration_since(Instant::now()).min(FALLBACK));
+            if matches!(wake.recv_timeout(delay), Err(mpsc::RecvTimeoutError::Disconnected)) { break; }
+        }
+    });
+}
+
+/// Every 1 s: the time in the snapshot; every 2 s: PC stats;
 /// every 5 s while playing: NOW_PLAYING again, so the knob's position doesn't drift.
 fn ticker() {
     thread::spawn(|| {
@@ -223,13 +250,8 @@ fn ticker() {
             thread::sleep(Duration::from_millis(200));
             tick += 1;
             let co = c();
-            let translations = crate::app().settings.lock().unwrap().lyric_translations;
             {
-                let mut p = co.playing.lock().unwrap();
-                let line = p.media.as_ref().map(|m| m.pos_now()).and_then(|pos| p.lyrics.line(pos, translations));
-                if let Some(l) = line {
-                    set_lyrics(l);
-                }
+                let p = co.playing.lock().unwrap();
                 if let Some(m) = p.media.as_ref().filter(|m| m.playing && last_np.elapsed() >= Duration::from_secs(5)) {
                     last_np = Instant::now();
                     let np = now_playing(m);
@@ -429,9 +451,11 @@ pub fn start(
             show_monitor(b);
         }
     });
+    let (lyrics_wake, lyric_rx) = mpsc::sync_channel(1);
     let _ = C.set(Companion {
         snap,
         tx,
+        lyrics_wake,
         playing: Mutex::new(Playing { media: None, lyrics: Tracker::default() }),
         connection,
         audio,
@@ -439,6 +463,7 @@ pub fn start(
         focus: Mutex::new(Focus::default()),
     });
     media::start(move |m| on_media(m, &show_media));
+    follow_lyrics(lyric_rx);
     ticker();
 }
 

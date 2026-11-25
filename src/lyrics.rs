@@ -462,6 +462,12 @@ impl Tracker {
         }
     }
 
+    /// The next timestamp strictly after the position, including across duplicate stamps.
+    pub fn next_timestamp(&self, pos_ms: u32) -> Option<u32> {
+        let lines = &self.lrc.as_ref()?.lines;
+        lines.get(lines.partition_point(|line| line.0 <= pos_ms)).map(|line| line.0)
+    }
+
     /// The lyric message for `pos_ms`, only when the line changed since the last call
     pub fn line(&mut self, pos_ms: u32, translated: bool) -> Option<crate::protocol::Msg> {
         let lrc = self.lrc.as_ref()?;
@@ -557,6 +563,20 @@ mod tracker_tests {
         // "no lyrics" is final for this track
         t.install(r.fetch.unwrap(), Ok(None), now);
         assert_eq!(t.track(key("Night Ferry", 238), now + RETRY_AFTER * 3).fetch, None);
+    }
+
+    #[test]
+    fn next_timestamp_follows_seeks_and_skips_duplicate_stamps() {
+        let mut tracker = Tracker::default();
+        let now = Instant::now();
+        let generation = tracker.track(key("Glass Garden", 200), now).fetch.unwrap();
+        let sheet = crate::lrc::parse("[00:01.00]one\n[00:01.00]same time\n[00:03.00]three").unwrap();
+        assert_eq!(tracker.next_timestamp(0), None);
+        tracker.install(generation, Ok(Some(sheet)), now);
+        assert_eq!(tracker.next_timestamp(999), Some(1000));
+        assert_eq!(tracker.next_timestamp(1000), Some(3000));
+        assert_eq!(tracker.next_timestamp(3000), None);
+        assert_eq!(tracker.next_timestamp(0), Some(1000));
     }
 
     #[test]
