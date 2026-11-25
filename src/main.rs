@@ -22,7 +22,8 @@ slint::include_modules!();
 
 use capture::ScreenSync;
 use flow::FlowPlayer;
-use lamp::{Lamp, Latest, State};
+use lamp::{Lamp, State};
+use detent::latest::Latest;
 use serde_json::json;
 use detent::settings::{self, Settings};
 use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
@@ -156,13 +157,17 @@ fn is_installed() -> bool {
 // --- lamp actions (worker threads) ------------------------------------------
 
 fn refresh_state() -> Option<State> {
+    let s = app().lamp.state().ok()?;
+    remember_state(&s);
+    Some(s)
+}
+
+fn remember_state(s: &State) {
     let a = app();
-    let s = a.lamp.state().ok()?;
     *a.main_power.lock().unwrap() = Some(s.power);
     if a.settings.lock().unwrap().user_brightness.is_none() {
         update_settings(true, |st| st.user_brightness = Some(s.bright));
     }
-    Some(s)
 }
 
 /// Reads the lamp for the window and popup, unless screen sync or a flow is streaming to it
@@ -173,18 +178,19 @@ pub(crate) fn refresh_shown_state() {
     }
 }
 
-/// Reads the lamp and shows it, unless the user changed something meanwhile
+/// Coalesces reads and only applies a result if it still describes the latest input.
 fn poll_state() {
-    thread::spawn(|| {
-        let seq = app().input_seq.load(Ordering::SeqCst);
-        if let Some(s) = refresh_state() {
+    static READ: OnceLock<Arc<Latest<u64>>> = OnceLock::new();
+    READ.get_or_init(|| Latest::new(|seq| {
+        if let Ok(s) = app().lamp.state() {
             ui_do(move |ui| {
                 if app().input_seq.load(Ordering::SeqCst) == seq {
+                    remember_state(&s);
                     apply_state(ui, &s);
                 }
             });
         }
-    });
+    })).push(app().input_seq.load(Ordering::SeqCst));
 }
 
 /// `backlight`: None = follow the setting
@@ -313,20 +319,9 @@ fn show_lamp_state(s: Option<State>) {
 
 fn on_knob(m: detent::protocol::Msg) {
     use detent::protocol::Msg;
-    // One worker handles the knob's lamp reports in arrival order
-    static LAMP_TX: OnceLock<Mutex<std::sync::mpsc::Sender<KnobLamp>>> = OnceLock::new();
     match m {
         Msg::LampState { changed, power, bright, ct, bg_power, bg_rgb } => {
-            let tx = LAMP_TX.get_or_init(|| {
-                let (tx, rx) = std::sync::mpsc::channel::<KnobLamp>();
-                thread::spawn(move || {
-                    for r in rx {
-                        on_knob_lamp(r);
-                    }
-                });
-                Mutex::new(tx)
-            });
-            let _ = tx.lock().unwrap().send(KnobLamp { changed, power, bright, ct, bg_power, bg_rgb });
+            ui_do(move |ui| on_knob_lamp(ui, KnobLamp { changed, power, bright, ct, bg_power, bg_rgb }));
         }
         Msg::Hello { version, proto, .. } => {
             log(&format!("knob: firmware {version}, protocol {proto}"));
@@ -365,7 +360,7 @@ struct KnobLamp {
 /// The knob changed the lamp itself (over Wi-Fi), and says what it changed. Treated like a change made in
 /// the app: brightness becomes the user's brightness, a brightness or warmth change hands control back
 /// from time of day, and a backlight change stops screen sync and colour flows.
-fn on_knob_lamp(r: KnobLamp) {
+fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
     use detent::protocol::{CHANGED_BG_POWER, CHANGED_BG_RGB, CHANGED_BRIGHT, CHANGED_CT};
     let a = app();
     touched();
@@ -380,20 +375,30 @@ fn on_knob_lamp(r: KnobLamp) {
     if r.changed & CHANGED_BRIGHT != 0 {
         update_settings(true, |s| s.user_brightness = Some(r.bright as u32));
     }
-    if r.changed & CHANGED_BG_RGB != 0 {
-        a.bg_rgb.store(r.bg_rgb, Ordering::Relaxed);
+    if main_changed && settings().circadian.enabled {
+        set_circadian_enabled(ui, false);
     }
-    ui_do(move |ui| {
-        if main_changed && settings().circadian.enabled {
-            set_circadian_enabled(ui, false);
+    if bg_changed {
+        stop_sync(ui);
+        if a.flow.running() {
+            stop_flow(ui);
         }
-        if bg_changed {
-            stop_sync(ui);
-            if app().flow.running() {
-                stop_flow(ui);
-            }
+    }
+
+    ui.set_main_on(r.power);
+    ui.set_main_bright(settings().user_brightness.unwrap_or(r.bright as u32) as f32);
+    if !settings().circadian.enabled && r.ct > 0 {
+        ui.set_main_temp(r.ct as f32);
+        ui.set_main_tint(kelvin_color(r.ct as u32));
+    }
+    show_bright_label(ui);
+    ui.set_bg_on(r.bg_power);
+    if !a.sync.running() && !a.flow.running() {
+        show_bg_color(ui, r.bg_rgb);
+        if let Some(h) = rgb_to_hue(r.bg_rgb) {
+            ui.set_hue(h as f32);
         }
-    });
+    }
     poll_state();
 }
 
