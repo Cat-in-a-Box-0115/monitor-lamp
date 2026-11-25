@@ -6,48 +6,23 @@
 // Solid fills only, plus square-cornered gradient strips: the software renderer draws gradients inside
 // rounded shapes badly.
 
-import { ComboBox, LineEdit, ScrollView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import "../assets/fonts/JetBrainsMono-Regular.ttf";
+
+import { Theme, Fader } from "controls.slint";
+import { Prefs, KnobColour, AppMode } from "settings/types.slint";
+import { SettingsStyle, SettingsText, SettingsAction, SettingsButton, Secondary, Card, CardNote } from "settings/shared.slint";
+import { KnobSettings } from "settings/knob.slint";
+import { LampSettings } from "settings/lamp.slint";
+import { MediaSettings } from "settings/media.slint";
+import { AppSettings } from "settings/apps.slint";
+import { GeneralSettings, GeneralFooter } from "settings/general.slint";
+
+export { Prefs, KnobColour, AppMode, SettingsStyle }
 
 export struct FlowItem {
     name: string,
     c1: color, c2: color, c3: color, c4: color, c5: color,
-}
-
-export struct KnobColour { name: string, fill: color }
-export struct AppMode { app: string, mode: int }
-
-export struct Prefs {
-    knob-colour: int,
-    open-at-login: bool,
-    start-hidden: bool,
-    close-to-tray: bool,
-    lyric-translations: bool,
-    show-browser-media: bool,
-    on-at-login: bool,
-    off-at-shutdown: bool,
-    sleep-wake: bool,
-    lock-unlock: bool,
-    backlight-with-main: bool,
-    circ-enabled: bool,
-    circ-dim: bool,
-    wake: string,
-    bed: string,
-    ip: string,
-    token: string,
-}
-
-global Theme {
-    out property <color> ground: #0e0e0e;
-    out property <color> tile: #151514;
-    out property <color> tile-on: #1f1e1c;
-    out property <color> line: #242321;
-    out property <color> track: #2a2927;
-    out property <color> ink: #e8e5de;
-    out property <color> muted: #6a6762;
-    out property <color> fill: #8a877f;
-    out property <color> warn: #e5735f;
-    out property <string> face: "JetBrains Mono";
 }
 
 component Body inherits Text {
@@ -177,108 +152,6 @@ component Tile inherits Rectangle {
     keys := ActionKeys {
         enabled: root.keyboard;
         activate => { root.clicked(); }
-    }
-}
-
-// Thin slider: 2 px track, tick handle, value on the right. `strip` replaces the fill with a colour strip.
-component Fader inherits HorizontalLayout {
-    in-out property <float> value;
-    in property <float> minimum: 0;
-    in property <float> maximum: 100;
-    in property <float> step: 1;
-    in property <string> text;
-    in property <string> font-face: Theme.face;
-    in property <bool> strip;
-    in property <color> strip-from: #7a5530;
-    in property <color> strip-to: #3b4a66;
-    in property <bool> enabled: true;
-    in property <bool> keyboard;
-    callback moved(float);
-    callback released(float);
-    spacing: 12px;
-    opacity: enabled ? 1 : 0.4;
-    height: 22px;
-    property <float> frac: max(0, min(1, (value - minimum) / (maximum - minimum)));
-
-    track := Rectangle {
-        border-width: keys.has-focus ? 1px : 0px;
-        border-color: Theme.fill;
-        border-radius: 3px;
-        keys := FocusScope {
-            width: 0px;
-            enabled: root.keyboard && root.enabled;
-            key-pressed(event) => {
-                if (event.text == Key.LeftArrow || event.text == Key.DownArrow) {
-                    root.adjust(-root.step);
-                    return accept;
-                }
-                if (event.text == Key.RightArrow || event.text == Key.UpArrow) {
-                    root.adjust(root.step);
-                    return accept;
-                }
-                reject
-            }
-        }
-        Rectangle {
-            y: (parent.height - self.height) / 2;
-            height: 2px;
-            background: root.strip ? @linear-gradient(90deg, root.strip-from 0%, Theme.track 50%, root.strip-to 100%) : Theme.track;
-        }
-        if !root.strip: Rectangle {
-            x: 0;
-            y: (parent.height - self.height) / 2;
-            width: root.frac * parent.width;
-            height: 2px;
-            background: Theme.fill;
-        }
-        Rectangle {
-            x: root.frac * (parent.width - self.width);
-            y: (parent.height - self.height) / 2;
-            width: 2px;
-            height: 12px;
-            background: Theme.ink;
-        }
-        TouchArea {
-            enabled: root.enabled;
-            mouse-cursor: pointer;
-            pointer-event(e) => {
-                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
-                    if (root.keyboard) { keys.focus(); }
-                    root.set-at(self.mouse-x);
-                }
-                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
-                    root.released(root.value);
-                }
-            }
-            moved => {
-                if (self.pressed) { root.set-at(self.mouse-x); }
-            }
-            scroll-event(e) => {
-                if (!root.enabled) { return reject; }
-                root.adjust((e.delta-y > 0 ? root.step : -root.step) * max(1, round((root.maximum - root.minimum) / root.step / 50)));
-                accept
-            }
-        }
-    }
-    if root.text != "": Text {
-        width: 54px;
-        text: root.text;
-        font-family: root.font-face;
-        font-size: 13px;
-        color: Theme.ink;
-        horizontal-alignment: right;
-        vertical-alignment: center;
-    }
-
-    function adjust(delta: float) {
-        root.value = max(root.minimum, min(root.maximum, root.value + delta));
-        root.moved(root.value);
-        root.released(root.value);
-    }
-
-    function set-at(x: length) {
-        root.value = root.minimum + round(max(0, min(1, x / track.width)) * (root.maximum - root.minimum) / root.step) * root.step;
-        root.moved(root.value);
     }
 }
 
@@ -612,214 +485,6 @@ export component Popup inherits Window {
 
 // ---------------------------------------------------------------------------------------------------
 
-// Settings share an accent without changing the tray or lamp controls.
-export global SettingsStyle {
-    in property <color> accent: #2ec4b6;
-    out property <color> ink: #f3f4f5;
-    out property <color> secondary: #8d9399;
-    out property <string> face: "Segoe UI";
-}
-
-component SettingsText inherits Text {
-    font-family: SettingsStyle.face;
-    font-size: 13px;
-    color: SettingsStyle.ink;
-    vertical-alignment: center;
-}
-
-component Secondary inherits SettingsText {
-    font-size: 12px;
-    color: SettingsStyle.secondary;
-}
-
-component Value inherits Secondary {
-    horizontal-alignment: right;
-    horizontal-stretch: 1;
-    overflow: elide;
-}
-
-component Help inherits Secondary {
-    wrap: word-wrap;
-}
-
-component SettingsAction inherits Rectangle {
-    in property <string> label;
-    in property <bool> enabled: true;
-    callback activate();
-    out property <bool> focused: keys.has-focus;
-    out property <bool> hovered: touch.has-hover;
-    forward-focus: keys;
-    border-width: focused ? 1px : 0px;
-    border-color: SettingsStyle.accent;
-    accessible-role: button;
-    accessible-enabled: root.enabled;
-    accessible-label: root.label;
-    accessible-action-default => { if (root.enabled) { root.activate(); } }
-
-    touch := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => {
-            keys.focus();
-            root.activate();
-        }
-    }
-    keys := FocusScope {
-        width: 0px;
-        enabled: root.enabled;
-        key-pressed(event) => {
-            if (event.text == Key.Space || event.text == Key.Return) {
-                root.activate();
-                return accept;
-            }
-            reject
-        }
-    }
-}
-
-component SettingsButton inherits SettingsAction {
-    in property <bool> primary;
-    in property <bool> link;
-    min-height: 30px;
-    vertical-stretch: 0;
-    width: caption.preferred-width + (link ? 12px : 24px);
-    border-width: 0px;
-
-    Rectangle {
-        y: (parent.height - self.height) / 2;
-        height: 30px;
-        border-radius: 6px;
-        border-width: root.focused ? 1px : 0px;
-        border-color: root.primary && root.enabled ? SettingsStyle.ink : SettingsStyle.accent;
-        background: !root.enabled ? #2a2d30 : root.primary ? SettingsStyle.accent
-            : root.hovered ? #393e43 : root.link ? transparent : #2c3034;
-
-        caption := SettingsText {
-            text: root.label;
-            color: !root.enabled ? SettingsStyle.secondary
-                : root.primary ? #121415 : root.link ? SettingsStyle.accent : SettingsStyle.ink;
-            horizontal-alignment: center;
-        }
-    }
-}
-
-component SettingsSwatch inherits SettingsAction {
-    in property <color> fill;
-    in property <bool> selected;
-    accessible-checkable: true;
-    accessible-checked: selected;
-    height: 28px;
-    width: 28px;
-    border-radius: 14px;
-    border-width: selected || root.hovered || root.focused ? 1px : 0px;
-    border-color: SettingsStyle.ink;
-
-    Rectangle {
-        x: 4px;
-        y: 4px;
-        width: 20px;
-        height: 20px;
-        border-radius: 10px;
-        background: root.fill;
-    }
-}
-
-component Section inherits VerticalLayout {
-    in property <string> title;
-    spacing: 6px;
-    Secondary { text: root.title; }
-    @children
-}
-
-component Card inherits Rectangle {
-    background: #202326;
-    border-radius: 10px;
-    VerticalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
-        @children
-    }
-}
-
-component SettingsRow inherits Rectangle {
-    in property <bool> divider;
-    min-height: 44px;
-    vertical-stretch: 0;
-    HorizontalLayout {
-        spacing: 12px;
-        @children
-    }
-    if root.divider: Rectangle {
-        y: parent.height - self.height;
-        height: max(0.5px, 1phx);
-        background: #2a2d30;
-    }
-}
-
-component ToggleRow inherits SettingsAction {
-    in property <bool> checked;
-    in property <bool> divider;
-    callback toggled(bool);
-    activate => { root.toggled(!root.checked); }
-    accessible-role: checkbox;
-    accessible-checkable: true;
-    accessible-checked: checked;
-    height: 44px;
-    border-radius: 4px;
-    background: root.hovered ? #262a2d : transparent;
-
-    SettingsRow {
-        divider: root.divider;
-        SettingsText { text: root.label; horizontal-stretch: 1; }
-        Rectangle {
-            y: (parent.height - self.height) / 2;
-            width: 28px;
-            height: 16px;
-            border-radius: 8px;
-            background: root.checked ? SettingsStyle.accent : #3a3e42;
-            Rectangle {
-                x: root.checked ? 14px : 2px;
-                y: 2px;
-                width: 12px;
-                height: 12px;
-                border-radius: 6px;
-                background: root.checked ? #121415 : #d5d8da;
-            }
-        }
-    }
-}
-
-component SettingsField inherits VerticalLayout {
-    in property <string> label;
-    in property <string> placeholder;
-    in property <bool> password;
-    in-out property <string> text <=> input.text;
-    callback edited(string);
-    public function focus-field() { input.focus(); }
-    forward-focus: input;
-    spacing: 4px;
-    Secondary { text: root.label; }
-    input := LineEdit {
-        accessible-label: root.label;
-        placeholder-text: root.placeholder;
-        input-type: root.password ? InputType.password : InputType.text;
-        edited(t) => { root.edited(t); }
-    }
-}
-
-component Form inherits VerticalLayout {
-    spacing: 10px;
-    padding-top: 4px;
-    padding-bottom: 12px;
-    @children
-}
-
-component CardNote inherits VerticalLayout {
-    padding-bottom: 12px;
-    in property <string> text;
-    Help { text: root.text; }
-}
-
 // The full window
 
 export component AppWindow inherits Window {
@@ -891,7 +556,7 @@ export component AppWindow inherits Window {
     callback open-settings-file();
     in-out property <int> settings-page;
     private property <[string]> page-names: ["Knob", "Lamp", "Media", "Apps", "General"];
-    private property <[string]> mode-names: ["Volume", "Scroll", "Zoom", "Horizontal scroll", "Surface Dial"];
+    in property <[string]> mode-names;
 
     // knob
     in property <string> knob-text: "Not connected";
@@ -1202,444 +867,61 @@ export component AppWindow inherits Window {
                         font-weight: 600;
                     }
 
-                    if root.settings-page == 0: VerticalLayout {
-                        spacing: 14px;
-
-                        Card {
-                            SettingsRow {
-                                min-height: 72px;
-                                Image {
-                                    y: (parent.height - self.height) / 2;
-                                    width: 44px;
-                                    height: 44px;
-                                    source: @image-url("../assets/icon.png");
-                                }
-                                SettingsText {
-                                    text: "V0 knob";
-                                    font-size: 16px;
-                                    font-weight: 600;
-                                }
-                                Value { text: root.knob-text; }
-                                SettingsButton {
-                                    label: "Update firmware";
-                                    primary: true;
-                                    enabled: root.knob-wired && !root.fw-busy;
-                                    activate => { root.update-firmware(); }
-                                }
-                            }
-                            if root.fw-result != "": CardNote { text: root.fw-result; }
-                            if root.fw-result == "" && !root.knob-wired: CardNote {
-                                text: "Connect the knob over USB to update firmware.";
-                            }
-                        }
-
-                        Section {
-                            title: "Look";
-                            Card {
-                                SettingsRow {
-                                    SettingsText { text: "Colour"; horizontal-stretch: 1; }
-                                    if root.knob-colours.length > 0: Secondary { text: root.knob-colours[root.prefs.knob-colour].name; }
-                                    HorizontalLayout {
-                                        spacing: 5px;
-                                        for preset[i] in root.knob-colours: SettingsSwatch {
-                                            y: (parent.height - self.height) / 2;
-                                            label: preset.name;
-                                            fill: preset.fill;
-                                            selected: root.prefs.knob-colour == i;
-                                            activate => { root.set-knob-colour(i); }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        wifi := Section {
-                            title: "Wi-Fi";
-                            property <bool> editing;
-                            Card {
-                                SettingsRow {
-                                    SettingsText { text: "Network"; }
-                                    Value { text: root.wifi-summary; }
-                                    if !wifi.editing: SettingsButton {
-                                        label: "Set up";
-                                        activate => { wifi.editing = true; }
-                                    }
-                                }
-                                if wifi.editing: Form {
-                                    init => { ssid.focus-field(); }
-                                    HorizontalLayout {
-                                        spacing: 12px;
-                                        ssid := SettingsField { label: "Network name"; }
-                                        password := SettingsField { label: "Password"; password: true; }
-                                    }
-                                    HorizontalLayout {
-                                        alignment: end;
-                                        spacing: 8px;
-                                        SettingsButton {
-                                            label: "Cancel";
-                                            activate => { wifi.editing = false; }
-                                        }
-                                        SettingsButton {
-                                            label: "Save";
-                                            enabled: root.knob-wired && !root.fw-busy;
-                                            activate => {
-                                                if (root.provision(ssid.text, password.text)) { wifi.editing = false; }
-                                                password.text = "";
-                                            }
-                                        }
-                                    }
-                                }
-                                if root.provision-result != "": CardNote { text: root.provision-result; }
-                                if root.provision-result == "" && wifi.editing && !root.knob-wired: CardNote {
-                                    text: "Connect the knob over USB to save Wi-Fi settings.";
-                                }
-                            }
-                        }
-
-                        weather := Section {
-                            title: "Weather location";
-                            property <bool> editing;
-                            Card {
-                                SettingsRow {
-                                    SettingsText { text: "Location"; }
-                                    Value { text: root.weather-summary; }
-                                    if !weather.editing: SettingsButton {
-                                        label: "Change";
-                                        activate => { weather.editing = true; }
-                                    }
-                                }
-                                if weather.editing: Form {
-                                    init => { latitude.focus-field(); }
-                                    HorizontalLayout {
-                                        spacing: 12px;
-                                        latitude := SettingsField { label: "Latitude"; placeholder: "43.65"; }
-                                        longitude := SettingsField { label: "Longitude"; placeholder: "-79.38"; }
-                                    }
-                                    HorizontalLayout {
-                                        alignment: end;
-                                        spacing: 8px;
-                                        SettingsButton {
-                                            label: "Cancel";
-                                            activate => { weather.editing = false; }
-                                        }
-                                        SettingsButton {
-                                            label: "Save";
-                                            enabled: root.knob-wired && !root.fw-busy;
-                                            activate => {
-                                                if (root.weather-location(latitude.text, longitude.text)) { weather.editing = false; }
-                                            }
-                                        }
-                                    }
-                                }
-                                if root.weather-result != "": CardNote { text: root.weather-result; }
-                                if root.weather-result == "" && weather.editing && !root.knob-wired: CardNote {
-                                    text: "Connect the knob over USB to save the location.";
-                                }
-                            }
-                        }
+                    if root.settings-page == 0: KnobSettings {
+                        knob-text: root.knob-text;
+                        knob-wired: root.knob-wired;
+                        fw-busy: root.fw-busy;
+                        fw-result: root.fw-result;
+                        knob-colours: root.knob-colours;
+                        prefs: root.prefs;
+                        wifi-summary: root.wifi-summary;
+                        provision-result <=> root.provision-result;
+                        weather-summary: root.weather-summary;
+                        weather-result: root.weather-result;
+                        update-firmware => { root.update-firmware(); }
+                        set-knob-colour(index) => { root.set-knob-colour(index); }
+                        provision(ssid, password) => { return root.provision(ssid, password); }
+                        weather-location(latitude, longitude) => { return root.weather-location(latitude, longitude); }
                     }
 
-                    if root.settings-page == 1: VerticalLayout {
-                        spacing: 14px;
-
-                        screen-bar := Section {
-                            title: "Screen bar";
-                            property <bool> editing;
-                            Card {
-                                SettingsRow {
-                                    SettingsText { text: "Connection"; }
-                                    Value { text: root.lamp-status; }
-                                    if !screen-bar.editing: SettingsButton {
-                                        label: "Change";
-                                        activate => { screen-bar.editing = true; }
-                                    }
-                                }
-                                if screen-bar.editing: Form {
-                                    init => { ip.focus-field(); }
-                                    HorizontalLayout {
-                                        spacing: 12px;
-                                        ip := SettingsField { label: "IP address"; text: root.prefs.ip; }
-                                        token := SettingsField { label: "Token"; text: root.prefs.token; password: true; }
-                                    }
-                                    HorizontalLayout {
-                                        alignment: end;
-                                        spacing: 8px;
-                                        SettingsButton {
-                                            label: "Cancel";
-                                            activate => { screen-bar.editing = false; }
-                                        }
-                                        SettingsButton {
-                                            label: "Save and connect";
-                                            primary: true;
-                                            activate => {
-                                                root.save-lamp(ip.text, token.text);
-                                                screen-bar.editing = false;
-                                            }
-                                        }
-                                    }
-                                }
-                                if root.lamp-test != "": CardNote { text: root.lamp-test; }
-                            }
-                        }
-
-                        Section {
-                            title: "Behaviour";
-                            Card {
-                                ToggleRow {
-                                    label: "Off at sleep, on at wake";
-                                    checked: root.prefs.sleep-wake;
-                                    divider: true;
-                                    toggled(v) => { root.set-bool("sleepWake", v); }
-                                }
-                                ToggleRow {
-                                    label: "Off when locked";
-                                    checked: root.prefs.lock-unlock;
-                                    divider: true;
-                                    toggled(v) => { root.set-bool("lockUnlock", v); }
-                                }
-                                ToggleRow {
-                                    label: "Include the backlight";
-                                    checked: root.prefs.backlight-with-main;
-                                    divider: true;
-                                    toggled(v) => { root.set-bool("backlightWithMain", v); }
-                                }
-                                ToggleRow {
-                                    label: "On when I sign in";
-                                    checked: root.prefs.on-at-login;
-                                    divider: true;
-                                    toggled(v) => { root.set-bool("onAtLogin", v); }
-                                }
-                                ToggleRow {
-                                    label: "Off at shutdown";
-                                    checked: root.prefs.off-at-shutdown;
-                                    toggled(v) => { root.set-bool("offAtShutdown", v); }
-                                }
-                            }
-                        }
-
-                        time-of-day := Section {
-                            title: "Time of day";
-                            property <bool> editing;
-                            Card {
-                                ToggleRow {
-                                    label: "Follow the time of day";
-                                    checked: root.prefs.circ-enabled;
-                                    divider: true;
-                                    toggled(v) => { root.set-bool("circadian.enabled", v); }
-                                }
-                                SettingsRow {
-                                    divider: time-of-day.editing;
-                                    SettingsText { text: "Schedule and dimming"; horizontal-stretch: 1; }
-                                    SettingsButton {
-                                        label: time-of-day.editing ? "Done" : "Change";
-                                        activate => { time-of-day.editing = !time-of-day.editing; }
-                                    }
-                                }
-                                if time-of-day.editing: Form {
-                                    VerticalLayout {
-                                        spacing: 4px;
-                                        Rectangle {
-                                            height: 40px;
-                                            opacity: root.prefs.circ-enabled ? 1 : 0.35;
-                                            for c[i] in root.curve-colors: Rectangle {
-                                                x: i * parent.width / root.curve-colors.length;
-                                                width: parent.width / root.curve-colors.length + 1px;
-                                                background: c;
-                                            }
-                                            Path {
-                                                width: 100%;
-                                                height: 100%;
-                                                commands: root.curve-path;
-                                                viewbox-width: 1440;
-                                                viewbox-height: 100;
-                                                stroke: #0e0e0ecc;
-                                                stroke-width: 2px;
-                                            }
-                                            Rectangle {
-                                                x: root.now-frac * parent.width - 1px;
-                                                width: 2px;
-                                                background: Theme.ground;
-                                            }
-                                        }
-                                        HorizontalLayout {
-                                            alignment: space-between;
-                                            Secondary { text: "0"; font-size: 10px; }
-                                            Secondary { text: "6"; font-size: 10px; }
-                                            Secondary { text: "12"; font-size: 10px; }
-                                            Secondary { text: "18"; font-size: 10px; }
-                                            Secondary { text: "24"; font-size: 10px; }
-                                        }
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 16px;
-                                        SettingsField {
-                                            label: "Wake up";
-                                            text: root.prefs.wake;
-                                            placeholder: "07:30";
-                                            edited(t) => { root.set-text("circadian.wake", t); }
-                                        }
-                                        SettingsField {
-                                            label: "Bedtime";
-                                            text: root.prefs.bed;
-                                            placeholder: "23:00";
-                                            edited(t) => { root.set-text("circadian.bed", t); }
-                                        }
-                                    }
-                                    VerticalLayout {
-                                        spacing: 8px;
-                                        HorizontalLayout {
-                                            spacing: 12px;
-                                            Secondary { text: "Wind down"; width: 92px; }
-                                            Fader {
-                                                font-face: SettingsStyle.face;
-                                                minimum: 30;
-                                                maximum: 240;
-                                                step: 30;
-                                                value <=> root.wind-down;
-                                                text: round(root.wind-down / 6) / 10 + "h";
-                                                moved(v) => { root.set-number("circadian.windDown", v, false); }
-                                                released(v) => { root.set-number("circadian.windDown", v, true); }
-                                            }
-                                        }
-                                        HorizontalLayout {
-                                            spacing: 12px;
-                                            Secondary { text: "Day"; width: 92px; }
-                                            Fader {
-                                                font-face: SettingsStyle.face;
-                                                minimum: 4000;
-                                                maximum: 6500;
-                                                step: 100;
-                                                value <=> root.day-temp;
-                                                text: round(root.day-temp) + "K";
-                                                moved(v) => { root.set-number("circadian.dayTemp", v, false); }
-                                                released(v) => { root.set-number("circadian.dayTemp", v, true); }
-                                            }
-                                        }
-                                        HorizontalLayout {
-                                            spacing: 12px;
-                                            Secondary { text: "Bedtime"; width: 92px; }
-                                            Fader {
-                                                font-face: SettingsStyle.face;
-                                                minimum: 2700;
-                                                maximum: 4000;
-                                                step: 100;
-                                                value <=> root.night-temp;
-                                                text: round(root.night-temp) + "K";
-                                                moved(v) => { root.set-number("circadian.nightTemp", v, false); }
-                                                released(v) => { root.set-number("circadian.nightTemp", v, true); }
-                                            }
-                                        }
-                                    }
-                                    ToggleRow {
-                                        label: "Dim towards bedtime";
-                                        checked: root.prefs.circ-dim;
-                                        toggled(v) => { root.set-bool("circadian.dim", v); }
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 12px;
-                                        Secondary { text: "At bedtime"; width: 92px; }
-                                        Fader {
-                                            font-face: SettingsStyle.face;
-                                            enabled: root.prefs.circ-dim;
-                                            minimum: 10;
-                                            maximum: 100;
-                                            step: 5;
-                                            value <=> root.night-level;
-                                            text: round(root.night-level) + "%";
-                                            moved(v) => { root.set-number("circadian.nightLevel", v, false); }
-                                            released(v) => { root.set-number("circadian.nightLevel", v, true); }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    if root.settings-page == 1: LampSettings {
+                        lamp-status: root.lamp-status;
+                        prefs: root.prefs;
+                        lamp-test: root.lamp-test;
+                        curve-colors: root.curve-colors;
+                        curve-path: root.curve-path;
+                        now-frac: root.now-frac;
+                        wind-down <=> root.wind-down;
+                        day-temp <=> root.day-temp;
+                        night-temp <=> root.night-temp;
+                        night-level <=> root.night-level;
+                        save-lamp(ip, token) => { root.save-lamp(ip, token); }
+                        set-bool(key, value) => { root.set-bool(key, value); }
+                        set-text(key, value) => { root.set-text(key, value); }
+                        set-number(key, value, done) => { root.set-number(key, value, done); }
                     }
 
-                    if root.settings-page == 2: Section {
-                        title: "Now playing";
-                        Card {
-                            ToggleRow {
-                                label: "Show lyric translations";
-                                checked: root.prefs.lyric-translations;
-                                divider: true;
-                                toggled(v) => { root.set-bool("lyricTranslations", v); }
-                            }
-                            ToggleRow {
-                                label: "Show browser media";
-                                checked: root.prefs.show-browser-media;
-                                toggled(v) => { root.set-bool("showBrowserMedia", v); }
-                            }
-                            CardNote { text: "CPU temperature requires the CPU sensor in MSI Afterburner."; }
-                        }
+                    if root.settings-page == 2: MediaSettings {
+                        prefs: root.prefs;
+                        set-bool(key, value) => { root.set-bool(key, value); }
                     }
 
-                    if root.settings-page == 3: Section {
-                        title: "Turn modes";
-                        Card {
-                            for rule[i] in root.app-modes: SettingsRow {
-                                divider: true;
-                                SettingsText { text: rule.app; horizontal-stretch: 1; overflow: elide; }
-                                ComboBox {
-                                    y: (parent.height - self.height) / 2;
-                                    height: 32px;
-                                    width: 164px;
-                                    model: root.mode-names;
-                                    current-index: rule.mode;
-                                    accessible-label: rule.app + " turn mode";
-                                    selected => { root.set-app-mode(i, self.current-index); }
-                                }
-                            }
-                            if root.app-modes.length == 0: SettingsRow {
-                                Secondary { text: "No app-specific turn modes are configured."; }
-                            }
-                            SettingsRow {
-                                Rectangle { horizontal-stretch: 1; }
-                                SettingsButton {
-                                    label: "Open settings file";
-                                    link: true;
-                                    activate => { root.open-settings-file(); }
-                                }
-                            }
-                            CardNote { text: "If you edit settings.json directly, restart Detent to load your changes."; }
-                        }
+                    if root.settings-page == 3: AppSettings {
+                        app-modes: root.app-modes;
+                        mode-names: root.mode-names;
+                        set-app-mode(rule, mode) => { root.set-app-mode(rule, mode); }
+                        open-settings-file => { root.open-settings-file(); }
                     }
 
-                    if root.settings-page == 4: Section {
-                        title: "Startup and window";
-                        Card {
-                            ToggleRow {
-                                label: "Start with Windows";
-                                checked: root.prefs.open-at-login;
-                                divider: true;
-                                toggled(v) => { root.set-bool("openAtLogin", v); }
-                            }
-                            ToggleRow {
-                                label: "Start hidden";
-                                checked: root.prefs.start-hidden;
-                                divider: true;
-                                toggled(v) => { root.set-bool("startHidden", v); }
-                            }
-                            ToggleRow {
-                                label: "Keep running when closed";
-                                checked: root.prefs.close-to-tray;
-                                toggled(v) => { root.set-bool("closeToTray", v); }
-                            }
-                        }
+                    if root.settings-page == 4: GeneralSettings {
+                        prefs: root.prefs;
+                        set-bool(key, value) => { root.set-bool(key, value); }
                     }
                 }
             }
-            if root.settings-page == 4: VerticalLayout {
-                padding-left: 20px;
-                padding-right: 20px;
-                padding-bottom: 10px;
-                SettingsRow {
-                    Secondary { text: "Detent " + root.version; horizontal-stretch: 1; }
-                    SettingsButton {
-                        label: "Open log";
-                        link: true;
-                        activate => { root.open-log(); }
-                    }
-                }
+            if root.settings-page == 4: GeneralFooter {
+                version: root.version;
+                open-log => { root.open-log(); }
             }
         }
     }

@@ -1,0 +1,154 @@
+import { SettingsText, Secondary, Value, SettingsButton, SettingsSwatch, Section, Card, SettingsRow, SettingsField, Form, CardNote } from "shared.slint";
+import { Prefs, KnobColour } from "types.slint";
+
+export component KnobSettings inherits VerticalLayout {
+    in property <string> knob-text;
+    in property <bool> knob-wired;
+    in property <bool> fw-busy;
+    in property <string> fw-result;
+    in property <[KnobColour]> knob-colours;
+    in property <Prefs> prefs;
+    in property <string> wifi-summary;
+    in-out property <string> provision-result;
+    in property <string> weather-summary;
+    in property <string> weather-result;
+    callback update-firmware();
+    callback set-knob-colour(int);
+    callback provision(string, string) -> bool;
+    callback weather-location(string, string) -> bool;
+
+    spacing: 14px;
+
+    Card {
+        SettingsRow {
+            min-height: 72px;
+            Image {
+                y: (parent.height - self.height) / 2;
+                width: 44px;
+                height: 44px;
+                source: @image-url("../../assets/icon.png");
+            }
+            SettingsText {
+                text: "V0 knob";
+                font-size: 16px;
+                font-weight: 600;
+            }
+            Value { text: root.knob-text; }
+            SettingsButton {
+                label: "Update firmware";
+                primary: true;
+                enabled: root.knob-wired && !root.fw-busy;
+                activate => { root.update-firmware(); }
+            }
+        }
+        if root.fw-result != "": CardNote { text: root.fw-result; }
+        if root.fw-result == "" && !root.knob-wired: CardNote {
+            text: "Connect the knob over USB to update firmware.";
+        }
+    }
+
+    Section {
+        title: "Look";
+        Card {
+            SettingsRow {
+                SettingsText { text: "Colour"; horizontal-stretch: 1; }
+                if root.knob-colours.length > 0: Secondary { text: root.knob-colours[root.prefs.knob-colour].name; }
+                HorizontalLayout {
+                    spacing: 5px;
+                    for preset[i] in root.knob-colours: SettingsSwatch {
+                        y: (parent.height - self.height) / 2;
+                        label: preset.name;
+                        fill: preset.fill;
+                        selected: root.prefs.knob-colour == i;
+                        activate => { root.set-knob-colour(i); }
+                    }
+                }
+            }
+        }
+    }
+
+    wifi := Section {
+        title: "Wi-Fi";
+        property <bool> editing;
+        Card {
+            SettingsRow {
+                SettingsText { text: "Network"; }
+                Value { text: root.wifi-summary; }
+                if !wifi.editing: SettingsButton {
+                    label: "Set up";
+                    activate => { wifi.editing = true; }
+                }
+            }
+            if wifi.editing: Form {
+                init => { ssid.focus-field(); }
+                HorizontalLayout {
+                    spacing: 12px;
+                    ssid := SettingsField { label: "Network name"; }
+                    password := SettingsField { label: "Password"; password: true; }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    SettingsButton {
+                        label: "Cancel";
+                        activate => { wifi.editing = false; }
+                    }
+                    SettingsButton {
+                        label: "Save";
+                        enabled: root.knob-wired && !root.fw-busy;
+                        activate => {
+                            if (root.provision(ssid.text, password.text)) { wifi.editing = false; }
+                            password.text = "";
+                        }
+                    }
+                }
+            }
+            if root.provision-result != "": CardNote { text: root.provision-result; }
+            if root.provision-result == "" && wifi.editing && !root.knob-wired: CardNote {
+                text: "Connect the knob over USB to save Wi-Fi settings.";
+            }
+        }
+    }
+
+    weather := Section {
+        title: "Weather location";
+        property <bool> editing;
+        Card {
+            SettingsRow {
+                SettingsText { text: "Location"; }
+                Value { text: root.weather-summary; }
+                if !weather.editing: SettingsButton {
+                    label: "Change";
+                    activate => { weather.editing = true; }
+                }
+            }
+            if weather.editing: Form {
+                init => { latitude.focus-field(); }
+                HorizontalLayout {
+                    spacing: 12px;
+                    latitude := SettingsField { label: "Latitude"; placeholder: "43.65"; }
+                    longitude := SettingsField { label: "Longitude"; placeholder: "-79.38"; }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    SettingsButton {
+                        label: "Cancel";
+                        activate => { weather.editing = false; }
+                    }
+                    SettingsButton {
+                        label: "Save";
+                        enabled: root.knob-wired && !root.fw-busy;
+                        activate => {
+                            if (root.weather-location(latitude.text, longitude.text)) { weather.editing = false; }
+                        }
+                    }
+                }
+            }
+            if root.weather-result != "": CardNote { text: root.weather-result; }
+            if root.weather-result == "" && weather.editing && !root.knob-wired: CardNote {
+                text: "Connect the knob over USB to save the location.";
+            }
+        }
+    }
+}

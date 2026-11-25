@@ -11,6 +11,9 @@ start Detent with DETENT_KNOB_PORT=tcp:127.0.0.1:5577 and run
 
   python tools/fake_knob.py tcp:5577
 
+Select the HELLO capabilities with --profile legacy (default), media, or modern.
+For example, python tools/fake_knob.py --profile modern tcp:5577.
+
 Prints every message Detent sends, and sends LAMP_STATE with a new brightness every 5 s, the way the
 real knob reports a change it made to the lamp. It also answers a firmware update like the real knob
 (the received image is saved as fake_knob_fw.bin), and takes keys in its console window:
@@ -18,7 +21,21 @@ real knob reports a change it made to the lamp. It also answers a firmware updat
   m  mute / unmute the mic           [ ]  monitor brightness -10 / +10
   v  first app's volume -10          t T  turn +1 / -1 (scrolls or zooms in an app mode)
 """
+import argparse
 import struct, sys, time, zlib
+
+
+CAP_MEDIA_EXT = 1 << 8
+CAP_DIAL_MODE = 1 << 9
+CAP_BLE_ART = 1 << 10
+CAP_USB_RESUME = 1 << 11
+CAP_SURFACE_DIAL = 1 << 12
+PROFILES = {
+    "legacy": 0,
+    "media": CAP_MEDIA_EXT,
+    "modern": CAP_MEDIA_EXT | CAP_DIAL_MODE | CAP_BLE_ART | CAP_USB_RESUME | CAP_SURFACE_DIAL,
+}
+MODES = ["volume", "scroll", "zoom", "sideways", "brush/undo", "Surface Dial"]
 
 
 def cobs_encode(data: bytes) -> bytes:
@@ -58,7 +75,9 @@ def strs(p: bytes, n: int):
     return out, p
 
 def describe(ty: int, p: bytes) -> str:
-    if ty == 0x01: return f"HELLO proto={p[0]} app={strs(p[5:], 1)[0][0]}"
+    if ty == 0x01:
+        proto, caps = struct.unpack("<BI", p[:5])
+        return f"HELLO proto={proto} caps={caps:#06x} app={strs(p[5:], 1)[0][0]}"
     if ty == 0x10:
         playing, pos, dur = struct.unpack("<BII", p[:9]); (t, a), _ = strs(p[9:], 2)
         return f"NOW_PLAYING {'>' if playing else '||'} {pos/1000:.1f}/{dur/1000:.0f}s  {t} - {a}"
@@ -74,7 +93,7 @@ def describe(ty: int, p: bytes) -> str:
     if ty == 0x15: return "AUDIO_APPS " + (", ".join(f"{a['name']} {a['vol']}%{' muted' if a['muted'] else ''}" for a in apps_of(p)) or "(none)")
     if ty == 0x16: return "MIC " + {0: "on", 1: "muted"}.get(p[0], "none")
     if ty == 0x17: return "MONITOR " + ("no ddc" if p[0] == 255 else f"{p[0]}%")
-    if ty == 0x18: return f"FOCUS mode {['volume', 'scroll', 'zoom', 'sideways'][p[0]] if p[0] < 4 else p[0]}  {strs(p[1:], 1)[0][0]}"
+    if ty == 0x18: return f"FOCUS mode {MODES[p[0]] if p[0] < len(MODES) else p[0]}  {strs(p[1:], 1)[0][0]}"
     if ty == 0x40: size, crc = struct.unpack("<II", p[:8]); return f"FW_BEGIN {size} bytes crc {crc:08x} version {strs(p[8:], 1)[0][0]}"
     if ty == 0x42: return "FW_END"
     return f"type {ty:#04x}, {len(p)} bytes"
@@ -123,14 +142,21 @@ class TcpPort:
         self.sock.sendall(data)
 
 def main():
-    if sys.argv[1].startswith("tcp:"):
-        port = TcpPort(int(sys.argv[1][4:]))
+    parser = argparse.ArgumentParser(description="Simulate a Detent knob over serial or TCP.")
+    parser.add_argument("port", help="serial port (e.g. COM11) or tcp:PORT")
+    parser.add_argument("--profile", choices=PROFILES, default="legacy",
+                        help="HELLO capability profile (default: legacy)")
+    args = parser.parse_args()
+    caps = PROFILES[args.profile]
+    if args.port.startswith("tcp:"):
+        port = TcpPort(int(args.port[4:]))
     else:
         import serial  # pyserial
-        port = serial.Serial(sys.argv[1], 115200, timeout=0.05)
-    port.write(frame(0x01, bytes([2]) + struct.pack("<I", 0) + s("fake-0.2")))
+        port = serial.Serial(args.port, 115200, timeout=0.05)
+    port.write(frame(0x01, struct.pack("<BI", 2, caps) + s("fake-0.2")))
     buf, bright, next_state = bytearray(), 30, time.time() + 5
     apps, mic, monitor, fw, mode = [], False, 50, None, 0
+    focus_id = 0
     while True:
         buf += port.read(4096)
         while 0 in buf:
@@ -143,7 +169,12 @@ def main():
                 if ty == 0x15: apps = apps_of(p)
                 if ty == 0x16: mic = p[0] == 1
                 if ty == 0x17 and p[0] != 255: monitor = p[0]
-                if ty == 0x18: mode = p[0]
+                if ty == 0x18:
+                    mode = p[0]
+                    focus_id = 0
+                if ty == 0x1d and caps & CAP_DIAL_MODE:
+                    _, rest = strs(p[1:], 1)
+                    focus_id, = struct.unpack("<I", rest)
                 if ty == 0x41:  # FW_DATA: print every 64th chunk only
                     off = struct.unpack("<I", p[:4])[0]
                     if fw is not None and off == len(fw["data"]): fw["data"] += p[4:]
@@ -177,7 +208,15 @@ def main():
             a = apps[0]; vol = max(0, a["vol"] - 10)
             port.write(frame(0x32, struct.pack("<IBB", a["id"], vol, 0))); print(f"-> SET_APP_VOLUME {a['name']} {vol}%")
         elif k in ("t", "T"):
-            port.write(frame(0x35, struct.pack("<Bb", mode, 1 if k == "t" else -1))); print(f"-> TURN {1 if k == 't' else -1} in mode {mode}")
+            steps = 1 if k == "t" else -1
+            if mode == 5:
+                print("Surface Dial turns use Windows HID")
+            elif focus_id:
+                port.write(frame(0x39, struct.pack("<BbI", mode, steps, focus_id)))
+                print(f"-> SCOPED_TURN {steps} in mode {mode}, focus {focus_id}")
+            else:
+                port.write(frame(0x35, struct.pack("<Bb", mode, steps)))
+                print(f"-> TURN {steps} in mode {mode}")
 
 if __name__ == "__main__":
     main()

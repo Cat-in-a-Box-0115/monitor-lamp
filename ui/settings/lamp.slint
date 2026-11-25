@@ -1,0 +1,234 @@
+import { SettingsStyle, SettingsText, Secondary, Value, SettingsButton, Section, Card, SettingsRow, ToggleRow, SettingsField, Form, CardNote } from "shared.slint";
+import { Prefs } from "types.slint";
+import { Theme, Fader } from "../controls.slint";
+
+export component LampSettings inherits VerticalLayout {
+    in property <string> lamp-status;
+    in property <Prefs> prefs;
+    in property <string> lamp-test;
+    in property <[color]> curve-colors;
+    in property <string> curve-path;
+    in property <float> now-frac;
+    in-out property <float> wind-down;
+    in-out property <float> day-temp;
+    in-out property <float> night-temp;
+    in-out property <float> night-level;
+    callback save-lamp(string, string);
+    callback set-bool(string, bool);
+    callback set-text(string, string);
+    callback set-number(string, float, bool);
+
+    spacing: 14px;
+
+    screen-bar := Section {
+        title: "Screen bar";
+        property <bool> editing;
+        Card {
+            SettingsRow {
+                SettingsText { text: "Connection"; }
+                Value { text: root.lamp-status; }
+                if !screen-bar.editing: SettingsButton {
+                    label: "Change";
+                    activate => { screen-bar.editing = true; }
+                }
+            }
+            if screen-bar.editing: Form {
+                init => { ip.focus-field(); }
+                HorizontalLayout {
+                    spacing: 12px;
+                    ip := SettingsField { label: "IP address"; text: root.prefs.ip; }
+                    token := SettingsField { label: "Token"; text: root.prefs.token; password: true; }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    SettingsButton {
+                        label: "Cancel";
+                        activate => { screen-bar.editing = false; }
+                    }
+                    SettingsButton {
+                        label: "Save and connect";
+                        primary: true;
+                        activate => {
+                            root.save-lamp(ip.text, token.text);
+                            screen-bar.editing = false;
+                        }
+                    }
+                }
+            }
+            if root.lamp-test != "": CardNote { text: root.lamp-test; }
+        }
+    }
+
+    Section {
+        title: "Behaviour";
+        Card {
+            ToggleRow {
+                label: "Off at sleep, on at wake";
+                checked: root.prefs.sleep-wake;
+                divider: true;
+                toggled(v) => { root.set-bool("sleepWake", v); }
+            }
+            ToggleRow {
+                label: "Off when locked";
+                checked: root.prefs.lock-unlock;
+                divider: true;
+                toggled(v) => { root.set-bool("lockUnlock", v); }
+            }
+            ToggleRow {
+                label: "Include the backlight";
+                checked: root.prefs.backlight-with-main;
+                divider: true;
+                toggled(v) => { root.set-bool("backlightWithMain", v); }
+            }
+            ToggleRow {
+                label: "On when I sign in";
+                checked: root.prefs.on-at-login;
+                divider: true;
+                toggled(v) => { root.set-bool("onAtLogin", v); }
+            }
+            ToggleRow {
+                label: "Off at shutdown";
+                checked: root.prefs.off-at-shutdown;
+                toggled(v) => { root.set-bool("offAtShutdown", v); }
+            }
+        }
+    }
+
+    time-of-day := Section {
+        title: "Time of day";
+        property <bool> editing;
+        Card {
+            ToggleRow {
+                label: "Follow the time of day";
+                checked: root.prefs.circ-enabled;
+                divider: true;
+                toggled(v) => { root.set-bool("circadian.enabled", v); }
+            }
+            SettingsRow {
+                divider: time-of-day.editing;
+                SettingsText { text: "Schedule and dimming"; horizontal-stretch: 1; }
+                SettingsButton {
+                    label: time-of-day.editing ? "Done" : "Change";
+                    activate => { time-of-day.editing = !time-of-day.editing; }
+                }
+            }
+            if time-of-day.editing: Form {
+                VerticalLayout {
+                    spacing: 4px;
+                    Rectangle {
+                        height: 40px;
+                        opacity: root.prefs.circ-enabled ? 1 : 0.35;
+                        for c[i] in root.curve-colors: Rectangle {
+                            x: i * parent.width / root.curve-colors.length;
+                            width: parent.width / root.curve-colors.length + 1px;
+                            background: c;
+                        }
+                        Path {
+                            width: 100%;
+                            height: 100%;
+                            commands: root.curve-path;
+                            viewbox-width: 1440;
+                            viewbox-height: 100;
+                            stroke: #0e0e0ecc;
+                            stroke-width: 2px;
+                        }
+                        Rectangle {
+                            x: root.now-frac * parent.width - 1px;
+                            width: 2px;
+                            background: Theme.ground;
+                        }
+                    }
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Secondary { text: "0"; font-size: 10px; }
+                        Secondary { text: "6"; font-size: 10px; }
+                        Secondary { text: "12"; font-size: 10px; }
+                        Secondary { text: "18"; font-size: 10px; }
+                        Secondary { text: "24"; font-size: 10px; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 16px;
+                    SettingsField {
+                        label: "Wake up";
+                        text: root.prefs.wake;
+                        placeholder: "07:30";
+                        edited(t) => { root.set-text("circadian.wake", t); }
+                    }
+                    SettingsField {
+                        label: "Bedtime";
+                        text: root.prefs.bed;
+                        placeholder: "23:00";
+                        edited(t) => { root.set-text("circadian.bed", t); }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Secondary { text: "Wind down"; width: 92px; }
+                        Fader {
+                            font-face: SettingsStyle.face;
+                            minimum: 30;
+                            maximum: 240;
+                            step: 30;
+                            value <=> root.wind-down;
+                            text: round(root.wind-down / 6) / 10 + "h";
+                            moved(v) => { root.set-number("circadian.windDown", v, false); }
+                            released(v) => { root.set-number("circadian.windDown", v, true); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Secondary { text: "Day"; width: 92px; }
+                        Fader {
+                            font-face: SettingsStyle.face;
+                            minimum: 4000;
+                            maximum: 6500;
+                            step: 100;
+                            value <=> root.day-temp;
+                            text: round(root.day-temp) + "K";
+                            moved(v) => { root.set-number("circadian.dayTemp", v, false); }
+                            released(v) => { root.set-number("circadian.dayTemp", v, true); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Secondary { text: "Bedtime"; width: 92px; }
+                        Fader {
+                            font-face: SettingsStyle.face;
+                            minimum: 2700;
+                            maximum: 4000;
+                            step: 100;
+                            value <=> root.night-temp;
+                            text: round(root.night-temp) + "K";
+                            moved(v) => { root.set-number("circadian.nightTemp", v, false); }
+                            released(v) => { root.set-number("circadian.nightTemp", v, true); }
+                        }
+                    }
+                }
+                ToggleRow {
+                    label: "Dim towards bedtime";
+                    checked: root.prefs.circ-dim;
+                    toggled(v) => { root.set-bool("circadian.dim", v); }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Secondary { text: "At bedtime"; width: 92px; }
+                    Fader {
+                        font-face: SettingsStyle.face;
+                        enabled: root.prefs.circ-dim;
+                        minimum: 10;
+                        maximum: 100;
+                        step: 5;
+                        value <=> root.night-level;
+                        text: round(root.night-level) + "%";
+                        moved(v) => { root.set-number("circadian.nightLevel", v, false); }
+                        released(v) => { root.set-number("circadian.nightLevel", v, true); }
+                    }
+                }
+            }
+        }
+    }
+}

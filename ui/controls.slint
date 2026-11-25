@@ -1,0 +1,114 @@
+export global Theme {
+    out property <color> ground: #0e0e0e;
+    out property <color> tile: #151514;
+    out property <color> tile-on: #1f1e1c;
+    out property <color> line: #242321;
+    out property <color> track: #2a2927;
+    out property <color> ink: #e8e5de;
+    out property <color> muted: #6a6762;
+    out property <color> fill: #8a877f;
+    out property <color> warn: #e5735f;
+    out property <string> face: "JetBrains Mono";
+}
+
+// Thin slider: 2 px track, tick handle, value on the right. `strip` replaces the fill with a colour strip.
+export component Fader inherits HorizontalLayout {
+    in-out property <float> value;
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in property <float> step: 1;
+    in property <string> text;
+    in property <string> font-face: Theme.face;
+    in property <bool> strip;
+    in property <color> strip-from: #7a5530;
+    in property <color> strip-to: #3b4a66;
+    in property <bool> enabled: true;
+    in property <bool> keyboard;
+    callback moved(float);
+    callback released(float);
+    spacing: 12px;
+    opacity: enabled ? 1 : 0.4;
+    height: 22px;
+    property <float> frac: max(0, min(1, (value - minimum) / (maximum - minimum)));
+
+    track := Rectangle {
+        border-width: keys.has-focus ? 1px : 0px;
+        border-color: Theme.fill;
+        border-radius: 3px;
+        keys := FocusScope {
+            width: 0px;
+            enabled: root.keyboard && root.enabled;
+            key-pressed(event) => {
+                if (event.text == Key.LeftArrow || event.text == Key.DownArrow) {
+                    root.adjust(-root.step);
+                    return accept;
+                }
+                if (event.text == Key.RightArrow || event.text == Key.UpArrow) {
+                    root.adjust(root.step);
+                    return accept;
+                }
+                reject
+            }
+        }
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            height: 2px;
+            background: root.strip ? @linear-gradient(90deg, root.strip-from 0%, Theme.track 50%, root.strip-to 100%) : Theme.track;
+        }
+        if !root.strip: Rectangle {
+            x: 0;
+            y: (parent.height - self.height) / 2;
+            width: root.frac * parent.width;
+            height: 2px;
+            background: Theme.fill;
+        }
+        Rectangle {
+            x: root.frac * (parent.width - self.width);
+            y: (parent.height - self.height) / 2;
+            width: 2px;
+            height: 12px;
+            background: Theme.ink;
+        }
+        TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: pointer;
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                    if (root.keyboard) { keys.focus(); }
+                    root.set-at(self.mouse-x);
+                }
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
+                    root.released(root.value);
+                }
+            }
+            moved => {
+                if (self.pressed) { root.set-at(self.mouse-x); }
+            }
+            scroll-event(e) => {
+                if (!root.enabled) { return reject; }
+                root.adjust((e.delta-y > 0 ? root.step : -root.step) * max(1, round((root.maximum - root.minimum) / root.step / 50)));
+                accept
+            }
+        }
+    }
+    if root.text != "": Text {
+        width: 54px;
+        text: root.text;
+        font-family: root.font-face;
+        font-size: 13px;
+        color: Theme.ink;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+
+    function adjust(delta: float) {
+        root.value = max(root.minimum, min(root.maximum, root.value + delta));
+        root.moved(root.value);
+        root.released(root.value);
+    }
+
+    function set-at(x: length) {
+        root.value = root.minimum + round(max(0, min(1, x / track.width)) * (root.maximum - root.minimum) / root.step) * root.step;
+        root.moved(root.value);
+    }
+}

@@ -1,0 +1,209 @@
+import { LineEdit } from "std-widgets.slint";
+
+// Settings share an accent without changing the tray or lamp controls.
+export global SettingsStyle {
+    in property <color> accent: #2ec4b6;
+    out property <color> ink: #f3f4f5;
+    out property <color> secondary: #8d9399;
+    out property <string> face: "Segoe UI";
+}
+
+export component SettingsText inherits Text {
+    font-family: SettingsStyle.face;
+    font-size: 13px;
+    color: SettingsStyle.ink;
+    vertical-alignment: center;
+}
+
+export component Secondary inherits SettingsText {
+    font-size: 12px;
+    color: SettingsStyle.secondary;
+}
+
+export component Value inherits Secondary {
+    horizontal-alignment: right;
+    horizontal-stretch: 1;
+    overflow: elide;
+}
+
+component Help inherits Secondary {
+    wrap: word-wrap;
+}
+
+export component SettingsAction inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback activate();
+    out property <bool> focused: keys.has-focus;
+    out property <bool> hovered: touch.has-hover;
+    forward-focus: keys;
+    border-width: focused ? 1px : 0px;
+    border-color: SettingsStyle.accent;
+    accessible-role: button;
+    accessible-enabled: root.enabled;
+    accessible-label: root.label;
+    accessible-action-default => { if (root.enabled) { root.activate(); } }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            keys.focus();
+            root.activate();
+        }
+    }
+    keys := FocusScope {
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.activate();
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+export component SettingsButton inherits SettingsAction {
+    in property <bool> primary;
+    in property <bool> link;
+    min-height: 30px;
+    vertical-stretch: 0;
+    width: caption.preferred-width + (link ? 12px : 24px);
+    border-width: 0px;
+
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        height: 30px;
+        border-radius: 6px;
+        border-width: root.focused ? 1px : 0px;
+        border-color: root.primary && root.enabled ? SettingsStyle.ink : SettingsStyle.accent;
+        background: !root.enabled ? #2a2d30 : root.primary ? SettingsStyle.accent
+            : root.hovered ? #393e43 : root.link ? transparent : #2c3034;
+
+        caption := SettingsText {
+            text: root.label;
+            color: !root.enabled ? SettingsStyle.secondary
+                : root.primary ? #121415 : root.link ? SettingsStyle.accent : SettingsStyle.ink;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+export component SettingsSwatch inherits SettingsAction {
+    in property <color> fill;
+    in property <bool> selected;
+    accessible-checkable: true;
+    accessible-checked: selected;
+    height: 28px;
+    width: 28px;
+    border-radius: 14px;
+    border-width: selected || root.hovered || root.focused ? 1px : 0px;
+    border-color: SettingsStyle.ink;
+
+    Rectangle {
+        x: 4px;
+        y: 4px;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: root.fill;
+    }
+}
+
+export component Section inherits VerticalLayout {
+    in property <string> title;
+    spacing: 6px;
+    Secondary { text: root.title; }
+    @children
+}
+
+export component Card inherits Rectangle {
+    background: #202326;
+    border-radius: 10px;
+    VerticalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        @children
+    }
+}
+
+export component SettingsRow inherits Rectangle {
+    in property <bool> divider;
+    min-height: 44px;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        spacing: 12px;
+        @children
+    }
+    if root.divider: Rectangle {
+        y: parent.height - self.height;
+        height: max(0.5px, 1phx);
+        background: #2a2d30;
+    }
+}
+
+export component ToggleRow inherits SettingsAction {
+    in property <bool> checked;
+    in property <bool> divider;
+    callback toggled(bool);
+    activate => { root.toggled(!root.checked); }
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    height: 44px;
+    border-radius: 4px;
+    background: root.hovered ? #262a2d : transparent;
+
+    SettingsRow {
+        divider: root.divider;
+        SettingsText { text: root.label; horizontal-stretch: 1; }
+        Rectangle {
+            y: (parent.height - self.height) / 2;
+            width: 28px;
+            height: 16px;
+            border-radius: 8px;
+            background: root.checked ? SettingsStyle.accent : #3a3e42;
+            Rectangle {
+                x: root.checked ? 14px : 2px;
+                y: 2px;
+                width: 12px;
+                height: 12px;
+                border-radius: 6px;
+                background: root.checked ? #121415 : #d5d8da;
+            }
+        }
+    }
+}
+
+export component SettingsField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> placeholder;
+    in property <bool> password;
+    in-out property <string> text <=> input.text;
+    callback edited(string);
+    public function focus-field() { input.focus(); }
+    forward-focus: input;
+    spacing: 4px;
+    Secondary { text: root.label; }
+    input := LineEdit {
+        accessible-label: root.label;
+        placeholder-text: root.placeholder;
+        input-type: root.password ? InputType.password : InputType.text;
+        edited(t) => { root.edited(t); }
+    }
+}
+
+export component Form inherits VerticalLayout {
+    spacing: 10px;
+    padding-top: 4px;
+    padding-bottom: 12px;
+    @children
+}
+
+export component CardNote inherits VerticalLayout {
+    padding-bottom: 12px;
+    in property <string> text;
+    Help { text: root.text; }
+}
