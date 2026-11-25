@@ -1,6 +1,6 @@
 // High-level wrapper around the miIO client for the Yeelight Screen Light Bar (lamp15).
 
-use crate::miio::{Error, Guard, Miio};
+use detent::miio::{Error, Guard, Miio};
 use detent::capture_run::Run;
 use detent::latest::Latest;
 use detent::power_request::Request;

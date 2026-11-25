@@ -14,7 +14,6 @@ mod knob_ble;
 mod lamp;
 mod media;
 mod popup;
-mod miio;
 mod stats;
 mod winutil;
 
