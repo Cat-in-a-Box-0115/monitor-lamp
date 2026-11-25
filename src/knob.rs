@@ -858,7 +858,7 @@ mod tests {
             let link = Verified::open(io, Instant::now() + Duration::from_secs(1)).ok()?;
             Some(Wired { endpoint: Endpoint { name: "mock".into(), serial: None }, link })
         }
-        let mut probe = UsbProbe::new(backoff.clone(), wake.clone());
+        let mut probe = UsbProbe::new(Arc::new(Mutex::new(PortBackoff::default())), Arc::new(Wake::default()));
         let (tx, rx) = mpsc::channel();
         probe.result = Some(rx);
         assert!(probe.promote().is_none()); // USB response is pending; continue serving Bluetooth.
