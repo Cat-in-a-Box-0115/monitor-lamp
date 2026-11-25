@@ -1,6 +1,7 @@
 // High-level wrapper around the miIO client for the Yeelight Screen Light Bar (lamp15).
 
-use crate::miio::{Error, Miio};
+use crate::miio::{Error, Guard, Miio};
+use detent::capture_run::Run;
 use detent::latest::Latest;
 use detent::power_request::Request;
 use serde_json::{json, Value};
@@ -33,7 +34,7 @@ pub struct Lamp {
     failures: AtomicU32,
     on_status: StatusFn,
     log: LogFn,
-    stream: Arc<Latest<(u32, u32)>>,
+    stream: Arc<Latest<(u32, u32, Option<Run>)>>,
 }
 
 impl Lamp {
@@ -41,11 +42,12 @@ impl Lamp {
         Arc::new_cyclic(|weak: &std::sync::Weak<Lamp>| {
             let w = weak.clone();
             // Real-time colour stream (screen sync, flows): one command in flight, newest colour wins.
-            let stream = Latest::new(move |(rgb, ms): (u32, u32)| {
+            let stream = Latest::new(move |(rgb, ms, run): (u32, u32, Option<Run>)| {
                 let Some(lamp) = w.upgrade() else { return };
                 let params = if ms >= 30 { json!([rgb, "smooth", ms]) } else { json!([rgb, "sudden", 0]) };
-                if lamp.call_with("bg_set_rgb", params, 400, 0).is_err() {
-                    thread::sleep(Duration::from_millis(200));
+                match lamp.call_guarded("bg_set_rgb", params, 400, 0, run.as_ref().map(Guard::Screen)) {
+                    Ok(_) | Err(Error::Superseded) => {}
+                    Err(_) => thread::sleep(Duration::from_millis(200)),
                 }
             });
             Lamp {
@@ -103,7 +105,7 @@ impl Lamp {
     }
 
     fn call_guarded(
-        &self, method: &str, params: Value, timeout_ms: u64, retries: u32, request: Option<Request<'_>>,
+        &self, method: &str, params: Value, timeout_ms: u64, retries: u32, request: Option<Guard<'_>>,
     ) -> Result<Value, Error> {
         let miio = self.miio.read().unwrap().clone().ok_or(Error::NotSetUp)?;
         match miio.call(method, params, Duration::from_millis(timeout_ms), retries, request) {
@@ -129,7 +131,7 @@ impl Lamp {
     }
 
     pub fn state(&self, request: Request<'_>) -> Result<State, Error> {
-        let v = self.call_guarded("get_prop", json!(PROPS), 800, 2, Some(request))?;
+        let v = self.call_guarded("get_prop", json!(PROPS), 800, 2, Some(Guard::Power(request)))?;
         let s = |i: usize| match &v[i] {
             Value::String(s) => s.clone(),
             other => other.to_string(),
@@ -150,11 +152,11 @@ impl Lamp {
     /// Keeps trying for a while — used right after sign-in/wake when Wi-Fi may still be connecting.
     pub fn power_call(&self, request: Request<'_>, method: &str, params: Value, persist: bool) -> Result<Value, Error> {
         if !persist {
-            return self.call_guarded(method, params, 800, 2, Some(request));
+            return self.call_guarded(method, params, 800, 2, Some(Guard::Power(request)));
         }
         let until = Instant::now() + Duration::from_secs(180);
         loop {
-            match self.call_guarded(method, params.clone(), 1000, 0, Some(request)) {
+            match self.call_guarded(method, params.clone(), 1000, 0, Some(Guard::Power(request))) {
                 Ok(v) => return Ok(v),
                 Err(e @ (Error::Lamp(_) | Error::NotSetUp | Error::Superseded)) => return Err(e),
                 Err(e) if Instant::now() > until => return Err(e),
@@ -180,6 +182,10 @@ impl Lamp {
     }
 
     pub fn stream(&self, rgb: u32, transition_ms: u32) {
-        self.stream.push((rgb, transition_ms));
+        self.stream.push((rgb, transition_ms, None));
+    }
+
+    pub fn stream_screen(&self, run: &Run, rgb: u32, transition_ms: u32) {
+        run.run(|| self.stream.push((rgb, transition_ms, Some(run.clone()))));
     }
 }

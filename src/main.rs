@@ -860,16 +860,15 @@ fn start_sync(ui: &AppWindow) {
     }
     ui.set_mode(2);
     ensure_bg_on(ui);
-    a.sync.start(a.lamp.clone(), a.dry_run, |f| {
+    a.sync.start(a.lamp.clone(), a.dry_run, |run, f| {
         ui_do(move |ui| {
-            if !app().sync.running() {
-                return;
-            }
-            ui.set_sync_color(color(f.rgb));
-            ui.set_bg_color(color(f.rgb));
-            ui.set_bg_fill(color(f.rgb).into());
-            ui.set_sync_hex(hex6(f.rgb).into());
-            ui.set_sync_rate(format!("{} updates/s", f.rate).into());
+            run.run(|| {
+                ui.set_sync_color(color(f.rgb));
+                ui.set_bg_color(color(f.rgb));
+                ui.set_bg_fill(color(f.rgb).into());
+                ui.set_sync_hex(hex6(f.rgb).into());
+                ui.set_sync_rate(format!("{} updates/s", f.rate).into());
+            });
         });
     });
     ui.set_sync_running(true);

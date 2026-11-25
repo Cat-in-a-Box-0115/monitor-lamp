@@ -7,7 +7,8 @@
 // screens), at a much higher CPU cost.
 
 use crate::lamp::Lamp;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use detent::capture_run::{CaptureRuns, Run};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -243,6 +244,7 @@ mod gdi {
         screen: HDC,
         mem: HDC,
         bmp: HBITMAP,
+        old: HGDIOBJ,
         bits: *const u8,
     }
 
@@ -250,7 +252,14 @@ mod gdi {
         pub fn new() -> Option<Gdi> {
             unsafe {
                 let screen = GetDC(std::ptr::null_mut());
+                if screen.is_null() {
+                    return None;
+                }
                 let mem = CreateCompatibleDC(screen);
+                if mem.is_null() {
+                    ReleaseDC(std::ptr::null_mut(), screen);
+                    return None;
+                }
                 let mut bi: BITMAPINFO = std::mem::zeroed();
                 bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
                 bi.bmiHeader.biWidth = W;
@@ -259,15 +268,22 @@ mod gdi {
                 bi.bmiHeader.biBitCount = 32;
                 let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
                 let bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-                if bmp.is_null() || bits.is_null() {
+                let old = if bmp.is_null() || bits.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    SelectObject(mem, bmp)
+                };
+                if old.is_null() {
+                    if !bmp.is_null() {
+                        DeleteObject(bmp);
+                    }
                     DeleteDC(mem);
                     ReleaseDC(std::ptr::null_mut(), screen);
                     return None;
                 }
-                SelectObject(mem, bmp);
                 // Point sampling: averaging the whole screen (HALFTONE) costs far more
                 SetStretchBltMode(mem, COLORONCOLOR);
-                Some(Gdi { screen, mem, bmp, bits: bits as *const u8 })
+                Some(Gdi { screen, mem, bmp, old, bits: bits as *const u8 })
             }
         }
     }
@@ -287,6 +303,7 @@ mod gdi {
     impl Drop for Gdi {
         fn drop(&mut self) {
             unsafe {
+                SelectObject(self.mem, self.old);
                 DeleteObject(self.bmp);
                 DeleteDC(self.mem);
                 ReleaseDC(std::ptr::null_mut(), self.screen);
@@ -296,7 +313,7 @@ mod gdi {
 }
 
 pub struct ScreenSync {
-    running: AtomicBool,
+    runs: CaptureRuns,
     /// 0 = instant … 10 = ambient
     pub smoothing: AtomicU32,
 }
@@ -308,23 +325,21 @@ pub struct Frame {
 
 impl ScreenSync {
     pub fn new(smoothing: u32) -> Arc<Self> {
-        Arc::new(ScreenSync { running: AtomicBool::new(false), smoothing: AtomicU32::new(smoothing) })
+        Arc::new(ScreenSync { runs: CaptureRuns::default(), smoothing: AtomicU32::new(smoothing) })
     }
 
     pub fn running(&self) -> bool {
-        self.running.load(Ordering::Relaxed)
+        self.runs.active()
     }
 
     pub fn stop(&self) {
-        self.running.store(false, Ordering::Relaxed);
+        self.runs.stop();
     }
 
     /// `on_frame` gets the current colour about 10 times a second, for the preview.
     /// `dry_run` skips sending to the lamp (for testing).
-    pub fn start(self: &Arc<Self>, lamp: Arc<Lamp>, dry_run: bool, on_frame: impl Fn(Frame) + Send + 'static) {
-        if self.running.swap(true, Ordering::Relaxed) {
-            return;
-        }
+    pub fn start(self: &Arc<Self>, lamp: Arc<Lamp>, dry_run: bool, on_frame: impl Fn(Run, Frame) + Send + 'static) {
+        let Some(run) = self.runs.start() else { return };
         let me = self.clone();
         std::thread::spawn(move || {
             let mut source: Box<dyn Source> = match dxgi::Duplication::new() {
@@ -334,7 +349,7 @@ impl ScreenSync {
                     match gdi::Gdi::new() {
                         Some(g) => Box::new(g),
                         None => {
-                            me.running.store(false, Ordering::Relaxed);
+                            run.cancel();
                             return;
                         }
                     }
@@ -347,7 +362,7 @@ impl ScreenSync {
             let mut last: Option<u32> = None;
             let (mut sent, mut rate_at, mut shown_at) = (0u32, Instant::now(), Instant::now());
             let mut rate = 0;
-            while me.running.load(Ordering::Relaxed) {
+            while run.active() {
                 let t0 = Instant::now();
                 match source.sample() {
                     Ok(Sample::Color(c)) => target = Some(c),
@@ -374,14 +389,14 @@ impl ScreenSync {
                     });
                     if diff >= 4 {
                         if !dry_run {
-                            lamp.stream(rgb, if s == 0 { 0 } else { 30 + s * 20 });
+                            lamp.stream_screen(&run, rgb, if s == 0 { 0 } else { 30 + s * 20 });
                         }
                         last = Some(rgb);
                         sent += 1;
                     }
                     if shown_at.elapsed() >= Duration::from_millis(100) {
                         shown_at = Instant::now();
-                        on_frame(Frame { rgb, rate });
+                        on_frame(run.clone(), Frame { rgb, rate });
                     }
                 }
                 if rate_at.elapsed() >= Duration::from_secs(1) {

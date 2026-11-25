@@ -10,3 +10,4 @@ pub mod fw;
 pub mod apps;
 pub mod latest;
 pub mod power_request;
+pub mod capture_run;
