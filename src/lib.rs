@@ -9,3 +9,6 @@ pub mod link;
 pub mod fw;
 pub mod apps;
 pub mod popup_position;
+
+#[cfg(test)]
+mod popup_keyboard_tests;

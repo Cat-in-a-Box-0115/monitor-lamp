@@ -97,6 +97,7 @@ pub fn toggle(p: &Popup, ui: &AppWindow, click: (i32, i32)) {
     if let Some(h) = hwnd() {
         unsafe { SetForegroundWindow(h) };
     }
+    p.invoke_focus_first();
     AWAY_TICKS.with(|a| a.set(0));
     let (pw, uw) = (p.as_weak(), ui.as_weak());
     let ticks = Cell::new(0u32);

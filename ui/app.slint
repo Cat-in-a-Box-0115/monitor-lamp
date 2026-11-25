@@ -78,9 +78,22 @@ component Line inherits Rectangle {
     background: Theme.line;
 }
 
+component ActionKeys inherits FocusScope {
+    width: 0px;
+    callback activate();
+    key-pressed(event) => {
+        if (event.text == Key.Space || event.text == Key.Return) {
+            if (!event.repeat) { root.activate(); }
+            return accept;
+        }
+        reject
+    }
+}
+
 // A word that can be clicked: bright when `active`, muted otherwise
 component Word inherits Text {
     in property <bool> active: true;
+    in property <bool> keyboard;
     callback clicked;
     font-family: Theme.face;
     font-size: 13px;
@@ -88,7 +101,19 @@ component Word inherits Text {
     vertical-alignment: center;
     TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        clicked => {
+            if (root.keyboard) { keys.focus(); }
+            root.clicked();
+        }
+    }
+    Rectangle {
+        border-width: keys.has-focus ? 1px : 0px;
+        border-color: Theme.fill;
+        border-radius: 3px;
+    }
+    keys := ActionKeys {
+        enabled: root.keyboard;
+        activate => { root.clicked(); }
     }
 }
 
@@ -98,9 +123,13 @@ component Tile inherits Rectangle {
     in property <string> state;
     in property <bool> on;
     in property <color> dot: transparent;
+    in property <bool> keyboard;
     callback clicked;
     callback right-clicked;
+    forward-focus: keys;
     height: 40px;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Theme.fill;
     border-radius: 4px;
     background: ta.pressed ? Theme.line : on ? Theme.tile-on : Theme.tile;
     VerticalLayout {
@@ -140,7 +169,14 @@ component Tile inherits Rectangle {
                 root.right-clicked();
             }
         }
-        clicked => { root.clicked(); }
+        clicked => {
+            if (root.keyboard) { keys.focus(); }
+            root.clicked();
+        }
+    }
+    keys := ActionKeys {
+        enabled: root.keyboard;
+        activate => { root.clicked(); }
     }
 }
 
@@ -156,6 +192,7 @@ component Fader inherits HorizontalLayout {
     in property <color> strip-from: #7a5530;
     in property <color> strip-to: #3b4a66;
     in property <bool> enabled: true;
+    in property <bool> keyboard;
     callback moved(float);
     callback released(float);
     spacing: 12px;
@@ -164,6 +201,24 @@ component Fader inherits HorizontalLayout {
     property <float> frac: max(0, min(1, (value - minimum) / (maximum - minimum)));
 
     track := Rectangle {
+        border-width: keys.has-focus ? 1px : 0px;
+        border-color: Theme.fill;
+        border-radius: 3px;
+        keys := FocusScope {
+            width: 0px;
+            enabled: root.keyboard && root.enabled;
+            key-pressed(event) => {
+                if (event.text == Key.LeftArrow || event.text == Key.DownArrow) {
+                    root.adjust(-root.step);
+                    return accept;
+                }
+                if (event.text == Key.RightArrow || event.text == Key.UpArrow) {
+                    root.adjust(root.step);
+                    return accept;
+                }
+                reject
+            }
+        }
         Rectangle {
             y: (parent.height - self.height) / 2;
             height: 2px;
@@ -188,6 +243,7 @@ component Fader inherits HorizontalLayout {
             mouse-cursor: pointer;
             pointer-event(e) => {
                 if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                    if (root.keyboard) { keys.focus(); }
                     root.set-at(self.mouse-x);
                 }
                 if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
@@ -199,9 +255,7 @@ component Fader inherits HorizontalLayout {
             }
             scroll-event(e) => {
                 if (!root.enabled) { return reject; }
-                root.value = max(root.minimum, min(root.maximum, root.value + (e.delta-y > 0 ? root.step : -root.step) * max(1, round((root.maximum - root.minimum) / root.step / 50))));
-                root.moved(root.value);
-                root.released(root.value);
+                root.adjust((e.delta-y > 0 ? root.step : -root.step) * max(1, round((root.maximum - root.minimum) / root.step / 50)));
                 accept
             }
         }
@@ -214,6 +268,12 @@ component Fader inherits HorizontalLayout {
         color: Theme.ink;
         horizontal-alignment: right;
         vertical-alignment: center;
+    }
+
+    function adjust(delta: float) {
+        root.value = max(root.minimum, min(root.maximum, root.value + delta));
+        root.moved(root.value);
+        root.released(root.value);
     }
 
     function set-at(x: length) {
@@ -304,6 +364,7 @@ component Swatch inherits Rectangle {
 
 // The lamp block shared by the popup and the window: three tiles and two sliders
 component LampControls inherits VerticalLayout {
+    in property <bool> keyboard;
     in property <bool> main-on;
     in property <bool> bg-on;
     in property <bool> auto-on;
@@ -318,10 +379,12 @@ component LampControls inherits VerticalLayout {
     callback auto-clicked();
     callback bright-moved(float);
     callback temp-moved(float);
+    forward-focus: desk;
     spacing: 12px;
     HorizontalLayout {
         spacing: 6px;
-        Tile {
+        desk := Tile {
+            keyboard: root.keyboard;
             name: "desk";
             state: root.main-on ? "on" : "off";
             on: root.main-on;
@@ -329,6 +392,7 @@ component LampControls inherits VerticalLayout {
             clicked => { root.main-toggled(!root.main-on); }
         }
         Tile {
+            keyboard: root.keyboard;
             name: "back";
             state: root.bg-on ? root.bg-state : "off";
             on: root.bg-on;
@@ -337,6 +401,7 @@ component LampControls inherits VerticalLayout {
             right-clicked => { root.bg-options(); }
         }
         Tile {
+            keyboard: root.keyboard;
             name: "auto";
             state: root.auto-on ? "on" : "off";
             on: root.auto-on;
@@ -344,6 +409,7 @@ component LampControls inherits VerticalLayout {
         }
     }
     Fader {
+        keyboard: root.keyboard;
         minimum: 1;
         maximum: 100;
         value <=> root.bright;
@@ -351,6 +417,7 @@ component LampControls inherits VerticalLayout {
         moved(v) => { root.bright-moved(v); }
     }
     Fader {
+        keyboard: root.keyboard;
         minimum: 2700;
         maximum: 6500;
         step: 50;
@@ -402,112 +469,142 @@ export component Popup inherits Window {
     callback temp-moved(float);
     callback media(int); // 0 previous, 1 play/pause, 2 next
     callback open-window();
+    callback dismiss();
 
-    layout := VerticalLayout {
-        padding: 20px;
-        padding-top: 18px;
-        padding-bottom: 14px;
-        spacing: 0px;
+    public function focus-first() { lamp-controls.focus(); }
 
-        Label { text: "LAMP"; }
-        Rectangle { height: 10px; }
-        LampControls {
-            main-on: root.main-on;
-            bg-on: root.bg-on;
-            auto-on: root.auto-on;
-            bg-state: root.bg-state;
-            desk-dot: root.desk-dot;
-            bg-dot: root.bg-dot;
-            bright <=> root.bright;
-            temp <=> root.temp;
-            main-toggled(v) => { root.main-toggled(v); }
-            bg-toggled(v) => { root.bg-toggled(v); }
-            bg-options => { root.bg-options(); }
-            auto-clicked => { root.auto-clicked(); }
-            bright-moved(v) => { root.bright-moved(v); }
-            temp-moved(v) => { root.temp-moved(v); }
+    FocusScope {
+        focus-on-tab-navigation: false;
+        focus-on-click: false;
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            reject
         }
 
-        // The monitor's own brightness, over DDC/CI; hidden when no monitor supports it
-        if root.has-screen: VerticalLayout {
-            Rectangle { height: 12px; }
-            HorizontalLayout {
-                spacing: 12px;
-                Muted { text: "screen"; font-size: 11px; width: 48px; vertical-alignment: center; }
-                Fader {
-                    minimum: 0;
-                    maximum: 100;
-                    value <=> root.screen;
-                    text: round(root.screen) + "%";
-                    moved(v) => { root.screen-moved(v); }
+        layout := VerticalLayout {
+            padding: 20px;
+            padding-top: 18px;
+            padding-bottom: 14px;
+            spacing: 0px;
+
+            Label { text: "LAMP"; }
+            Rectangle { height: 10px; }
+            lamp-controls := LampControls {
+                keyboard: true;
+                main-on: root.main-on;
+                bg-on: root.bg-on;
+                auto-on: root.auto-on;
+                bg-state: root.bg-state;
+                desk-dot: root.desk-dot;
+                bg-dot: root.bg-dot;
+                bright <=> root.bright;
+                temp <=> root.temp;
+                main-toggled(v) => { root.main-toggled(v); }
+                bg-toggled(v) => { root.bg-toggled(v); }
+                bg-options => { root.bg-options(); }
+                auto-clicked => { root.auto-clicked(); }
+                bright-moved(v) => { root.bright-moved(v); }
+                temp-moved(v) => { root.temp-moved(v); }
+            }
+
+            // The monitor's own brightness, over DDC/CI; hidden when no monitor supports it
+            if root.has-screen: VerticalLayout {
+                Rectangle { height: 12px; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Muted { text: "screen"; font-size: 11px; width: 48px; vertical-alignment: center; }
+                    Fader {
+                        keyboard: true;
+                        minimum: 0;
+                        maximum: 100;
+                        value <=> root.screen;
+                        text: round(root.screen) + "%";
+                        moved(v) => { root.screen-moved(v); }
+                    }
                 }
             }
-        }
 
-        if root.has-media: VerticalLayout {
+            if root.has-media: VerticalLayout {
+                Rectangle { height: 16px; }
+                Rectangle { height: 1px; Line { x: -20px; width: parent.width + 40px; } }
+                Rectangle { height: 16px; }
+                Label { text: "PLAYING"; }
+                Rectangle { height: 10px; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    height: 42px;
+                    Rectangle {
+                        width: 42px;
+                        border-radius: 3px;
+                        background: Theme.tile-on;
+                        clip: true;
+                        if root.has-art: Image {
+                            source: root.art;
+                            width: parent.width;
+                            height: parent.height;
+                            image-fit: cover;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Body { text: root.song; overflow: elide; }
+                        Muted { text: root.artist; overflow: elide; }
+                    }
+                    HorizontalLayout {
+                        spacing: 14px;
+                        alignment: end;
+                        Word { keyboard: true; text: "|◀"; font-size: 11px; clicked => { root.media(0); } }
+                        // Play / pause: the font has no pause glyph, so the bars are drawn
+                        Rectangle {
+                            width: 16px;
+                            border-width: playback-keys.has-focus ? 1px : 0px;
+                            border-color: Theme.fill;
+                            border-radius: 3px;
+                            if root.playing: Rectangle {
+                                x: 4px; y: (parent.height - 10px) / 2; width: 2px; height: 10px; background: Theme.ink;
+                            }
+                            if root.playing: Rectangle {
+                                x: 10px; y: (parent.height - 10px) / 2; width: 2px; height: 10px; background: Theme.ink;
+                            }
+                            if !root.playing: Text {
+                                text: "▶"; font-family: Theme.face; font-size: 11px; color: Theme.ink;
+                                width: parent.width; height: parent.height;
+                                horizontal-alignment: center; vertical-alignment: center;
+                            }
+                            TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    playback-keys.focus();
+                                    root.media(1);
+                                }
+                            }
+                            playback-keys := ActionKeys {
+                                activate => { root.media(1); }
+                            }
+                        }
+                        Word { keyboard: true; text: "▶|"; font-size: 11px; clicked => { root.media(2); } }
+                    }
+                }
+            }
+
             Rectangle { height: 16px; }
             Rectangle { height: 1px; Line { x: -20px; width: parent.width + 40px; } }
-            Rectangle { height: 16px; }
-            Label { text: "PLAYING"; }
-            Rectangle { height: 10px; }
+            Rectangle { height: 12px; }
             HorizontalLayout {
-                spacing: 12px;
-                height: 42px;
-                Rectangle {
-                    width: 42px;
-                    border-radius: 3px;
-                    background: Theme.tile-on;
-                    clip: true;
-                    if root.has-art: Image {
-                        source: root.art;
-                        width: parent.width;
-                        height: parent.height;
-                        image-fit: cover;
-                    }
+                Muted { text: root.knob-text; font-size: 11px; }
+                Rectangle { }
+                Word {
+                    keyboard: true;
+                    text: "open";
+                    active: false;
+                    font-size: 11px;
+                    clicked => { root.open-window(); }
                 }
-                VerticalLayout {
-                    alignment: center;
-                    spacing: 2px;
-                    horizontal-stretch: 1;
-                    Body { text: root.song; overflow: elide; }
-                    Muted { text: root.artist; overflow: elide; }
-                }
-                HorizontalLayout {
-                    spacing: 14px;
-                    alignment: end;
-                    Word { text: "|◀"; font-size: 11px; clicked => { root.media(0); } }
-                    // Play / pause: the font has no pause glyph, so the bars are drawn
-                    Rectangle {
-                        width: 16px;
-                        if root.playing: Rectangle {
-                            x: 4px; y: (parent.height - 10px) / 2; width: 2px; height: 10px; background: Theme.ink;
-                        }
-                        if root.playing: Rectangle {
-                            x: 10px; y: (parent.height - 10px) / 2; width: 2px; height: 10px; background: Theme.ink;
-                        }
-                        if !root.playing: Text {
-                            text: "▶"; font-family: Theme.face; font-size: 11px; color: Theme.ink;
-                            width: parent.width; height: parent.height;
-                            horizontal-alignment: center; vertical-alignment: center;
-                        }
-                        TouchArea { mouse-cursor: pointer; clicked => { root.media(1); } }
-                    }
-                    Word { text: "▶|"; font-size: 11px; clicked => { root.media(2); } }
-                }
-            }
-        }
-
-        Rectangle { height: 16px; }
-        Rectangle { height: 1px; Line { x: -20px; width: parent.width + 40px; } }
-        Rectangle { height: 12px; }
-        HorizontalLayout {
-            Muted { text: root.knob-text; font-size: 11px; }
-            Rectangle { }
-            Word {
-                text: "open";
-                active: false;
-                font-size: 11px;
-                clicked => { root.open-window(); }
             }
         }
     }

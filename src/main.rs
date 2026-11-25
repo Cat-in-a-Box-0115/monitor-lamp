@@ -559,6 +559,14 @@ fn wire_popup(p: &Popup, ui: &AppWindow) {
             show_window(&ui);
         }
     };
+    p.on_dismiss({
+        let pw = pw.clone();
+        move || {
+            if let Some(p) = pw.upgrade() {
+                popup::hide(&p);
+            }
+        }
+    });
     p.on_bg_options(open.clone());
     p.on_open_window(open);
     p.on_screen_moved(|v| companion::set_monitor(v.round().clamp(0.0, 100.0) as u8));
