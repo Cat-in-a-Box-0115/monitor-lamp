@@ -9,3 +9,4 @@ pub mod link;
 pub mod fw;
 pub mod apps;
 pub mod latest;
+pub mod power_request;

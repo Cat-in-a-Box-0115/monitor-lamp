@@ -24,6 +24,7 @@ use capture::ScreenSync;
 use flow::FlowPlayer;
 use lamp::{Lamp, State};
 use detent::latest::Latest;
+use detent::power_request::{PowerRequests, Request};
 use serde_json::json;
 use detent::settings::{self, Settings};
 use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
@@ -60,6 +61,7 @@ struct App {
     sync: Arc<ScreenSync>,
     ui: slint::Weak<AppWindow>,
     popup: slint::Weak<Popup>,
+    power_requests: PowerRequests,
     main_power: Mutex<Option<bool>>,           // so time-of-day updates don't wake an off lamp
     circ_last: Mutex<(Option<u32>, Option<u32>)>, // last ct / brightness sent by time-of-day
     status_error: Mutex<Option<String>>,
@@ -156,9 +158,9 @@ fn is_installed() -> bool {
 
 // --- lamp actions (worker threads) ------------------------------------------
 
-fn refresh_state() -> Option<State> {
-    let s = app().lamp.state().ok()?;
-    remember_state(&s);
+fn refresh_state(request: Request<'_>) -> Option<State> {
+    let s = app().lamp.state(request).ok()?;
+    request.run(|| remember_state(&s))?;
     Some(s)
 }
 
@@ -180,53 +182,70 @@ pub(crate) fn refresh_shown_state() {
 
 /// Coalesces reads and only applies a result if it still describes the latest input.
 fn poll_state() {
-    static READ: OnceLock<Arc<Latest<u64>>> = OnceLock::new();
-    READ.get_or_init(|| Latest::new(|seq| {
-        if let Ok(s) = app().lamp.state() {
+    static READ: OnceLock<Arc<Latest<(u64, Request<'static>)>>> = OnceLock::new();
+    READ.get_or_init(|| Latest::new(|(seq, request): (u64, Request<'static>)| {
+        if let Ok(s) = app().lamp.state(request) {
             ui_do(move |ui| {
                 if app().input_seq.load(Ordering::SeqCst) == seq {
-                    remember_state(&s);
-                    apply_state(ui, &s);
+                    request.run(|| {
+                        remember_state(&s);
+                        apply_state(ui, &s);
+                    });
                 }
             });
         }
-    })).push(app().input_seq.load(Ordering::SeqCst));
+    })).push((app().input_seq.load(Ordering::SeqCst), app().power_requests.current()));
+}
+
+fn begin_power(on: bool) -> Request<'static> {
+    let a = app();
+    let request = a.power_requests.next();
+    // Suppress scheduled lighting as soon as an Off is requested.
+    if !on {
+        request.run(|| *a.main_power.lock().unwrap() = Some(false));
+    }
+    request
+}
+
+fn request_power(on: bool, backlight: Option<bool>, persist: bool, fade_ms: u32) {
+    let request = begin_power(on);
+    thread::spawn(move || show_lamp_state(request, set_power(request, on, backlight, persist, fade_ms)));
 }
 
 /// `backlight`: None = follow the setting
-fn set_power(on: bool, backlight: Option<bool>, persist: bool, fade_ms: u32) -> Option<State> {
+fn set_power(request: Request<'_>, on: bool, backlight: Option<bool>, persist: bool, fade_ms: u32) -> Option<State> {
     let a = app();
     let st = settings();
     let with_bg = backlight.unwrap_or(st.backlight_with_main);
     let word = if on { "on" } else { "off" };
     if !on && with_bg {
-        a.flow.stop();
+        request.run(|| a.flow.stop())?;
     }
-    let call = |method: &str| {
-        let params = json!([word, "smooth", fade_ms]);
-        if persist {
-            a.lamp.persist(method, params, Duration::from_secs(180))
-        } else {
-            a.lamp.call(method, params)
-        }
-    };
+    let call = |method| a.lamp.power_call(request, method, json!([word, "smooth", fade_ms]), persist);
     let mut results = vec![call("set_power").is_ok()];
+    if !request.is_current() {
+        return None;
+    }
     if with_bg {
         results.push(call("bg_set_power").is_ok());
     }
     let r: Vec<_> = results.iter().map(|ok| if *ok { "ok" } else { "failed" }).collect();
     log(&format!("power {word}{}: {}", if with_bg { " (+backlight)" } else { "" }, r.join(", ")));
-    *a.main_power.lock().unwrap() = Some(on);
+    request.run(|| {
+        *a.main_power.lock().unwrap() = Some(on);
+        if on {
+            *a.circ_last.lock().unwrap() = (None, None);
+        }
+    })?;
     if on {
-        *a.circ_last.lock().unwrap() = (None, None);
-        apply_circadian();
+        apply_circadian_for(request);
         if with_bg {
             if let Some(f) = &st.flow {
-                a.flow.start(&f.colors, st.flow_speed);
+                request.run(|| a.flow.start(&f.colors, st.flow_speed))?;
             }
         }
     }
-    refresh_state()
+    refresh_state(request)
 }
 
 fn circadian_target(st: &Settings) -> (circadian::Target, u32) {
@@ -236,6 +255,10 @@ fn circadian_target(st: &Settings) -> (circadian::Target, u32) {
 }
 
 fn apply_circadian() {
+    apply_circadian_for(app().power_requests.current());
+}
+
+fn apply_circadian_for(request: Request<'_>) {
     let a = app();
     let st = settings();
     ui_do(show_circadian);
@@ -245,13 +268,13 @@ fn apply_circadian() {
     let (t, bright) = circadian_target(&st);
     let (last_ct, last_bright) = *a.circ_last.lock().unwrap();
     if last_ct.map_or(true, |ct| ct.abs_diff(t.ct) >= 50) {
-        if a.lamp.call("set_ct_abx", json!([t.ct, "smooth", 4000])).is_err() {
+        if a.lamp.power_call(request, "set_ct_abx", json!([t.ct, "smooth", 4000]), false).is_err() {
             return; // lamp offline; retried next minute
         }
-        a.circ_last.lock().unwrap().0 = Some(t.ct);
+        request.run(|| a.circ_last.lock().unwrap().0 = Some(t.ct));
     }
-    if st.circadian.dim && last_bright != Some(bright) && a.lamp.call("set_bright", json!([bright, "smooth", 4000])).is_ok() {
-        a.circ_last.lock().unwrap().1 = Some(bright);
+    if st.circadian.dim && last_bright != Some(bright) && a.lamp.power_call(request, "set_bright", json!([bright, "smooth", 4000]), false).is_ok() {
+        request.run(|| a.circ_last.lock().unwrap().1 = Some(bright));
     }
 }
 
@@ -262,6 +285,7 @@ fn off_now(reason: &str) {
     if a.session_ending.swap(true, Ordering::SeqCst) {
         return;
     }
+    a.power_requests.next();
     if !a.settings.lock().unwrap().off_at_shutdown {
         log(&format!("{reason}: lamp left on (setting off)"));
         return;
@@ -278,10 +302,12 @@ fn on_hook(e: hooks::Event) {
     match e {
         hooks::Event::SessionEnd => off_now("session end"),
         hooks::Event::Suspend => {
+            a.power_requests.next();
             if !st.sleep_wake {
                 log("suspend");
                 return;
             }
+            *a.main_power.lock().unwrap() = Some(false);
             a.flow.stop();
             ui_do(stop_sync);
             let sent = a.lamp.off_now(true, FADE_OFF_MS);
@@ -291,25 +317,26 @@ fn on_hook(e: hooks::Event) {
             log("resume");
             a.session_ending.store(false, Ordering::SeqCst);
             if st.sleep_wake {
-                thread::spawn(|| show_lamp_state(set_power(true, None, true, FADE_ON_MS)));
+                request_power(true, None, true, FADE_ON_MS);
             }
         }
         hooks::Event::Lock if st.lock_unlock => {
-            thread::spawn(|| show_lamp_state(set_power(false, None, false, 300)));
+            request_power(false, None, false, 300);
         }
+        hooks::Event::Lock => { a.power_requests.next(); }
         hooks::Event::Unlock if st.lock_unlock => {
-            thread::spawn(|| show_lamp_state(set_power(true, None, false, 300)));
+            request_power(true, None, false, 300);
         }
         _ => {}
     }
 }
 
 /// Shows a state read in the background, unless the user is mid-change
-fn show_lamp_state(s: Option<State>) {
+fn show_lamp_state(request: Request<'static>, s: Option<State>) {
     if let Some(s) = s {
         ui_do(move |ui| {
             if app().last_input.lock().unwrap().elapsed() > Duration::from_secs(2) {
-                apply_state(ui, &s);
+                request.run(|| apply_state(ui, &s));
             }
         });
     }
@@ -361,7 +388,7 @@ struct KnobLamp {
 /// the app: brightness becomes the user's brightness, a brightness or warmth change hands control back
 /// from time of day, and a backlight change stops screen sync and colour flows.
 fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
-    use detent::protocol::{CHANGED_BG_POWER, CHANGED_BG_RGB, CHANGED_BRIGHT, CHANGED_CT};
+    use detent::protocol::{CHANGED_BG_POWER, CHANGED_BG_RGB, CHANGED_BRIGHT, CHANGED_CT, CHANGED_POWER};
     let a = app();
     touched();
     let main_changed = r.changed & (CHANGED_BRIGHT | CHANGED_CT) != 0;
@@ -371,6 +398,9 @@ fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
         r.changed, r.power, r.bright, r.ct, r.bg_power, r.bg_rgb
     ));
 
+    if r.changed & CHANGED_POWER != 0 {
+        a.power_requests.next();
+    }
     *a.main_power.lock().unwrap() = Some(r.power);
     if r.changed & CHANGED_BRIGHT != 0 {
         update_settings(true, |s| s.user_brightness = Some(r.bright as u32));
@@ -926,13 +956,14 @@ fn wire_callbacks(ui: &AppWindow) {
     ui.on_main_toggled(move |on| {
         let ui = u.unwrap();
         let seq = touched();
+        let request = begin_power(on);
         ui.set_main_on(on);
         thread::spawn(move || {
-            let s = set_power(on, Some(false), false, 300);
+            let s = set_power(request, on, Some(false), false, 300);
             ui_do(move |ui| {
                 if let Some(s) = s {
                     if app().input_seq.load(Ordering::SeqCst) == seq {
-                        apply_state(ui, &s);
+                        request.run(|| apply_state(ui, &s));
                     }
                 }
             });
@@ -1127,7 +1158,7 @@ fn wire_callbacks(ui: &AppWindow) {
         show_status(&ui);
         ui.set_lamp_test("Connecting…".into());
         thread::spawn(|| {
-            let s = refresh_state();
+            let s = refresh_state(app().power_requests.current());
             ui_do(move |ui| {
                 ui.set_lamp_test(if s.is_some() { "Connected." } else { "The lamp didn't answer. Check the IP address and token." }.into());
                 if let Some(s) = s {
@@ -1229,10 +1260,10 @@ fn create_tray() -> Option<tray_icon::TrayIcon> {
             match which {
                 0 => show_window(&ui),
                 1 => {
-                    thread::spawn(|| show_lamp_state(set_power(true, None, false, 300)));
+                    request_power(true, None, false, 300);
                 }
                 2 => {
-                    thread::spawn(|| show_lamp_state(set_power(false, None, false, 300)));
+                    request_power(false, None, false, 300);
                 }
                 3 => {
                     if app().sync.running() { stop_sync(&ui) } else { start_sync(&ui) }
@@ -1289,7 +1320,8 @@ fn scheduler() {
                 }
                 if !a.lamp.streaming() && !a.visible.load(Ordering::Relaxed) {
                     // Keep the (hidden) window's copy current too: the popup shows it
-                    show_lamp_state(refresh_state());
+                    let request = app().power_requests.current();
+                    show_lamp_state(request, refresh_state(request));
                 }
             }
             if tick % 60 == 0 {
@@ -1394,6 +1426,7 @@ fn main() {
         sync,
         ui: ui.as_weak(),
         popup: pop.as_weak(),
+        power_requests: PowerRequests::default(),
         main_power: Mutex::new(None),
         circ_last: Mutex::new((None, None)),
         status_error: Mutex::new(None),
@@ -1422,6 +1455,11 @@ fn main() {
     if is_installed() {
         winutil::set_autostart(open_at_login);
     }
+    let startup_request = if at_login && on_at_login {
+        begin_power(true)
+    } else {
+        app().power_requests.current()
+    };
     hooks::start(on_hook);
     scheduler();
     let rules = settings().app_modes;
@@ -1437,20 +1475,20 @@ fn main() {
     thread::spawn(move || {
         let a = app();
         let s = if at_login && on_at_login {
-            set_power(true, None, true, FADE_ON_MS)
+            set_power(startup_request, true, None, true, FADE_ON_MS)
         } else {
-            let s = refresh_state();
+            let s = refresh_state(startup_request);
             if let (Some(s), Some(f)) = (&s, &resume_flow) {
                 if s.bg_power {
-                    a.flow.start(&f.colors, settings().flow_speed);
+                    startup_request.run(|| a.flow.start(&f.colors, settings().flow_speed));
                 }
             }
             s
         };
         if let Some(s) = s {
-            ui_do(move |ui| apply_state(ui, &s));
+            ui_do(move |ui| { startup_request.run(|| apply_state(ui, &s)); });
         }
-        apply_circadian();
+        apply_circadian_for(startup_request);
     });
 
     if !(at_login && start_hidden) {

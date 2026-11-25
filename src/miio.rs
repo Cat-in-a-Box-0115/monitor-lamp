@@ -1,6 +1,7 @@
 // Xiaomi miIO protocol client (UDP 54321). Unlike Yeelight's LAN protocol it has no
 // per-minute command quota, which is what makes real-time screen sync possible.
 
+use detent::power_request::Request;
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use md5::{Digest, Md5};
 use serde_json::{json, Value};
@@ -22,12 +23,14 @@ pub enum Error {
     /// The lamp answered with an error; retrying won't help
     Lamp(String),
     NotSetUp,
+    Superseded,
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Error::Timeout(m) | Error::Lamp(m) => f.write_str(m),
+            Error::Superseded => f.write_str("Power request superseded"),
             Error::NotSetUp => f.write_str("Lamp not set up — add its IP and token in Settings"),
         }
     }
@@ -93,13 +96,16 @@ impl Miio {
         fast.send(&self.packet(&hs, id, method, &params)).is_ok()
     }
 
-    pub fn call(&self, method: &str, params: Value, timeout: Duration, retries: u32) -> Result<Value, Error> {
+    pub fn call(&self, method: &str, params: Value, timeout: Duration, retries: u32, request: Option<Request<'_>>) -> Result<Value, Error> {
         let sock = self.sock.lock().unwrap();
         let mut err = Error::Timeout(self.no_reply());
         for _ in 0..=retries {
-            match self.try_call(&sock, method, &params, timeout) {
+            if request.is_some_and(|r| !r.is_current()) {
+                return Err(Error::Superseded);
+            }
+            match self.try_call(&sock, method, &params, timeout, request) {
                 Ok(v) => return Ok(v),
-                Err(e @ Error::Lamp(_)) => return Err(e),
+                Err(e @ (Error::Lamp(_) | Error::Superseded)) => return Err(e),
                 Err(e) => err = e,
             }
         }
@@ -110,11 +116,15 @@ impl Miio {
         format!("No reply from lamp at {}", self.ip)
     }
 
-    fn try_call(&self, sock: &UdpSocket, method: &str, params: &Value, timeout: Duration) -> Result<Value, Error> {
+    fn try_call(&self, sock: &UdpSocket, method: &str, params: &Value, timeout: Duration, request: Option<Request<'_>>) -> Result<Value, Error> {
         let hs = self.handshake(sock, timeout)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        sock.send_to(&self.packet(&hs, id, method, params), (self.ip.as_str(), PORT))
-            .map_err(|e| Error::Timeout(e.to_string()))?;
+        let packet = self.packet(&hs, id, method, params);
+        let send = || sock.send_to(&packet, (self.ip.as_str(), PORT));
+        match request {
+            Some(r) => r.run(send).ok_or(Error::Superseded)?,
+            None => send(),
+        }.map_err(|e| Error::Timeout(e.to_string()))?;
         let deadline = Instant::now() + timeout;
         loop {
             let Some(msg) = self.recv(sock, deadline) else {

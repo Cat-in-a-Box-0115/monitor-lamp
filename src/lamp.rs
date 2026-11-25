@@ -2,6 +2,7 @@
 
 use crate::miio::{Error, Miio};
 use detent::latest::Latest;
+use detent::power_request::Request;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -98,14 +99,20 @@ impl Lamp {
     }
 
     pub fn call_with(&self, method: &str, params: Value, timeout_ms: u64, retries: u32) -> Result<Value, Error> {
+        self.call_guarded(method, params, timeout_ms, retries, None)
+    }
+
+    fn call_guarded(
+        &self, method: &str, params: Value, timeout_ms: u64, retries: u32, request: Option<Request<'_>>,
+    ) -> Result<Value, Error> {
         let miio = self.miio.read().unwrap().clone().ok_or(Error::NotSetUp)?;
-        match miio.call(method, params, Duration::from_millis(timeout_ms), retries) {
+        match miio.call(method, params, Duration::from_millis(timeout_ms), retries, request) {
             Ok(v) => {
                 self.failures.store(0, Ordering::Relaxed);
                 self.set_online(true, None);
                 Ok(v)
             }
-            Err(e @ Error::Lamp(_)) => Err(e),
+            Err(e @ (Error::Lamp(_) | Error::Superseded)) => Err(e),
             Err(e) => {
                 self.set_online(false, Some(e.to_string()));
                 // A socket created before the network came up (e.g. at sign-in) can stay
@@ -121,8 +128,8 @@ impl Lamp {
         }
     }
 
-    pub fn state(&self) -> Result<State, Error> {
-        let v = self.call("get_prop", json!(PROPS))?;
+    pub fn state(&self, request: Request<'_>) -> Result<State, Error> {
+        let v = self.call_guarded("get_prop", json!(PROPS), 800, 2, Some(request))?;
         let s = |i: usize| match &v[i] {
             Value::String(s) => s.clone(),
             other => other.to_string(),
@@ -141,12 +148,15 @@ impl Lamp {
     }
 
     /// Keeps trying for a while — used right after sign-in/wake when Wi-Fi may still be connecting.
-    pub fn persist(&self, method: &str, params: Value, max: Duration) -> Result<Value, Error> {
-        let until = Instant::now() + max;
+    pub fn power_call(&self, request: Request<'_>, method: &str, params: Value, persist: bool) -> Result<Value, Error> {
+        if !persist {
+            return self.call_guarded(method, params, 800, 2, Some(request));
+        }
+        let until = Instant::now() + Duration::from_secs(180);
         loop {
-            match self.call_with(method, params.clone(), 1000, 0) {
+            match self.call_guarded(method, params.clone(), 1000, 0, Some(request)) {
                 Ok(v) => return Ok(v),
-                Err(e @ (Error::Lamp(_) | Error::NotSetUp)) => return Err(e),
+                Err(e @ (Error::Lamp(_) | Error::NotSetUp | Error::Superseded)) => return Err(e),
                 Err(e) if Instant::now() > until => return Err(e),
                 Err(_) => thread::sleep(Duration::from_secs(2)),
             }
