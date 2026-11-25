@@ -4,20 +4,109 @@
 use detent::apps::{self, Session};
 use detent::protocol::AudioApp;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::core::{Interface, GUID, HRESULT};
+use windows::core::{implement, Interface, PCWSTR, GUID, HRESULT};
 use windows::Win32::Foundation::BOOL;
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eRender, AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
-    ISimpleAudioVolume, MMDeviceEnumerator,
+use windows::Win32::Media::Audio::Endpoints::{
+    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::Media::Audio::{
+    eCapture, eConsole, eRender, AudioSessionStateExpired, EDataFlow, ERole, IAudioSessionControl2,
+    IAudioSessionManager2, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    ISimpleAudioVolume, MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
 pub enum Cmd {
     App { id: u32, vol: u8, muted: bool },
     Mic(bool),
+}
+
+enum Event {
+    Command(Cmd),
+    EndpointChanged,
+    VolumeChanged,
+}
+
+pub struct Commands(Arc<Sender<Event>>);
+
+impl Commands {
+    pub fn send(&self, cmd: Cmd) {
+        let _ = self.0.send(Event::Command(cmd));
+    }
+}
+
+// Callbacks only wake the worker. It reads the current endpoint, even if an old
+// endpoint had a callback in flight while the default device changed.
+struct Wake(Weak<Sender<Event>>);
+
+impl Wake {
+    fn send(&self, event: Event) {
+        if let Some(sender) = self.0.upgrade() {
+            let _ = sender.send(event);
+        }
+    }
+}
+
+#[implement(IAudioEndpointVolumeCallback)]
+struct VolumeCallback(Wake);
+
+impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
+    fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
+        self.0.send(Event::VolumeChanged);
+        Ok(())
+    }
+}
+
+#[implement(IMMNotificationClient)]
+struct DeviceCallback(Wake);
+
+impl IMMNotificationClient_Impl for DeviceCallback_Impl {
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> windows::core::Result<()> {
+        if flow == eRender && role == eConsole {
+            self.0.send(Event::EndpointChanged);
+        }
+        Ok(())
+    }
+
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> {
+        self.0.send(Event::EndpointChanged);
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        self.0.send(Event::EndpointChanged);
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        self.0.send(Event::EndpointChanged);
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> { Ok(()) }
+}
+
+struct DeviceNotifications<'a> {
+    enumerator: &'a IMMDeviceEnumerator,
+    callback: IMMNotificationClient,
+}
+
+impl<'a> DeviceNotifications<'a> {
+    unsafe fn register(enumerator: &'a IMMDeviceEnumerator, wake: Weak<Sender<Event>>) -> Option<Self> {
+        let callback = DeviceCallback(Wake(wake)).into();
+        enumerator.RegisterEndpointNotificationCallback(&callback).ok()?;
+        Some(Self { enumerator, callback })
+    }
+}
+
+impl Drop for DeviceNotifications<'_> {
+    fn drop(&mut self) {
+        unsafe { let _ = self.enumerator.UnregisterEndpointNotificationCallback(&self.callback); }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,11 +147,49 @@ unsafe fn mic(en: &IMMDeviceEnumerator) -> Option<IAudioEndpointVolume> {
     en.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?.Activate(CLSCTX_ALL, None).ok()
 }
 
-unsafe fn master_volume(en: &IMMDeviceEnumerator) -> Option<(u8, bool)> {
-    let endpoint: IAudioEndpointVolume = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?.Activate(CLSCTX_ALL, None).ok()?;
-    let value = endpoint.GetMasterVolumeLevelScalar().ok()?;
-    let muted = endpoint.GetMute().ok()?.as_bool();
-    Some(((value.clamp(0.0, 1.0) * 100.0).round() as u8, muted))
+struct Output {
+    id: String,
+    endpoint: IAudioEndpointVolume,
+    callback: Option<IAudioEndpointVolumeCallback>,
+}
+
+impl Output {
+    unsafe fn refresh(current: &mut Option<Self>, en: &IMMDeviceEnumerator, wake: &Weak<Sender<Event>>) {
+        let Some((device, id)) = (|| {
+            let device = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+            let raw = device.GetId().ok()?;
+            let id = raw.to_string();
+            CoTaskMemFree(Some(raw.0.cast()));
+            Some((device, id.ok()?))
+        })() else {
+            *current = None;
+            return;
+        };
+        if current.as_ref().is_none_or(|output| output.id != id) {
+            *current = device.Activate(CLSCTX_ALL, None).ok()
+                .map(|endpoint| Self { id, endpoint, callback: None });
+        }
+        if let Some(output) = current.as_mut().filter(|output| output.callback.is_none()) {
+            let callback = VolumeCallback(Wake(wake.clone())).into();
+            if output.endpoint.RegisterControlChangeNotify(&callback).is_ok() {
+                output.callback = Some(callback);
+            }
+        }
+    }
+
+    unsafe fn volume(&self) -> Option<(u8, bool)> {
+        let value = self.endpoint.GetMasterVolumeLevelScalar().ok()?;
+        let muted = self.endpoint.GetMute().ok()?.as_bool();
+        Some(((value.clamp(0.0, 1.0) * 100.0).round() as u8, muted))
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        if let Some(callback) = &self.callback {
+            unsafe { let _ = self.endpoint.UnregisterControlChangeNotify(callback); }
+        }
+    }
 }
 
 unsafe fn read(en: &IMMDeviceEnumerator) -> Audio {
@@ -102,49 +229,109 @@ unsafe fn apply(en: &IMMDeviceEnumerator, cmd: Cmd) {
 pub fn start(
     on_change: impl Fn(Audio) + Send + 'static,
     on_volume: impl Fn(Option<(u8, bool)>) + Send + 'static,
-) -> Sender<Cmd> {
-    let (tx, rx) = mpsc::channel::<Cmd>();
+) -> Commands {
+    let (tx, rx) = mpsc::channel();
+    let tx = Arc::new(tx);
+    let wake = Arc::downgrade(&tx);
     thread::spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            on_volume(None);
+            return;
+        }
+        struct Apartment;
+        impl Drop for Apartment {
+            fn drop(&mut self) { unsafe { CoUninitialize(); } }
+        }
+        let _apartment = Apartment;
         let en: IMMDeviceEnumerator = match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
             Ok(e) => e,
             Err(e) => {
                 crate::winutil::log(&format!("audio: no Core Audio ({e})"));
+                on_volume(None);
                 return;
             }
         };
+        let _devices = DeviceNotifications::register(&en, wake.clone());
+        let mut output = None;
         let mut last: Option<Audio> = None;
         let mut last_volume = None;
         let mut next_mixer_read = Instant::now();
-        let mut mixer_dirty = true;
+        let mut reconcile_at = Instant::now();
+        let mut endpoint_changed = false;
+        let mut volume_changed = false;
+        let mut mixer_dirty = false;
         loop {
-            let volume = master_volume(&en);
-            if last_volume != Some(volume) {
-                last_volume = Some(volume);
-                on_volume(volume);
+            let reconcile = Instant::now() >= reconcile_at;
+            if reconcile || endpoint_changed {
+                Output::refresh(&mut output, &en, &wake);
+                reconcile_at = Instant::now() + Duration::from_secs(2);
             }
-            if mixer_dirty || Instant::now() >= next_mixer_read {
+            if reconcile || endpoint_changed || volume_changed {
+                let mut volume = output.as_ref().and_then(|output| output.volume());
+                if volume.is_none() && output.take().is_some() {
+                    // A device can disappear and reappear with the same endpoint ID.
+                    Output::refresh(&mut output, &en, &wake);
+                    volume = output.as_ref().and_then(|output| output.volume());
+                }
+                if volume.is_none() {
+                    output = None;
+                }
+                if last_volume != Some(volume) {
+                    last_volume = Some(volume);
+                    on_volume(volume);
+                }
+            }
+            if mixer_dirty || endpoint_changed || Instant::now() >= next_mixer_read {
                 let now = read(&en);
                 if last.as_ref() != Some(&now) {
                     last = Some(now.clone());
                     on_change(now);
                 }
-                mixer_dirty = false;
                 next_mixer_read = Instant::now() + Duration::from_millis(500);
             }
-            match rx.recv_timeout(Duration::from_millis(40)) {
-                Ok(cmd) => {
-                    apply(&en, cmd);
-                    // A turn sends many changes: apply them all before reading back
-                    while let Ok(cmd) = rx.try_recv() {
-                        apply(&en, cmd);
+            endpoint_changed = false;
+            volume_changed = false;
+            mixer_dirty = false;
+            let wait = next_mixer_read.min(reconcile_at).saturating_duration_since(Instant::now());
+            match rx.recv_timeout(wait) {
+                Ok(event) => {
+                    // Coalesce the flags and apply queued mixer commands before reading back.
+                    for event in std::iter::once(event).chain(rx.try_iter().take(63)) {
+                        match event {
+                            Event::Command(cmd) => { apply(&en, cmd); mixer_dirty = true; }
+                            Event::EndpointChanged => endpoint_changed = true,
+                            Event::VolumeChanged => volume_changed = true,
+                        }
                     }
-                    mixer_dirty = true;
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
     });
-    tx
+    Commands(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_audio_callbacks_wake_for_the_console_output() {
+        let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(tx);
+        let wake = Arc::downgrade(&tx);
+        let volume: IAudioEndpointVolumeCallback = VolumeCallback(Wake(wake.clone())).into();
+        let device: IMMNotificationClient = DeviceCallback(Wake(wake)).into();
+        unsafe {
+            device.OnDefaultDeviceChanged(eCapture, eConsole, PCWSTR::null()).unwrap();
+            assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            device.OnDefaultDeviceChanged(eRender, eConsole, PCWSTR::null()).unwrap();
+            volume.OnNotify(std::ptr::null_mut()).unwrap();
+        }
+        assert!(matches!(rx.try_recv(), Ok(Event::EndpointChanged)));
+        assert!(matches!(rx.try_recv(), Ok(Event::VolumeChanged)));
+        drop(tx);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+    }
 }
