@@ -575,9 +575,19 @@ fn app_mode_rows(rules: &[detent::apps::AppRule]) -> ModelRc<AppMode> {
     })))
 }
 
-fn publish_rules(ui: &AppWindow, rules: Vec<detent::apps::AppRule>) {
-    ui.set_app_modes(app_mode_rows(&rules));
-    companion::set_rules(rules);
+fn show_turn_overrides(ui: &AppWindow, st: &Settings) {
+    use detent::apps::{focus_for, override_mode, turn_mode_label};
+    ui.set_turn_overrides(ModelRc::new(VecModel::from_iter(st.dial_modes.iter().filter_map(|(path, &mode)| {
+        let (_, knob_mode) = override_mode(mode)?;
+        let (base, _) = focus_for(path, &st.app_modes);
+        Some(TurnOverride { path: path.into(), base: turn_mode_label(base).into(), mode: knob_mode.into() })
+    }))));
+}
+
+fn publish_rules(ui: &AppWindow, st: &Settings) {
+    ui.set_app_modes(app_mode_rows(&st.app_modes));
+    show_turn_overrides(ui, st);
+    companion::set_rules(st.app_modes.clone());
 }
 
 fn apply_state(ui: &AppWindow, s: &State) {
@@ -732,7 +742,7 @@ fn apply_loaded_settings(ui: &AppWindow) {
     }
     companion::set_knob_accent(st.knob_accent());
     media::refresh();
-    publish_rules(ui, st.app_modes);
+    publish_rules(ui, &st);
     show_settings(ui);
     show_status(ui);
     if let Some(f) = &st.flow {

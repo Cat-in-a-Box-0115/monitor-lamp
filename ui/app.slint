@@ -10,7 +10,7 @@ import { ScrollView } from "std-widgets.slint";
 import "../assets/fonts/JetBrainsMono-Regular.ttf";
 
 import { Theme, Fader } from "controls.slint";
-import { Prefs, KnobColour, AppMode } from "settings/types.slint";
+import { Prefs, KnobColour, AppMode, TurnOverride } from "settings/types.slint";
 import { SettingsStyle, SettingsText, SettingsAction, SettingsButton, Secondary, Card, CardNote } from "settings/shared.slint";
 import { KnobSettings } from "settings/knob.slint";
 import { LampSettings } from "settings/lamp.slint";
@@ -585,7 +585,11 @@ export component AppWindow inherits Window {
     in property <string> settings-save-error;
     in property <string> lamp-status: "Not configured";
     in property <[AppMode]> app-modes;
+    in property <[TurnOverride]> turn-overrides;
+    in property <string> app-editor-result;
     callback set-app-mode(string, int);
+    callback add-app-rule();
+    callback clear-turn-override(string);
     callback open-settings-file();
     in-out property <int> settings-page;
     private property <[string]> page-names: ["Knob", "Lamp", "Media", "Apps", "General"];
@@ -959,7 +963,11 @@ export component AppWindow inherits Window {
                     if root.settings-page == 3: AppSettings {
                         app-modes: root.app-modes;
                         mode-names: root.mode-names;
+                        turn-overrides: root.turn-overrides;
+                        app-editor-result: root.app-editor-result;
                         set-app-mode(rule, mode) => { root.set-app-mode(rule, mode); }
+                        add-app-rule => { root.add-app-rule(); }
+                        clear-turn-override(path) => { root.clear-turn-override(path); }
                         open-settings-file => { root.open-settings-file(); }
                     }
 

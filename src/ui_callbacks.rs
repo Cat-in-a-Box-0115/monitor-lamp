@@ -1,8 +1,8 @@
 use crate::{
     app, apply_circadian, apply_state, begin_power, change_settings, circadian, companion,
-    hue_to_rgb, is_installed, kelvin_color, media, persist_settings, poll_state, popup, quit,
+    hue_to_rgb, is_installed, kelvin_color, media, persist_settings, poll_state, popup, publish_rules, quit,
     rgb_of, set_bg_color, set_circadian_enabled, set_power, settings, show_bright_label, show_circadian,
-    show_curve, show_settings, show_window, start_flow, start_sync, stop_flow, stop_sync,
+    show_curve, show_settings, show_turn_overrides, show_window, start_flow, start_sync, stop_flow, stop_sync,
     test_lamp_settings, toggle_circadian_pause, touched, ui_do, unix_now, update_firmware, update_settings, winutil, AppWindow,
     KnobColour, Popup, SMOOTH_LABELS,
 };
@@ -289,21 +289,54 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
     let u = w.clone();
     ui.on_set_app_mode(move |exe, mode| {
         let Some(choice) = TURN_MODES.get(mode as usize) else { return };
-        let rules = {
+        let st = {
             let mut st = app().settings.lock().unwrap();
             if detent::apps::set_rule_mode(&mut st.app_modes, &exe, choice.setting) {
                 persist_settings(&st, Duration::ZERO);
-                st.app_modes.clone()
+                st.clone()
             } else {
                 return;
             }
         };
-        let model = u.unwrap().get_app_modes();
+        let ui = u.unwrap();
+        let model = ui.get_app_modes();
         if let Some((i, mut row)) = model.iter().enumerate().find(|(_, row)| row.exe.eq_ignore_ascii_case(&exe)) {
             row.mode = mode;
             model.set_row_data(i, row);
         }
-        companion::set_rules(rules);
+        show_turn_overrides(&ui, &st);
+        companion::set_rules(st.app_modes);
+    });
+
+    ui.on_add_app_rule(|| {
+        let Some(path) = winutil::pick_file("Add an app turn rule", &[("Windows programs (*.exe)", "*.exe")]) else { return };
+        let ui = app().ui.unwrap();
+        let result = {
+            let mut st = app().settings.lock().unwrap();
+            detent::apps::add_rule(&mut st.app_modes, &path.to_string_lossy()).map(|added| {
+                if added { persist_settings(&st, Duration::ZERO); }
+                added.then(|| st.clone())
+            })
+        };
+        match result {
+            Ok(Some(st)) => {
+                ui.set_app_editor_result("".into());
+                publish_rules(&ui, &st);
+            }
+            Ok(None) => ui.set_app_editor_result("That executable name already has a rule.".into()),
+            Err(message) => ui.set_app_editor_result(message.into()),
+        }
+    });
+
+    ui.on_clear_turn_override(|path| {
+        let st = {
+            let mut st = app().settings.lock().unwrap();
+            if st.dial_modes.remove(path.as_str()).is_none() { return; }
+            persist_settings(&st, Duration::ZERO);
+            st.clone()
+        };
+        show_turn_overrides(&app().ui.unwrap(), &st);
+        companion::set_rules(st.app_modes);
     });
 
     ui.on_open_settings_file(|| {

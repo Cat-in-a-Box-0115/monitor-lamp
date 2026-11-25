@@ -11,10 +11,7 @@ use detent::apps::{self, AppRule};
 use detent::link::{nothing_playing, Snapshot};
 use detent::lyrics::{self, Found, TrackKey, Tracker};
 use detent::microphone::{MicCommand, MicState};
-use detent::protocol::{
-    Msg, DIAL_AUTO, DIAL_BRUSH_UNDO, DIAL_SCROLL, DIAL_SURFACE, DIAL_VOLUME, DIAL_ZOOM,
-    MAX_APP, MODE_BRUSH_UNDO, MODE_SCROLL, MODE_SURFACE_DIAL, MODE_VOLUME, MODE_ZOOM,
-};
+use detent::protocol::{Msg, DIAL_SURFACE, MAX_APP, MODE_BRUSH_UNDO, MODE_SURFACE_DIAL};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -308,11 +305,8 @@ fn refresh_focus(force: bool) {
     if !force && !changed && (foreground.is_none() || !f.exe.is_empty()) { return; }
     let exe = foreground.and_then(|target| crate::winutil::exe_of(target.pid)).unwrap_or_default();
     let (base_mode, label) = apps::focus_for(&exe, &RULES.lock().unwrap());
-    let selection = if exe.is_empty() { DIAL_AUTO } else {
-        crate::settings().dial_modes.get(&exe.to_lowercase()).copied()
-            .filter(|mode| *mode <= DIAL_SURFACE).unwrap_or(DIAL_AUTO)
-    };
-    let mode = effective_mode(selection, base_mode);
+    let selection = apps::dial_selection(&crate::settings().dial_modes, &exe);
+    let mode = apps::override_mode(selection).map_or(base_mode, |(code, _)| code);
     let app = dial_label(apps::display_name(&exe));
     if changed || f.exe != exe || f.id == 0 {
         f.id = f.id.wrapping_add(1).max(1);
@@ -339,31 +333,11 @@ fn refresh_focus(force: bool) {
     send(dial_mode);
 }
 
-fn effective_mode(selection: u8, default: u8) -> u8 {
-    match selection {
-        DIAL_VOLUME => MODE_VOLUME,
-        DIAL_SCROLL => MODE_SCROLL,
-        DIAL_ZOOM => MODE_ZOOM,
-        DIAL_BRUSH_UNDO => MODE_BRUSH_UNDO,
-        DIAL_SURFACE => MODE_SURFACE_DIAL,
-        _ => default,
-    }
-}
-
 fn dial_label(mut name: String) -> String {
     let mut end = name.len().min(MAX_APP);
     while !name.is_char_boundary(end) { end -= 1; }
     name.truncate(end);
     name
-}
-
-fn update_dial_preference(settings: &mut detent::settings::Settings, exe: &str, mode: u8) {
-    let key = exe.to_lowercase();
-    if mode == DIAL_AUTO {
-        settings.dial_modes.remove(&key);
-    } else if mode <= DIAL_SURFACE {
-        settings.dial_modes.insert(key, mode);
-    }
 }
 
 fn set_dial_mode(mode: u8, app: &str, focus_id: u32) {
@@ -373,9 +347,10 @@ fn set_dial_mode(mode: u8, app: &str, focus_id: u32) {
         if !f.accepts_choice(mode, app, focus_id, crate::focus::foreground()) {
             return;
         }
-        crate::update_settings(true, |s| update_dial_preference(s, &f.exe, mode));
+        crate::update_settings(true, |s| apps::set_dial_selection(&mut s.dial_modes, &f.exe, mode));
     }
     refresh_focus(true);
+    crate::ui_do(|ui| crate::show_turn_overrides(ui, &crate::settings()));
 }
 
 /// Applies a turn only when it matches the advertised mode and foreground window.
@@ -581,26 +556,9 @@ mod tests {
     }
 
     #[test]
-    fn dial_override_is_executable_specific_and_auto_restores_the_rule() {
-        let mut settings = detent::settings::Settings::default();
-        let exe = r"C:\Apps\Plot.exe";
-        update_dial_preference(&mut settings, exe, DIAL_VOLUME);
-        let profile = settings.dial_modes[&exe.to_lowercase()];
-        assert_eq!(effective_mode(profile, MODE_ZOOM), MODE_VOLUME);
-        assert!(!settings.dial_modes.contains_key(r"d:\apps\plot.exe"));
-        update_dial_preference(&mut settings, r"c:\APPS\plot.exe", DIAL_AUTO);
-        assert!(settings.dial_modes.is_empty());
-        assert_eq!(effective_mode(DIAL_AUTO, MODE_ZOOM), MODE_ZOOM);
-        update_dial_preference(&mut settings, exe, DIAL_SURFACE);
-        assert_eq!(effective_mode(settings.dial_modes[&exe.to_lowercase()], MODE_VOLUME), MODE_SURFACE_DIAL);
-        update_dial_preference(&mut settings, exe, DIAL_AUTO);
-        update_dial_preference(&mut settings, exe, 200);
-        assert!(settings.dial_modes.is_empty());
-    }
-
-    #[test]
     fn stale_dial_choices_and_history_turns_are_rejected() {
         use crate::focus::Foreground;
+        use detent::protocol::{DIAL_AUTO, MODE_ZOOM};
         let target = Foreground::test_window(55, 7);
         let other = Foreground::test_window(56, 7);
         let f = Focus { foreground: Some(target), id: 8, exe: "Plot.exe".into(),

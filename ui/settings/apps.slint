@@ -1,11 +1,15 @@
 import { ComboBox } from "std-widgets.slint";
 import { Section, SettingsText, Secondary, SettingsButton, Card, SettingsRow, CardNote } from "shared.slint";
-import { AppMode } from "types.slint";
+import { AppMode, TurnOverride } from "types.slint";
 
 export component AppSettings inherits Section {
     in property <[AppMode]> app-modes;
     in property <[string]> mode-names;
+    in property <[TurnOverride]> turn-overrides;
+    in property <string> app-editor-result;
     callback set-app-mode(string, int);
+    callback add-app-rule();
+    callback clear-turn-override(string);
     callback open-settings-file();
 
     title: "Turn modes";
@@ -29,11 +33,33 @@ export component AppSettings inherits Section {
         SettingsRow {
             Rectangle { horizontal-stretch: 1; }
             SettingsButton {
+                label: "Add app";
+                activate => { root.add-app-rule(); }
+            }
+            SettingsButton {
                 label: "Open settings file";
                 link: true;
                 activate => { root.open-settings-file(); }
             }
         }
-        CardNote { text: "If you edit settings.json directly, restart Detent to load your changes."; }
+        if root.app-editor-result != "": CardNote { text: root.app-editor-result; }
+    }
+    if root.turn-overrides.length > 0: Section {
+        title: "Knob overrides";
+        Card {
+            for item[i] in root.turn-overrides: SettingsRow {
+                divider: i + 1 < root.turn-overrides.length;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    SettingsText { text: item.path; wrap: word-wrap; }
+                    Secondary { text: "Base " + item.base + "  ·  Knob " + item.mode; }
+                }
+                SettingsButton {
+                    label: "Clear override";
+                    activate => { root.clear-turn-override(item.path); }
+                }
+            }
+        }
     }
 }

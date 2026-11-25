@@ -1,11 +1,19 @@
 //! Per-app volume and per-app knob modes: the platform-neutral parts (naming, grouping, rules).
 
-use crate::protocol::{AudioApp, MAX_APPS, MODE_SCROLL, MODE_SIDEWAYS, MODE_SURFACE_DIAL, MODE_VOLUME, MODE_ZOOM};
+use crate::protocol::{
+    AudioApp, DIAL_AUTO, DIAL_BRUSH_UNDO, DIAL_SCROLL, DIAL_SURFACE, DIAL_VOLUME, DIAL_ZOOM,
+    MAX_APPS, MODE_BRUSH_UNDO, MODE_SCROLL, MODE_SIDEWAYS, MODE_SURFACE_DIAL, MODE_VOLUME, MODE_ZOOM,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+fn executable_name(exe: &str) -> &str {
+    exe.rsplit(['\\', '/']).next().unwrap_or(exe)
+}
 
 /// "C:\\...\\Spotify.exe" or "Spotify.exe" -> "Spotify"
 pub fn display_name(exe: &str) -> String {
-    let file = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+    let file = executable_name(exe);
     let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file);
     let known = [
         ("msedge", "Edge"),
@@ -90,6 +98,21 @@ pub fn set_rule_mode(rules: &mut [AppRule], exe: &str, mode: &str) -> bool {
     true
 }
 
+/// An executable picked from disk creates a basename rule shared by copies of the app.
+pub fn add_rule(rules: &mut Vec<AppRule>, path: &str) -> Result<bool, &'static str> {
+    let exe = executable_name(path);
+    if !exe.rsplit_once('.').is_some_and(|(name, ext)| !name.is_empty() && ext.eq_ignore_ascii_case("exe")) {
+        return Err("Choose a Windows .exe file.");
+    }
+    if rules.iter().any(|rule| rule.exe.eq_ignore_ascii_case(exe)) {
+        return Ok(false);
+    }
+    let (code, _) = focus_for(exe, rules);
+    let mode = TURN_MODES.iter().find(|mode| mode.code == code).unwrap_or(&TURN_MODES[0]);
+    rules.push(AppRule { exe: exe.into(), mode: mode.setting.into(), label: String::new() });
+    Ok(true)
+}
+
 pub fn default_rules() -> Vec<AppRule> {
     let r = |exe: &str, mode: &str, label: &str| AppRule { exe: exe.into(), mode: mode.into(), label: label.into() };
     vec![
@@ -122,9 +145,38 @@ pub fn turn_mode_index(mode: &str) -> usize {
     TURN_MODES.iter().position(|choice| choice.setting == mode).unwrap_or(0)
 }
 
+pub fn turn_mode_label(code: u8) -> &'static str {
+    TURN_MODES.iter().find(|mode| mode.code == code).map_or(TURN_MODES[0].label, |mode| mode.label)
+}
+
+pub fn override_mode(selection: u8) -> Option<(u8, &'static str)> {
+    let code = match selection {
+        DIAL_VOLUME => MODE_VOLUME,
+        DIAL_SCROLL => MODE_SCROLL,
+        DIAL_ZOOM => MODE_ZOOM,
+        DIAL_BRUSH_UNDO => return Some((MODE_BRUSH_UNDO, "Brush / Undo")),
+        DIAL_SURFACE => MODE_SURFACE_DIAL,
+        _ => return None,
+    };
+    Some((code, turn_mode_label(code)))
+}
+
+pub fn dial_selection(overrides: &BTreeMap<String, u8>, path: &str) -> u8 {
+    if path.is_empty() { return DIAL_AUTO; }
+    overrides.get(&path.to_lowercase()).copied().filter(|mode| override_mode(*mode).is_some()).unwrap_or(DIAL_AUTO)
+}
+
+pub fn set_dial_selection(overrides: &mut BTreeMap<String, u8>, path: &str, selection: u8) {
+    if selection == DIAL_AUTO {
+        overrides.remove(&path.to_lowercase());
+    } else if override_mode(selection).is_some() {
+        overrides.insert(path.to_lowercase(), selection);
+    }
+}
+
 /// The FOCUS message for the program in front. In Auto, common browsers scroll and other unlisted apps use volume.
 pub fn focus_for(exe: &str, rules: &[AppRule]) -> (u8, String) {
-    let file = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+    let file = executable_name(exe);
     match rules.iter().find(|r| r.exe.eq_ignore_ascii_case(file)) {
         Some(r) => {
             let label = if r.label.is_empty() { display_name(file) } else { r.label.clone() };
@@ -194,6 +246,31 @@ mod tests {
         assert_eq!(focus_for(r"C:\KiCad\kicad.exe", &rules).0, MODE_ZOOM);
         assert!(!set_rule_mode(&mut rules, "kicad.exe", "zoom"));
         assert_eq!(focus_for("pcbnew.exe", &rules).0, MODE_SCROLL);
+    }
+
+    #[test]
+    fn basename_rule_and_path_override_have_distinct_scopes() {
+        let mut rules = Vec::new();
+        let mut overrides = BTreeMap::new();
+        let picked = r"C:\Apps\Editor.exe";
+        let other = r"D:\Portable\editor.exe";
+        assert!(add_rule(&mut rules, picked).unwrap());
+        assert!(!add_rule(&mut rules, other).unwrap());
+        assert!(add_rule(&mut rules, "Editor.txt").is_err());
+        assert!(set_rule_mode(&mut rules, "EDITOR.EXE", "zoom"));
+        assert_eq!(focus_for(other, &rules).0, MODE_ZOOM);
+        set_dial_selection(&mut overrides, picked, DIAL_VOLUME);
+        assert_eq!(override_mode(dial_selection(&overrides, r"c:\apps\EDITOR.exe")), Some((MODE_VOLUME, "Volume")));
+        assert_eq!(dial_selection(&overrides, other), DIAL_AUTO);
+        assert!(set_rule_mode(&mut rules, "editor.exe", "surfaceDial"));
+        assert_eq!(override_mode(dial_selection(&overrides, picked)).unwrap().0, MODE_VOLUME);
+        set_dial_selection(&mut overrides, picked, DIAL_AUTO);
+        set_dial_selection(&mut overrides, picked, 200);
+        assert!(overrides.is_empty());
+        assert_eq!(dial_selection(&overrides, picked), DIAL_AUTO);
+        assert_eq!(focus_for(picked, &rules).0, MODE_SURFACE_DIAL);
+        assert!(add_rule(&mut rules, "chrome.exe").unwrap());
+        assert_eq!(focus_for("chrome.exe", &rules).0, MODE_SCROLL);
     }
 
     #[test]
