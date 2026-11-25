@@ -25,7 +25,7 @@ use flow::FlowPlayer;
 use lamp::{Lamp, Latest, State};
 use serde_json::json;
 use detent::settings::{self, Settings};
-use slint::{Color, ComponentHandle, ModelRc, VecModel};
+use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -336,7 +336,7 @@ fn on_knob(m: detent::protocol::Msg) {
             ui_do(move |ui| {
                 if ui.get_knob_up() {
                     let transport = if ui.get_knob_wired() { knob::Transport::Usb } else { knob::Transport::Bluetooth };
-                    ui.set_knob_text(format!("connected over {} · firmware {version}", transport.label()).into());
+                    ui.set_knob_text(format!("{} · Firmware {version}", transport.label()).into());
                 }
             });
         }
@@ -420,8 +420,7 @@ fn show_media(_ui: &AppWindow, m: Option<media::Media>) {
 fn show_knob(ui: &AppWindow, transport: Option<knob::Transport>) {
     ui.set_knob_up(transport.is_some());
     ui.set_knob_wired(transport == Some(knob::Transport::Usb));
-    ui.set_knob_text(transport.map_or_else(|| "not connected".into(),
-        |kind| format!("connected over {}", kind.label())).into());
+    ui.set_knob_text(transport.map_or("Not connected", knob::Transport::label).into());
     if let Some(p) = app().popup.upgrade() {
         p.set_knob_text(transport.map_or_else(|| "no knob".into(),
             |kind| format!("knob {}", kind.label())).into());
@@ -447,7 +446,7 @@ fn update_firmware() {
         ui.set_fw_busy(busy);
     });
     let Some(generation) = companion::update_target() else {
-        return say("wait for the knob to connect".into(), false);
+        return say("Wait for the knob to connect.".into(), false);
     };
     let Some(path) = winutil::pick_file("Knob firmware", &[("Knob firmware (*.bin)", "*.bin")]) else {
         return ui_do(|ui| ui.set_fw_busy(false));
@@ -456,7 +455,7 @@ fn update_firmware() {
     let result = std::fs::File::open(&path)
         .and_then(|file| file.take(detent::fw::SLOT_SIZE as u64 + 1).read_to_end(&mut image));
     if let Err(e) = result {
-        return say(format!("can't read it: {e}"), false);
+        return say(format!("Couldn’t read the file: {e}"), false);
     }
     let info = match detent::fw::app_info(&image) {
         Ok(i) => i,
@@ -465,40 +464,43 @@ fn update_firmware() {
     let version = info.version.clone();
     let last = std::sync::atomic::AtomicUsize::new(usize::MAX);
     let started = companion::update_firmware(image, info.version, generation, move |e| match e {
-        knob::FwEvent::Preparing => say(format!("preparing {version}… the knob is erasing its spare slot"), true),
+        knob::FwEvent::Preparing => say(format!("Preparing {version}… The knob is erasing its spare slot."), true),
         knob::FwEvent::Progress(a, b) => {
             let pct = a * 100 / b.max(1);
             if last.swap(pct, Ordering::Relaxed) != pct {
-                say(format!("sending {version}… {pct}%"), true);
+                say(format!("Sending {version}… {pct}%"), true);
             }
         }
-        knob::FwEvent::Rebooting { acknowledged: true } => say("transferred. waiting for the knob to reboot and report its version…".into(), true),
+        knob::FwEvent::Rebooting { acknowledged: true } => say("Transfer complete. Waiting for the knob to reboot and report its version…".into(), true),
         knob::FwEvent::Rebooting { acknowledged: false } => {
-            say("transfer reply missing. waiting for the knob to reconnect and report its version…".into(), true)
+            say("Transfer reply missing. Waiting for the knob to reconnect and report its version…".into(), true)
         }
-        knob::FwEvent::Updated => say(format!("updated to {version}"), false),
-        knob::FwEvent::RolledBack(previous) => say(format!("possible rollback: the knob still reports {previous}"), false),
-        knob::FwEvent::Unconfirmed(reason) => say(format!("update not confirmed: {reason}"), false),
-        knob::FwEvent::Failed(text) => say(format!("update failed: {text}"), false),
+        knob::FwEvent::Updated => say(format!("Updated to {version}"), false),
+        knob::FwEvent::RolledBack(previous) => say(format!("Possible rollback: the knob still reports {previous}"), false),
+        knob::FwEvent::Unconfirmed(reason) => say(format!("Update unconfirmed: {reason}"), false),
+        knob::FwEvent::Failed(text) => say(format!("Update failed: {text}"), false),
     });
     if !started {
-        say("wait for the knob to connect".into(), false);
+        say("Wait for the knob to connect.".into(), false);
     }
 }
 
-/// The settings line that says where a turn scrolls or zooms
-fn modes_text(rules: &[detent::apps::AppRule]) -> String {
-    let mut names: Vec<String> = Vec::new();
-    for r in rules {
-        let n = detent::apps::display_name(&r.exe).to_lowercase();
-        if !names.contains(&n) {
-            names.push(n);
+const APP_RULE_MODES: [&str; 4] = ["volume", "scroll", "zoom", "sideways"];
+
+fn app_mode_rows(rules: &[detent::apps::AppRule]) -> ModelRc<AppMode> {
+    ModelRc::new(VecModel::from_iter(rules.iter().map(|rule| {
+        let name = detent::apps::display_name(&rule.exe);
+        let name = match name.to_ascii_lowercase().as_str() {
+            "kicad" => "KiCad",
+            "pcbnew" => "KiCad PCB Editor",
+            "eeschema" => "KiCad Schematic Editor",
+            _ => &name,
+        };
+        AppMode {
+            app: name.into(),
+            mode: APP_RULE_MODES.iter().position(|&mode| mode == rule.mode).unwrap_or(0) as i32,
         }
-    }
-    if names.is_empty() {
-        return "a turn always changes the volume. add appModes in settings.json to scroll or zoom in an app".into();
-    }
-    format!("a turn scrolls or zooms in {} · edit appModes in settings.json, then restart detent", names.join(", "))
+    })))
 }
 
 fn wire_popup(p: &Popup, ui: &AppWindow) {
@@ -564,39 +566,41 @@ fn wire_popup(p: &Popup, ui: &AppWindow) {
 
     ui.on_provision(|ssid, pass| {
         let ui = app().ui.unwrap();
-        if ui.get_fw_busy() {
-            ui.set_provision_result("wait for the firmware update to finish".into());
-            return;
-        }
         let st = settings();
-        let msg = if ssid.trim().is_empty() {
-            "enter the wi-fi name"
+        let ssid = ssid.trim();
+        let msg = if ui.get_fw_busy() {
+            "Wait for the firmware update to finish."
+        } else if ssid.is_empty() {
+            "Enter the Wi-Fi name."
         } else if st.ip.is_empty() || st.token.is_empty() {
-            "add the lamp's ip and token first"
-        } else if companion::provision(ssid.trim().into(), pass.into(), st.ip.clone(), st.token.clone()) {
-            "sent. the knob joins wi-fi and finds the lamp"
+            "Add the lamp’s IP address and token on the Lamp page first."
+        } else if companion::provision(ssid.into(), pass.into(), st.ip, st.token) {
+            ui.set_wifi_summary(format!("{ssid} · Join requested").into());
+            ui.set_provision_result("Setup sent. Check the knob for its Wi-Fi connection.".into());
+            return true;
         } else {
-            "plug the knob in first"
+            "Connect the knob over USB first."
         };
         ui.set_provision_result(msg.into());
+        false
     });
     ui.on_weather_location(|lat, lon| {
-        if app().ui.unwrap().get_fw_busy() {
-            app().ui.unwrap().set_weather_result("wait for the firmware update to finish".into());
-            return;
-        }
+        let ui = app().ui.unwrap();
         let coordinates = lat.trim().parse::<f64>().ok().zip(lon.trim().parse::<f64>().ok());
         let msg = match coordinates {
+            _ if ui.get_fw_busy() => "Wait for the firmware update to finish.",
             Some((lat, lon)) if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) => {
                 if companion::set_weather_location(lat, lon) {
-                    "waiting for the knob to save the location"
-                } else {
-                    "plug the knob in first"
+                    ui.set_weather_summary(format!("{lat:.6}, {lon:.6} · Last sent").into());
+                    ui.set_weather_result("Waiting for the knob to save the location…".into());
+                    return true;
                 }
+                "Connect the knob over USB first."
             }
-            _ => "enter latitude and longitude in decimal degrees",
+            _ => "Enter latitude and longitude in decimal degrees.",
         };
-        app().ui.unwrap().set_weather_result(msg.into());
+        ui.set_weather_result(msg.into());
+        false
     });
 }
 
@@ -626,15 +630,32 @@ fn apply_state(ui: &AppWindow, s: &State) {
 fn show_status(ui: &AppWindow) {
     let a = app();
     let online = a.lamp.online();
-    let text = if !a.lamp.configured() {
+    let ip = a.settings.lock().unwrap().ip.clone();
+    let configured = a.lamp.configured();
+    let text = if !configured {
         "Add the lamp's IP address and token in Settings".to_string()
     } else {
         match online {
-            Some(true) => format!("Connected to {}", a.settings.lock().unwrap().ip),
+            Some(true) => format!("Connected to {ip}"),
             Some(false) => a.status_error.lock().unwrap().clone().unwrap_or_else(|| "Lamp not reachable".into()),
             None => "Connecting…".into(),
         }
     };
+    let lamp_status = if ip.is_empty() {
+        "Not configured".into()
+    } else {
+        let state = if !configured {
+            "Setup incomplete"
+        } else {
+            match online {
+                Some(true) => "Connected",
+                Some(false) => "Offline",
+                None => "Connecting…",
+            }
+        };
+        format!("{ip} · {state}")
+    };
+    ui.set_lamp_status(lamp_status.into());
     ui.set_status_text(text.into());
     ui.set_status_kind(match online {
         Some(true) => 1,
@@ -687,6 +708,7 @@ fn show_curve(ui: &AppWindow, c: &settings::Circadian) {
 fn show_settings(ui: &AppWindow) {
     let st = settings();
     let c = &st.circadian;
+    ui.global::<SettingsStyle>().set_accent(color(st.knob_accent()));
     ui.set_prefs(Prefs {
         open_at_login: st.open_at_login,
         start_hidden: st.start_hidden,
@@ -1089,6 +1111,8 @@ fn wire_callbacks(ui: &AppWindow) {
             s.token = token.clone();
         });
         app().lamp.configure(&ip, &token);
+        show_settings(&ui);
+        show_status(&ui);
         ui.set_lamp_test("Connecting…".into());
         thread::spawn(|| {
             let s = refresh_state();
@@ -1104,7 +1128,36 @@ fn wire_callbacks(ui: &AppWindow) {
     ui.on_open_log(|| winutil::open_path(&winutil::log_file()));
 
     let u = w.clone();
-    ui.on_settings_opened(move || show_settings(&u.unwrap()));
+    ui.on_settings_opened(move || {
+        let ui = u.unwrap();
+        let size = ui.window().size().to_logical(ui.window().scale_factor());
+        if size.width < 760.0 || size.height < 560.0 {
+            ui.window().set_size(slint::LogicalSize::new(size.width.max(760.0), size.height.max(560.0)));
+        }
+        show_settings(&ui);
+    });
+
+    let u = w.clone();
+    ui.on_set_app_mode(move |index, mode| {
+        let index = index as usize;
+        let model = u.unwrap().get_app_modes();
+        let (Some(&setting), Some(mut row)) = (APP_RULE_MODES.get(mode as usize), model.row_data(index)) else { return };
+        if row.mode == mode { return; }
+        let st = update_settings(true, |st| st.app_modes[index].mode = setting.into());
+        row.mode = mode;
+        model.set_row_data(index, row);
+        companion::set_rules(st.app_modes);
+    });
+
+    ui.on_open_settings_file(|| {
+        let path = settings::file();
+        if !path.exists() {
+            update_settings(true, |_| {});
+        }
+        if path.is_file() {
+            winutil::open_path(&path);
+        }
+    });
 
     ui.window().on_close_requested(|| {
         app().visible.store(false, Ordering::Relaxed);
@@ -1360,7 +1413,7 @@ fn main() {
     hooks::start(on_hook);
     scheduler();
     let rules = settings().app_modes;
-    ui.set_modes_text(modes_text(&rules).into());
+    ui.set_app_modes(app_mode_rows(&rules));
     companion::set_rules(rules);
     companion::start(|m| ui_do(move |ui| show_media(ui, m)), |up| ui_do(move |ui| show_knob(ui, up)), on_knob, show_monitor);
     log(&format!(
