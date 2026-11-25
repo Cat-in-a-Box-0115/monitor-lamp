@@ -85,17 +85,18 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
   - Both sides send HELLO.
   - The app sends current VOLUME, TIME (USB), NOW_PLAYING, MEDIA_SOURCE, LYRICS or LYRICS_NONE,
     UI_ACCENT, artwork, PC_STATS, AUDIO_APPS, MIC, MONITOR, FOCUS and DIAL_MODE (each once known and supported).
-    Bluetooth queues artwork after the live state snapshot.
+    USB and Bluetooth queue artwork after the live state snapshot.
   - Detent waits up to 5 s for the knob's HELLO before sending the snapshot or enabling firmware updates.
     A different `proto` ends the session with a logged error; update the older side.
   - After a reconnect, the app sends everything again. When nothing is playing, the snapshot still includes an empty,
     stopped NOW_PLAYING so the knob clears an old song.
 - **COVER:**
   - Detent sends NOW_PLAYING and MEDIA_SOURCE before the first image chunk for each track.
-    It sends the background first, then the 150 × 150 cover. A new track cancels queued Bluetooth artwork.
-  - Image IDs are deduplicated per track and connection. The receiver accepts square edges up to 360 px.
-  - Bluetooth checks for live messages and incoming traffic between artwork chunks. Detent logs elapsed time
-    from the first chunk to the final acknowledged write for each completed Bluetooth image.
+    It sends the background first, then the 150 × 150 cover.
+  - Image IDs are deduplicated per track and connection. A new track cancels queued artwork on both transports.
+    The receiver accepts square edges up to 360 px.
+  - Detent checks for live messages and incoming traffic after each art chunk. It logs the time from the
+    first chunk through the final write for each completed image.
   - The knob shows a cover only once all `chunks` chunks for one `art_id` have arrived. A new `art_id` throws away
     a half-received cover.
 - **UI_ACCENT:** Sent in the snapshot and whenever the Detent selection changes. Old firmware ignores this type.

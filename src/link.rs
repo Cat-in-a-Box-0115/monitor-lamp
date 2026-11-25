@@ -1,7 +1,7 @@
 //! One connection to the knob over any byte stream (USB serial now, BLE later): HELLO plus a full snapshot on
 //! connect, then live messages. The port scanning and reconnect loop live in the app (`knob.rs`).
 
-use crate::protocol::{cover_chunks, encode, Decoder, Msg, FW_CHUNK, FW_DONE, FW_OK, PROTO_VER};
+use crate::protocol::{encode, Decoder, Msg, FW_CHUNK, FW_DONE, FW_OK, PROTO_VER};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::Arc;
@@ -69,9 +69,6 @@ impl Default for Snapshot {
 pub struct Session<T: Read + Write> {
     io: T,
     dec: Decoder,
-    sent_art: Option<u32>,
-    sent_background: Option<u32>,
-    track_id: u32,
     peer_caps: u32,
     watch_usb_resume: bool,
     /// Messages read but not handed out yet (a firmware wait stops at FW_STATUS mid-batch)
@@ -81,8 +78,7 @@ pub struct Session<T: Read + Write> {
 impl<T: Read + Write> Session<T> {
     /// Opens a session by sending only Detent's HELLO.
     pub fn new(io: T) -> io::Result<Self> {
-        let mut s = Session { io, dec: Decoder::new(), sent_art: None, sent_background: None, track_id: 0,
-            peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
+        let mut s = Session { io, dec: Decoder::new(), peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
         s.send(&Msg::Hello { proto: PROTO_VER, version: env!("CARGO_PKG_VERSION").into(),
             caps: crate::protocol::CAP_MEDIA_EXT | crate::protocol::CAP_DIAL_MODE
                 | crate::protocol::CAP_USB_RESUME })?;
@@ -123,16 +119,14 @@ impl<T: Read + Write> Session<T> {
         }
         self.send(&snap.lyrics)?;
         self.send(&Msg::UiAccent { rgb: snap.ui_accent })?;
-        if let Some((id, px)) = &snap.media_background {
-            self.send_background(*id, px, None)?;
-        }
-        if let Some((id, w, h, px)) = &snap.cover {
-            self.send_cover(*id, *w, *h, px)?;
-        }
         for m in [&snap.stats, &snap.apps, &snap.mic, &snap.monitor, &snap.focus, &snap.dial_mode].into_iter().flatten() {
             self.send(m)?;
         }
         Ok(())
+    }
+
+    pub fn supports_media_ext(&self) -> bool {
+        self.peer_caps & crate::protocol::CAP_MEDIA_EXT != 0
     }
 
     pub fn supports_ble_art(&self) -> bool {
@@ -152,14 +146,7 @@ impl<T: Read + Write> Session<T> {
                 _ => m,
             }
         } else { m };
-        if let Msg::MediaSource { track_id, .. } = m {
-            if self.track_id != *track_id {
-                self.track_id = *track_id;
-                self.sent_art = None;
-                self.sent_background = None;
-            }
-            if self.peer_caps & crate::protocol::CAP_MEDIA_EXT == 0 { return Ok(()); }
-        }
+        if matches!(m, Msg::MediaSource { .. }) && !self.supports_media_ext() { return Ok(()); }
         let legacy;
         let m = match (self.peer_caps & crate::protocol::CAP_MEDIA_EXT == 0, m) {
             (true, Msg::LyricsTranslated { line_id, prev, cur, next, translation }) => {
@@ -171,41 +158,6 @@ impl<T: Read + Write> Session<T> {
         };
         self.io.write_all(&encode(m))?;
         self.io.flush()
-    }
-
-    /// Sends a cover unless this session already has this art_id
-    pub fn send_cover(&mut self, art_id: u32, w: u16, h: u16, rgb565: &[u8]) -> io::Result<()> {
-        if self.sent_art == Some(art_id) {
-            return Ok(());
-        }
-        // Mark it first: if a chunk fails the session is dropped anyway, and a new one starts over
-        self.sent_art = Some(art_id);
-        let mut buf = Vec::with_capacity(rgb565.len() + rgb565.len() / 8);
-        for m in cover_chunks(art_id, w, h, rgb565) {
-            buf.extend_from_slice(&encode(&m));
-        }
-        self.io.write_all(&buf)?;
-        self.io.flush()
-    }
-
-    pub fn send_background(&mut self, id: u32, rgb565: &[u8], on_msg: Option<&dyn Fn(Msg)>) -> io::Result<()> {
-        if self.peer_caps & crate::protocol::CAP_MEDIA_EXT == 0 || self.sent_background == Some(id) {
-            return Ok(());
-        }
-        let edge = crate::protocol::MEDIA_BACKGROUND_EDGE;
-        let stride = crate::protocol::COVER_CHUNK;
-        let chunks = rgb565.len().div_ceil(stride) as u16;
-        for (chunk, pixels) in rgb565.chunks(stride).enumerate() {
-            self.send(&Msg::MediaBackground { art_id: id, w: edge, h: edge, chunk: chunk as u16,
-                chunks, data: pixels.to_vec() })?;
-            if let Some(on_msg) = on_msg.filter(|_| chunk % 8 == 7) {
-                for msg in self.poll()? {
-                    on_msg(msg);
-                }
-            }
-        }
-        self.sent_background = Some(id);
-        Ok(())
     }
 
     /// Reads whatever has arrived. A timeout means nothing arrived; other errors mean the knob is gone.
@@ -264,19 +216,25 @@ impl Default for FwTimeouts {
 impl<T: Read + Write> Session<T> {
     /// Waits for the knob's next FW_STATUS; other messages go to `other`, in order, and anything read after the
     /// status stays queued for the next wait or poll
-    fn fw_status(&mut self, wait: Duration, other: &mut dyn FnMut(Msg)) -> Result<(u8, u32, String), String> {
+    fn fw_status(&mut self, wait: Duration, awaiting_commit: bool, other: &mut dyn FnMut(Msg))
+        -> io::Result<(u8, u32, String)> {
         let deadline = Instant::now() + wait;
         loop {
             if Instant::now() >= deadline {
-                return Err("the knob stopped answering".into());
+                return Err(io::Error::new(ErrorKind::TimedOut, "the knob stopped answering"));
             }
             while let Some(m) = self.pending.pop_front() {
                 match m {
+                    // A retransmitted last chunk can produce a second ACK before FW_DONE.
+                    Msg::FwStatus { state: FW_OK, .. } if awaiting_commit => {}
                     Msg::FwStatus { state, offset, text } => return Ok((state, offset, text)),
+                    Msg::Hello { .. } => return Err(io::Error::new(
+                        ErrorKind::ConnectionReset, "the knob restarted its link during the update")),
                     m => other(m),
                 }
             }
-            let got = self.read_frames().map_err(|e| format!("knob disconnected: {e}"))?;
+            let got = self.read_frames()
+                .map_err(|e| io::Error::new(e.kind(), format!("knob disconnected: {e}")))?;
             if got.is_empty() {
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -305,7 +263,7 @@ impl<T: Read + Write> Session<T> {
         let phase = Instant::now();
         let ready = self.expect_ok(t.begin, other);
         trace(if ready.is_ok() { "first FW_STATUS (ready)" } else { "FW_BEGIN failed" }, phase.elapsed());
-        let mut want = ready?;
+        let mut want = ready.map_err(|e| FwFail::new(e.to_string()))?;
         if want != 0 {
             return Err(FwFail::new(format!("the knob requested initial offset {want}; expected 0")));
         }
@@ -321,7 +279,20 @@ impl<T: Read + Write> Session<T> {
             if high == 0 && retries == 0 {
                 trace(if ack.is_ok() { "first chunk ack" } else { "first chunk failed" }, phase.elapsed());
             }
-            let next = ack?;
+            let next = match ack {
+                Ok(offset) => offset,
+                Err(error) if error.kind() == ErrorKind::TimedOut => {
+                    const MAX_CHUNK_RETRIES: u8 = 2;
+                    if retries >= MAX_CHUNK_RETRIES {
+                        return Err(FwFail::new(format!("the knob stopped answering at byte {want}")));
+                    }
+                    // Old offsets are acknowledged by the knob without another flash write.
+                    retries += 1;
+                    trace(&format!("FW_DATA acknowledgment timed out at byte {want}; retry {retries}/{MAX_CHUNK_RETRIES}"), phase.elapsed());
+                    continue;
+                }
+                Err(error) => return Err(FwFail::new(error.to_string())),
+            };
             if next as usize > end.max(high as usize) {
                 return Err(FwFail::new(format!("the knob asked for offset {next}, past the data sent")));
             }
@@ -341,21 +312,21 @@ impl<T: Read + Write> Session<T> {
         let sent = self.send(&Msg::FwEnd);
         trace(if sent.is_ok() { "FW_END sent" } else { "FW_END write failed" }, phase.elapsed());
         sent.map_err(|e| FwFail { text: format!("knob disconnected: {e}"), unconfirmed: true })?;
-        let status = self.fw_status(t.end, other);
+        let status = self.fw_status(t.end, true, other);
         trace("FW_END wait finished", phase.elapsed());
         match status {
             Ok((FW_DONE, _, _)) => Ok(()),
             Ok((_, _, text)) => Err(FwFail::new(if text.is_empty() { "the knob rejected the update".into() } else { format!("the knob says: {text}") })),
             // It may have switched slots and rebooted before its answer got out
-            Err(text) => Err(FwFail { text, unconfirmed: true }),
+            Err(error) => Err(FwFail { text: error.to_string(), unconfirmed: true }),
         }
     }
 
     /// The next FW_STATUS must be FW_OK; returns the offset it asks for
-    fn expect_ok(&mut self, wait: Duration, other: &mut dyn FnMut(Msg)) -> Result<u32, FwFail> {
-        match self.fw_status(wait, other).map_err(FwFail::new)? {
+    fn expect_ok(&mut self, wait: Duration, other: &mut dyn FnMut(Msg)) -> io::Result<u32> {
+        match self.fw_status(wait, false, other)? {
             (FW_OK, offset, _) => Ok(offset),
-            (_, _, text) => Err(FwFail::new(if text.is_empty() { "the knob stopped the update".into() } else { format!("the knob says: {text}") })),
+            (_, _, text) => Err(io::Error::other(if text.is_empty() { "the knob stopped the update".into() } else { format!("the knob says: {text}") })),
         }
     }
 }
@@ -410,7 +381,7 @@ mod tests {
     }
 
     #[test]
-    fn wired_resume_interrupts_background_transfer() {
+    fn wired_resume_ends_live_session() {
         let mut s = Session::new(Pipe::default()).unwrap();
         let caps = crate::protocol::CAP_USB_RESUME | crate::protocol::CAP_MEDIA_EXT;
         let restart = Msg::Hello { proto: PROTO_VER, version: "resume".into(), caps };
@@ -418,10 +389,8 @@ mod tests {
         s.await_hello(Instant::now() + Duration::from_millis(100)).unwrap();
         s.watch_usb_resume();
         s.io.inp.extend(encode(&restart));
-        let pixels = vec![0; crate::protocol::COVER_CHUNK * 9];
-        let error = s.send_background(77, &pixels, Some(&|_| {})).unwrap_err();
+        let error = s.poll().unwrap_err();
         assert!(error.get_ref().is_some_and(|inner| inner.is::<UsbResumed>()));
-        assert_eq!(sent(&s.io).iter().filter(|msg| matches!(msg, Msg::MediaBackground { .. })).count(), 8);
     }
 
     fn connected(snap: &Snapshot) -> Session<Pipe> {
@@ -469,13 +438,12 @@ mod tests {
         assert!(matches!(got[3], Msg::NowPlaying { .. }));
         assert!(matches!(got[4], Msg::Lyrics { line_id: 1, .. }));
         assert_eq!(got[5], Msg::UiAccent { rgb: crate::protocol::DEFAULT_UI_ACCENT });
-        assert!(matches!(got[6], Msg::Cover { art_id: 77, chunk: 0, chunks: 1, .. }));
-        assert!(matches!(got[7], Msg::PcStats { .. }));
-        assert!(matches!(got[8], Msg::AudioApps(_)));
-        assert!(matches!(got[9], Msg::Mic { .. }));
-        assert!(matches!(got[10], Msg::Monitor { .. }));
-        assert!(matches!(got[11], Msg::Focus { .. }));
-        assert_eq!(got.len(), 12);
+        assert!(matches!(got[6], Msg::PcStats { .. }));
+        assert!(matches!(got[7], Msg::AudioApps(_)));
+        assert!(matches!(got[8], Msg::Mic { .. }));
+        assert!(matches!(got[9], Msg::Monitor { .. }));
+        assert!(matches!(got[10], Msg::Focus { .. }));
+        assert_eq!(got.len(), 11);
 
         // An empty snapshot still tells the knob nothing is playing and there are no lyrics, so a knob
         // that kept an old song on screen across a reconnect clears it
@@ -493,31 +461,6 @@ mod tests {
         assert!(!s.supports_ble_art());
         s.peer_caps |= crate::protocol::CAP_BLE_ART;
         assert!(s.supports_ble_art());
-    }
-
-    #[test]
-    fn snapshot_sends_the_compact_blur_before_the_sharp_cover() {
-        let mut s = Session::new(Pipe::default()).unwrap();
-        s.peer_caps = crate::protocol::CAP_MEDIA_EXT;
-        let mut snapshot = snap();
-        let pixels = usize::from(crate::protocol::MEDIA_BACKGROUND_EDGE).pow(2) * 2;
-        snapshot.media_background = Some((77, vec![42; pixels].into()));
-        s.send_snapshot(&snapshot).unwrap();
-        let msgs = sent(&s.io);
-        let (first, chunks) = msgs.iter().enumerate().find_map(|(i, msg)| {
-            match msg {
-                Msg::MediaBackground { w: 120, h: 120, chunk: 0, chunks, .. } => Some((i, *chunks)),
-                _ => None,
-            }
-        }).unwrap();
-        assert_eq!(pixels, 28_800);
-        assert_eq!(chunks, 29);
-        assert!(matches!(msgs[first + usize::from(chunks)], Msg::Cover { art_id: 77, .. }));
-        let size: usize = msgs[first..first + usize::from(chunks)].iter().map(|msg| match msg {
-            Msg::MediaBackground { data, .. } => data.len(),
-            _ => panic!("expected background chunks to be consecutive"),
-        }).sum();
-        assert_eq!(size, pixels);
     }
 
     #[test]
@@ -555,19 +498,9 @@ mod tests {
         let mut first = connected(&snap);
         first.io.broken = true;
         assert!(first.poll().is_err());
-        // reconnect: a new session sends everything again, cover included
+        // reconnect: a new session sends the live state again
         let second = connected(&snap);
-        assert!(sent(&second.io).iter().any(|m| matches!(m, Msg::Cover { art_id: 77, .. })));
-    }
-
-    #[test]
-    fn same_art_id_not_resent() {
-        let mut s = connected(&snap());
-        s.io.out.clear();
-        s.send_cover(77, 4, 4, &[9; 32]).unwrap();
-        assert!(s.io.out.is_empty());
-        s.send_cover(78, 4, 4, &[1; 32]).unwrap();
-        assert!(matches!(sent(&s.io)[0], Msg::Cover { art_id: 78, .. }));
+        assert!(sent(&second.io).contains(snap.focus.as_ref().unwrap()));
     }
 
     #[test]
@@ -701,8 +634,7 @@ mod tests {
     }
 
     fn update(knob: FwKnob, image: &[u8]) -> (Result<(), FwFail>, Session<FwKnob>, Vec<(usize, usize)>, Vec<Msg>) {
-        let mut s = Session { io: knob, dec: Decoder::new(), sent_art: None, sent_background: None, track_id: 0,
-            peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
+        let mut s = Session { io: knob, dec: Decoder::new(), peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
         let (mut prog, mut other) = (vec![], vec![]);
         let r = s.update_firmware(image, fast(), &mut |a, b| prog.push((a, b)), &mut |m| other.push(m), &mut |_, _| {});
         (r, s, prog, other)
@@ -772,8 +704,7 @@ mod tests {
     fn firmware_prepare_uses_its_own_timeout_and_reports_transfer_phases() {
         let mut knob = FwKnob::new();
         knob.prepare_delay = Duration::from_millis(20);
-        let mut s = Session { io: knob, dec: Decoder::new(), sent_art: None, sent_background: None, track_id: 0,
-            peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
+        let mut s = Session { io: knob, dec: Decoder::new(), peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
         let img = crate::fw::fake_image("0.4.1", "knob_v0", FW_CHUNK + 10);
         let waits = FwTimeouts { begin: Duration::from_millis(500), chunk: Duration::from_millis(5), end: Duration::from_millis(5) };
         let mut phases = Vec::new();
@@ -784,8 +715,7 @@ mod tests {
 
     #[test]
     fn firmware_for_another_project_is_rejected_before_any_bytes_are_sent() {
-        let mut s = Session { io: Pipe::default(), dec: Decoder::new(), sent_art: None, sent_background: None, track_id: 0,
-            peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
+        let mut s = Session { io: Pipe::default(), dec: Decoder::new(), peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
         let img = crate::fw::fake_image("0.4.1", "wrong", 4000);
         assert!(s.update_firmware(&img, fast(), &mut |_, _| {}, &mut |_| {}, &mut |_, _| {}).is_err());
         assert!(s.io.out.is_empty());

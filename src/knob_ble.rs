@@ -27,6 +27,35 @@ const TX: GUID = GUID::from_u128(0xedd51a2b_b9f2_449c_82e4_b84640dfc3af);
 const MAX_CHUNK: usize = 244;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+const PERF_LOG: bool = option_env!("KNOB_PERF_LOG").is_some();
+
+#[derive(Default)]
+struct WriteTiming {
+    elapsed_us: Vec<u64>,
+    retries: u32,
+    mtu: usize,
+}
+
+impl WriteTiming {
+    fn record(&mut self, mtu: usize, elapsed: Duration, retry: bool) {
+        if self.mtu != mtu { self.report(); }
+        self.mtu = mtu;
+        self.elapsed_us.push(elapsed.as_micros() as u64);
+        self.retries += u32::from(retry);
+        if self.elapsed_us.len() == 64 { self.report(); }
+    }
+
+    fn report(&mut self) {
+        let n = self.elapsed_us.len();
+        if n == 0 { return; }
+        self.elapsed_us.sort_unstable();
+        let percentile = |p: usize| self.elapsed_us[(p * n).div_ceil(100) - 1];
+        crate::winutil::log(&format!("knob_perf BLE write observed: mtu={} n={n} queue_full={} p50_us={} p95_us={}",
+            self.mtu, self.retries, percentile(50), percentile(95)));
+        self.elapsed_us.clear();
+        self.retries = 0;
+    }
+}
 
 fn win_error(e: windows::core::Error) -> io::Error { io::Error::other(e) }
 
@@ -95,6 +124,7 @@ impl Drop for Notifications {
 }
 
 pub struct GattPort {
+    write_timing: WriteTiming,
     _notifications: Notifications,
     rx: GattCharacteristic,
     session: GattSession,
@@ -181,7 +211,7 @@ impl GattPort {
             .map_err(win_error)?;
         require_success(complete(subscribe, deadline)?)?;
         notifications.enabled = true;
-        Ok(Self { _notifications: notifications, rx, session, _service: service, device, incoming,
+        Ok(Self { write_timing: WriteTiming::default(), _notifications: notifications, rx, session, _service: service, device, incoming,
                   bad_stream, partial: Vec::new(), offset: 0, _apartment: apartment })
     }
 }
@@ -222,6 +252,10 @@ fn copy_notifications(queue: &Receiver<Vec<u8>>, partial: &mut Vec<u8>, offset: 
     Ok(filled)
 }
 
+impl Drop for WriteTiming {
+    fn drop(&mut self) { self.report(); }
+}
+
 impl Write for GattPort {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.is_empty() { return Ok(0); }
@@ -233,6 +267,7 @@ impl Write for GattPort {
         let value = writer.DetachBuffer().map_err(win_error)?;
         let deadline = Instant::now() + WRITE_TIMEOUT;
         loop {
+            let started = PERF_LOG.then(Instant::now);
             let reply = complete(
                 self.rx.WriteValueWithResultAndOptionAsync(&value, GattWriteOption::WriteWithResponse)
                     .map_err(win_error)?,
@@ -241,9 +276,10 @@ impl Write for GattPort {
             let status = reply.Status().map_err(win_error)?;
             // 0x11 = insufficient resources. The device explicitly rejected
             // the entire fragment, so repeating it cannot duplicate bytes.
-            if status == GattCommunicationStatus::ProtocolError
-                && reply.ProtocolError().and_then(|error| error.Value()).ok() == Some(0x11)
-            {
+            let queue_full = status == GattCommunicationStatus::ProtocolError
+                && reply.ProtocolError().and_then(|error| error.Value()).ok() == Some(0x11);
+            if let Some(start) = started { self.write_timing.record(mtu, start.elapsed(), queue_full); }
+            if queue_full {
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(ErrorKind::TimedOut, "the knob's BLE receive queue stayed full"));
                 }
