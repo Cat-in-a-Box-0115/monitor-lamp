@@ -56,6 +56,7 @@ const SYNC_IDLE: &str = "";
 
 struct App {
     settings: Mutex<Settings>,
+    settings_writer: settings::Writer,
     lamp: Arc<Lamp>,
     flow: Arc<FlowPlayer>,
     sync: Arc<ScreenSync>,
@@ -136,12 +137,15 @@ fn settings() -> Settings {
 }
 
 fn update_settings(save: bool, f: impl FnOnce(&mut Settings)) -> Settings {
-    let mut s = app().settings.lock().unwrap();
+    change_settings(save.then_some(Duration::ZERO), f)
+}
+
+fn change_settings(delay: Option<Duration>, f: impl FnOnce(&mut Settings)) -> Settings {
+    let a = app();
+    let mut s = a.settings.lock().unwrap();
     f(&mut s);
-    if save {
-        if let Err(e) = settings::save(&s) {
-            log(&format!("couldn't save settings: {e}"));
-        }
+    if let Some(delay) = delay {
+        a.settings_writer.schedule(s.clone(), delay);
     }
     s.clone()
 }
@@ -288,12 +292,14 @@ fn off_now(reason: &str) {
     a.power_requests.next();
     if !a.settings.lock().unwrap().off_at_shutdown {
         log(&format!("{reason}: lamp left on (setting off)"));
+        a.settings_writer.flush();
         return;
     }
     a.flow.stop();
     a.sync.stop();
     let sent = a.lamp.off_now(true, FADE_OFF_MS); // whole lamp, backlight included
     log(&format!("{reason}: off {}", if sent { "sent" } else { "NOT sent (no recent contact with lamp)" }));
+    a.settings_writer.flush();
 }
 
 fn on_hook(e: hooks::Event) {
@@ -403,7 +409,7 @@ fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
     }
     *a.main_power.lock().unwrap() = Some(r.power);
     if r.changed & CHANGED_BRIGHT != 0 {
-        update_settings(true, |s| s.user_brightness = Some(r.bright as u32));
+        change_settings(Some(settings::SLIDER_SAVE_DELAY), |s| s.user_brightness = Some(r.bright as u32));
     }
     if main_changed && settings().circadian.enabled {
         set_circadian_enabled(ui, false);
@@ -972,8 +978,10 @@ fn wire_callbacks(ui: &AppWindow) {
     let u = w.clone();
     ui.on_main_bright_moved(move |v| {
         touched();
+        let bright = v.round() as u32;
+        change_settings(Some(settings::SLIDER_SAVE_DELAY), |s| s.user_brightness = Some(bright));
         show_bright_label(&u.unwrap());
-        app().send_bright.push(v.round() as u32);
+        app().send_bright.push(bright);
     });
 
     let u = w.clone();
@@ -1394,7 +1402,6 @@ fn main() {
 
     let l = lamp.clone();
     let send_bright = Latest::new(move |v: u32| {
-        update_settings(true, |s| s.user_brightness = Some(v));
         let st = settings();
         let bright = if st.circadian.enabled && st.circadian.dim { circadian_target(&st).1 } else { v };
         app().circ_last.lock().unwrap().1 = Some(bright);
@@ -1420,6 +1427,13 @@ fn main() {
     let (on_at_login, start_hidden, open_at_login) = (st.on_at_login, st.start_hidden, st.open_at_login);
     let _ = APP.set(App {
         settings: Mutex::new(st),
+        settings_writer: settings::Writer::start(|result| {
+            let message = result.err().map_or_else(String::new, |e| {
+                log(&format!("couldn't save settings: {e}"));
+                format!("Settings couldn’t be saved. {e}")
+            });
+            ui_do(move |ui| ui.set_settings_save_error(message.into()));
+        }),
         lamp,
         flow,
         sync,
@@ -1496,5 +1510,6 @@ fn main() {
     if let Err(e) = slint::run_event_loop_until_quit() {
         log(&format!("event loop error: {e}"));
     }
+    app().settings_writer.flush();
     drop(tray);
 }

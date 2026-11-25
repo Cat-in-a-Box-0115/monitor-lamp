@@ -3,7 +3,11 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
@@ -153,9 +157,104 @@ pub fn load() -> (Settings, Option<String>) {
     }
 }
 
-pub fn save(s: &Settings) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir())?;
-    std::fs::write(file(), serde_json::to_string_pretty(s).unwrap_or_default())
+pub fn save(s: &Settings) -> io::Result<()> {
+    save_to(&file(), s)
+}
+
+fn save_to(path: &Path, s: &Settings) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(s)?;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (temp, mut file) = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = dir.join(format!(".detent-settings-{}-{id}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+pub const SLIDER_SAVE_DELAY: Duration = Duration::from_millis(350);
+
+#[derive(Default)]
+struct Saves {
+    pending: Option<(Instant, Settings)>,
+    writing: bool,
+}
+
+impl Saves {
+    fn schedule(&mut self, snapshot: Settings, now: Instant, delay: Duration) {
+        let due = match &self.pending {
+            Some((due, _)) if *due <= now => *due,
+            _ => now + delay,
+        };
+        self.pending = Some((due, snapshot));
+    }
+
+    fn take_ready(&mut self, now: Instant) -> Option<Settings> {
+        if self.pending.as_ref().is_some_and(|(due, _)| *due <= now) {
+            self.pending.take().map(|(_, snapshot)| snapshot)
+        } else {
+            None
+        }
+    }
+}
+
+/// A single writer keeps saves ordered and coalesces slider movements.
+pub struct Writer(Arc<(Mutex<Saves>, Condvar)>);
+
+impl Writer {
+    pub fn start(report: impl Fn(io::Result<()>) + Send + 'static) -> Self {
+        let shared = Arc::new((Mutex::new(Saves::default()), Condvar::new()));
+        let worker = shared.clone();
+        std::thread::spawn(move || {
+            let (lock, changed) = &*worker;
+            let mut saves = lock.lock().unwrap();
+            loop {
+                let now = Instant::now();
+                if let Some(snapshot) = saves.take_ready(now) {
+                    saves.writing = true;
+                    drop(saves);
+                    report(save(&snapshot));
+                    saves = lock.lock().unwrap();
+                    saves.writing = false;
+                    changed.notify_all();
+                } else if let Some((due, _)) = &saves.pending {
+                    let wait = due.saturating_duration_since(now);
+                    saves = changed.wait_timeout(saves, wait).unwrap().0;
+                } else {
+                    saves = changed.wait(saves).unwrap();
+                }
+            }
+        });
+        Self(shared)
+    }
+
+    pub fn schedule(&self, snapshot: Settings, delay: Duration) {
+        let (lock, changed) = &*self.0;
+        lock.lock().unwrap().schedule(snapshot, Instant::now(), delay);
+        changed.notify_all();
+    }
+
+    pub fn flush(&self) {
+        let (lock, changed) = &*self.0;
+        let mut saves = lock.lock().unwrap();
+        if let Some((due, _)) = &mut saves.pending {
+            *due = Instant::now();
+            changed.notify_all();
+        }
+        drop(changed.wait_while(saves, |saves| saves.pending.is_some() || saves.writing).unwrap());
+    }
 }
 
 #[cfg(test)]
@@ -167,6 +266,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn replacement_keeps_only_the_new_settings_and_cleans_failed_staging() {
+        let d = tmp("atomic");
+        let path = d.join("settings.json");
+        let mut settings = Settings { ip: "192.168.1.1".into(), ..Settings::default() };
+        save_to(&path, &settings).unwrap();
+        settings.ip = "192.168.1.2".into();
+        save_to(&path, &settings).unwrap();
+        let loaded: Settings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(loaded.ip, settings.ip);
+
+        let blocked = d.join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("old"), "original").unwrap();
+        assert!(save_to(&blocked, &settings).is_err());
+        assert_eq!(std::fs::read_to_string(blocked.join("old")).unwrap(), "original");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn slider_saves_coalesce_and_an_immediate_save_keeps_its_deadline() {
+        let mut saves = Saves::default();
+        let now = Instant::now();
+        let next = now + Duration::from_millis(200);
+        let brightness = |value| Settings { user_brightness: Some(value), ..Settings::default() };
+        saves.schedule(brightness(20), now, SLIDER_SAVE_DELAY);
+        saves.schedule(brightness(30), next, SLIDER_SAVE_DELAY);
+        assert!(saves.take_ready(now + SLIDER_SAVE_DELAY).is_none());
+        assert_eq!(saves.take_ready(next + SLIDER_SAVE_DELAY).unwrap().user_brightness, Some(30));
+        saves.schedule(brightness(40), next, Duration::ZERO);
+        saves.schedule(brightness(50), next, SLIDER_SAVE_DELAY);
+        assert_eq!(saves.take_ready(next).unwrap().user_brightness, Some(50));
     }
 
     #[test]

@@ -786,6 +786,7 @@ export component AppWindow inherits Window {
     in property <string> curve-path;
     in property <float> now-frac;
     in property <string> lamp-test;
+    in property <string> settings-save-error;
     in property <string> lamp-status: "Not configured";
     in property <[AppMode]> app-modes;
     callback set-app-mode(int, int);
@@ -1101,6 +1102,10 @@ export component AppWindow inherits Window {
                         text: root.page-names[root.settings-page];
                         font-size: 24px;
                         font-weight: 600;
+                    }
+
+                    if root.settings-save-error != "": Card {
+                        CardNote { text: root.settings-save-error; }
                     }
 
                     if root.settings-page == 0: VerticalLayout {
