@@ -24,8 +24,10 @@ export component Fader inherits HorizontalLayout {
     in property <color> strip-to: #3b4a66;
     in property <bool> enabled: true;
     in property <bool> keyboard;
+    callback started();
     callback moved(float);
     callback released(float);
+    callback canceled();
     spacing: 12px;
     opacity: enabled ? 1 : 0.4;
     height: 22px;
@@ -69,17 +71,19 @@ export component Fader inherits HorizontalLayout {
             height: 12px;
             background: Theme.ink;
         }
-        TouchArea {
+        touch := TouchArea {
             enabled: root.enabled;
             mouse-cursor: pointer;
             pointer-event(e) => {
                 if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
                     if (root.keyboard) { keys.focus(); }
+                    root.started();
                     root.set-at(self.mouse-x);
                 }
                 if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up) {
                     root.released(root.value);
                 }
+                if (e.kind == PointerEventKind.cancel) { root.canceled(); }
             }
             moved => {
                 if (self.pressed) { root.set-at(self.mouse-x); }
@@ -102,13 +106,17 @@ export component Fader inherits HorizontalLayout {
     }
 
     function adjust(delta: float) {
-        root.value = max(root.minimum, min(root.maximum, root.value + delta));
-        root.moved(root.value);
-        root.released(root.value);
+        if (!touch.pressed) {
+            root.started();
+            root.value = max(root.minimum, min(root.maximum, root.value + delta));
+            root.moved(root.value);
+            root.released(root.value);
+        }
     }
 
     function set-at(x: length) {
-        root.value = root.minimum + round(max(0, min(1, x / track.width)) * (root.maximum - root.minimum) / root.step) * root.step;
+        root.value = min(root.maximum, root.minimum
+            + round(max(0, min(1, x / track.width)) * (root.maximum - root.minimum) / root.step) * root.step);
         root.moved(root.value);
     }
 }

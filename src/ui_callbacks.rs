@@ -458,6 +458,15 @@ pub(super) fn wire_popup(p: &Popup, ui: &AppWindow) {
     p.on_open_window(open);
     p.on_screen_moved(|v| companion::set_monitor(v.round().clamp(0.0, 100.0) as u8));
     p.on_mic_toggle(|endpoint| companion::toggle_mic(endpoint.to_string()));
+    p.on_seek_start(popup::start_seek);
+    p.on_seek_cancel({
+        let pw = pw.clone();
+        move || { if let Some(p) = pw.upgrade() { popup::cancel_seek(&p); } }
+    });
+    p.on_seek_done({
+        let pw = pw.clone();
+        move |position| { if let Some(p) = pw.upgrade() { popup::finish_seek(&p, position); } }
+    });
 
     ui.on_update_firmware(|| {
         let ui = app().ui.unwrap();

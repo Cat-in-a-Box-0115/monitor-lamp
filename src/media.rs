@@ -542,6 +542,10 @@ fn dispatch_command(command: MediaCommand) {
     }
     let mut target = None;
     if let MediaCommand::Seek(position_ms, _) = command {
+        if s.GetPlaybackInfo().and_then(|info| info.Controls())
+            .and_then(|controls| controls.IsPlaybackPositionEnabled()) != Ok(true) {
+            return;
+        }
         let Ok(t) = s.GetTimelineProperties() else { return };
         let (Ok(start), Ok(end)) = (t.StartTime(), t.EndTime()) else { return };
         let span = end.Duration.saturating_sub(start.Duration);
@@ -563,7 +567,7 @@ fn dispatch_command(command: MediaCommand) {
     drop(selected);
     if matches!(command, MediaCommand::Seek(_, _)) {
         if !matches!(operation.and_then(|op| op.get()), Ok(true)) {
-            crate::winutil::log("media: selected player rejected knob seek");
+            crate::winutil::log("media: selected player rejected seek");
         }
     } else {
         let _ = operation.and_then(|op| op.get());

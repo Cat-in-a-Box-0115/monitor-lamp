@@ -4,6 +4,7 @@
 use crate::{app, AppWindow, Popup};
 use slint::{ComponentHandle, PhysicalPosition, Timer, TimerMode};
 use detent::popup_position::WorkArea;
+use detent::popup_seek::{Scrubber, Timeline};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, POINT};
@@ -15,6 +16,7 @@ thread_local! {
     static HWND_CACHE: Cell<Option<HWND>> = const { Cell::new(None) };
     static HIDDEN_AT: Cell<Option<Instant>> = const { Cell::new(None) };
     static AWAY_TICKS: Cell<u32> = const { Cell::new(0) };
+    static SEEK: std::cell::RefCell<Scrubber> = std::cell::RefCell::new(Scrubber::default());
 }
 
 fn hwnd() -> Option<HWND> {
@@ -70,7 +72,39 @@ pub fn mirror(p: &Popup, ui: &AppWindow) {
     }
 }
 
+pub fn set_seek_timeline(p: &Popup, timeline: Option<Timeline>) {
+    let visible = SEEK.with(|seek| {
+        let mut seek = seek.borrow_mut();
+        seek.update(timeline);
+        seek.visible()
+    });
+    refresh_seek(p);
+    p.set_can_seek(visible);
+}
+
+fn refresh_seek(p: &Popup) {
+    if let Some((duration, position)) = SEEK.with(|seek| seek.borrow().display(Instant::now())) {
+        p.set_seek_duration(duration as f32);
+        p.set_seek_position(position as f32);
+    }
+}
+
+pub fn start_seek() { SEEK.with(|seek| seek.borrow_mut().start()); }
+
+pub fn cancel_seek(p: &Popup) {
+    SEEK.with(|seek| seek.borrow_mut().cancel());
+    refresh_seek(p);
+}
+
+pub fn finish_seek(p: &Popup, position: f32) {
+    if let Some((position, track)) = SEEK.with(|seek| seek.borrow_mut().release(position.round() as u32)) {
+        crate::media::seek(position, track);
+    }
+    refresh_seek(p);
+}
+
 pub fn hide(p: &Popup) {
+    cancel_seek(p);
     let _ = p.hide();
     HIDDEN_AT.with(|h| h.set(Some(Instant::now())));
     TIMER.with(|t| t.stop());
@@ -87,6 +121,7 @@ pub fn toggle(p: &Popup, ui: &AppWindow, click: (i32, i32)) {
         return;
     }
     mirror(p, ui);
+    refresh_seek(p);
     // The window may have been hidden for hours: read the lamp now, and every few seconds while open
     crate::refresh_shown_state();
     let area = work_area(click);
@@ -112,6 +147,7 @@ pub fn toggle(p: &Popup, ui: &AppWindow, click: (i32, i32)) {
                 crate::refresh_shown_state();
             }
             mirror(&p, &ui);
+            refresh_seek(&p);
             // Slint updates the scale after crossing monitors, and the layout can
             // grow or shrink when media or monitor brightness appears or disappears.
             if let Some(area) = area {

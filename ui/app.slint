@@ -342,6 +342,9 @@ export component Popup inherits Window {
     in property <string> artist;
     in property <image> art;
     in property <bool> has-art;
+    in property <bool> can-seek;
+    in property <float> seek-duration: 1;
+    in-out property <float> seek-position;
     in property <string> knob-text: "no knob";
     in property <string> mic-endpoint;
     in property <bool> mic-muted;
@@ -357,11 +360,21 @@ export component Popup inherits Window {
     callback bright-moved(float);
     callback temp-moved(float);
     callback media(int); // 0 previous, 1 play/pause, 2 next
+    callback seek-start();
+    callback seek-done(float);
+    callback seek-cancel();
     callback open-window();
     callback mic-toggle(string);
     callback dismiss();
 
     public function focus-first() { lamp-controls.focus(); }
+
+    function seek-time() -> string {
+        let seconds = floor(root.seek-position / 1000);
+        let minutes = floor(seconds / 60);
+        let remainder = seconds - 60 * minutes;
+        return minutes + ":" + (remainder < 10 ? "0" : "") + remainder;
+    }
 
     FocusScope {
         focus-on-tab-navigation: false;
@@ -481,6 +494,16 @@ export component Popup inherits Window {
                         }
                         Word { keyboard: true; text: "▶|"; font-size: 11px; clicked => { root.media(2); } }
                     }
+                }
+                if root.can-seek: Fader {
+                    keyboard: true;
+                    maximum: root.seek-duration;
+                    step: max(1, min(1000, root.seek-duration / 100));
+                    value <=> root.seek-position;
+                    text: root.seek-time();
+                    started => { root.seek-start(); }
+                    released(position) => { root.seek-done(position); }
+                    canceled => { root.seek-cancel(); }
                 }
             }
 

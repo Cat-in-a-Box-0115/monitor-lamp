@@ -92,4 +92,21 @@ fn popup_focus_routes_keys_to_actions_and_faders() {
     press(Key::Space);
     assert_eq!(toggled.borrow().first().map(|id| id.as_str()), Some("desk mic"));
     assert!(!popup.get_mic_muted()); // Only readback updates the displayed mute state.
+
+    let seek = Rc::new(RefCell::new(Vec::new()));
+    popup.on_seek_start({
+        let seek = seek.clone();
+        move || seek.borrow_mut().push(0.0)
+    });
+    popup.on_seek_done({
+        let seek = seek.clone();
+        move |position| seek.borrow_mut().push(position)
+    });
+    popup.set_seek_duration(200_000.0);
+    popup.set_seek_position(6000.0);
+    popup.set_can_seek(true);
+    popup.invoke_focus_first();
+    for _ in 0..9 { press(Key::Tab); }
+    press(Key::RightArrow);
+    assert_eq!(*seek.borrow(), [0.0, 7000.0]);
 }
