@@ -57,9 +57,10 @@ struct Companion {
     snap: Arc<Mutex<Snapshot>>,
     tx: Sender<Out>,
     playing: Mutex<Playing>,
+    melodia: Mutex<lyrics::MelodiaIndex>,
     lyrics_wake: SyncSender<()>,
     connection: Arc<Mutex<Connection>>,
-    audio: Sender<Cmd>,
+    audio: audio::Commands,
     display: Sender<u8>,
     focus: Mutex<Focus>,
 }
@@ -126,7 +127,10 @@ fn fetch_lyrics(generation: u64, key: TrackKey, local_only: bool, log_lookup: bo
         let dir = detent::settings::dir().join("lyrics");
         let cached = std::env::var_os("LOCALAPPDATA")
             .ok_or_else(|| "LOCALAPPDATA is unavailable".to_string())
-            .and_then(|p| lyrics::melodia_cached(&std::path::PathBuf::from(p).join("Melodia/cache/lyrics/amll"), &key));
+            .and_then(|p| {
+                let cache = std::path::PathBuf::from(p).join("Melodia/cache/lyrics/amll");
+                c().melodia.lock().unwrap().lookup(&cache, &key)
+            });
         if log_lookup {
             let enabled = crate::settings().lyric_translations;
             let (result, translated) = match &cached {
@@ -374,11 +378,11 @@ fn from_knob(m: Msg, rest: &(dyn Fn(Msg) + Send)) {
     let Some(co) = C.get() else { return rest(m) };
     match m {
         Msg::SetAppVolume { id, vol, muted } => {
-            let _ = co.audio.send(Cmd::App { id, vol, muted });
+            co.audio.send(Cmd::App { id, vol, muted });
         }
         Msg::SetMic { muted } => {
             log(&format!("knob: mic {}", if muted { "muted" } else { "on" }));
-            let _ = co.audio.send(Cmd::Mic(muted));
+            co.audio.send(Cmd::Mic(muted));
         }
         Msg::SetMonitor { bright } => {
             let _ = co.display.send(bright.min(100));
@@ -457,6 +461,7 @@ pub fn start(
         tx,
         lyrics_wake,
         playing: Mutex::new(Playing { media: None, lyrics: Tracker::default() }),
+        melodia: Mutex::new(lyrics::MelodiaIndex::default()),
         connection,
         audio,
         display,
