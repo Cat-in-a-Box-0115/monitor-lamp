@@ -1,11 +1,14 @@
 // Now playing from Windows' media controls (SMTC): Melodia, browsers (YouTube), Spotify and anything else that
 // publishes a media session. Event-driven, with a 1 s resync while playing.
 
+use detent::media_watch::{rescan_delay, Subscriptions, INITIAL_ART_WAIT};
+use detent::wake::Wake;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionMediaProperties as Properties,
@@ -271,17 +274,53 @@ fn read_basic(s: &Session, prefs: &detent::settings::Settings,
         .then_some(Reading { playing, title, artist, source, pos_ms, dur_ms, can_seek, props })
 }
 
-/// Wake the watcher and indicate if the player may have published new art.
-fn wake<A>(tx: mpsc::Sender<bool>, properties_changed: bool) -> impl FnMut(&Option<Session>, &Option<A>) -> windows::core::Result<()> + Send + 'static {
+#[derive(Default)]
+struct MediaEvents {
+    wake: Wake,
+    properties_changed: AtomicBool,
+}
+
+impl MediaEvents {
+    fn signal(&self, properties_changed: bool) {
+        if properties_changed {
+            self.properties_changed.store(true, Ordering::Release);
+        }
+        self.wake.signal();
+    }
+}
+
+static EVENTS: OnceLock<Arc<MediaEvents>> = OnceLock::new();
+
+pub fn refresh() {
+    if let Some(events) = EVENTS.get() {
+        events.signal(false);
+    }
+}
+
+fn session_wake<A>(
+    events: Arc<MediaEvents>, properties_changed: bool,
+) -> impl FnMut(&Option<Session>, &Option<A>) -> windows::core::Result<()> + Send + 'static {
     move |_, _| {
-        let _ = tx.send(properties_changed);
+        events.signal(properties_changed);
         Ok(())
     }
+}
+
+fn subscribe(session: Session, events: &Arc<MediaEvents>) -> Subscriptions<Session, EventRegistrationToken> {
+    let a = session.MediaPropertiesChanged(&TypedEventHandler::new(session_wake(events.clone(), true)));
+    let b = session.PlaybackInfoChanged(&TypedEventHandler::new(session_wake(events.clone(), false)));
+    let c = session.TimelinePropertiesChanged(&TypedEventHandler::new(session_wake(events.clone(), false)));
+    let mut handlers = Subscriptions::new(session);
+    handlers.keep(a.ok(), |s, token| { let _ = s.RemoveMediaPropertiesChanged(token); });
+    handlers.keep(b.ok(), |s, token| { let _ = s.RemovePlaybackInfoChanged(token); });
+    handlers.keep(c.ok(), |s, token| { let _ = s.RemoveTimelinePropertiesChanged(token); });
+    handlers
 }
 
 /// Watches the current media session on its own thread; `on_change` gets every change (None = nothing playing).
 pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
     start_commands();
+    let events = EVENTS.get_or_init(|| Arc::new(MediaEvents::default())).clone();
     thread::spawn(move || {
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -295,29 +334,31 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                 }
             }
         };
-        let (tx, rx) = mpsc::channel::<bool>();
-        let t = tx.clone();
-        let _ = mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = t.send(false);
+        let event = events.clone();
+        let current = mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+            event.signal(false);
             Ok(())
         }));
-        let t = tx.clone();
-        let _ = mgr.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = t.send(false);
+        let event = events.clone();
+        let list = mgr.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+            event.signal(false);
             Ok(())
         }));
+        let mut manager_handlers = Subscriptions::new(mgr.clone());
+        manager_handlers.keep(current.ok(), |m, token| { let _ = m.RemoveCurrentSessionChanged(token); });
+        manager_handlers.keep(list.ok(), |m, token| { let _ = m.RemoveSessionsChanged(token); });
 
-        let mut session: Option<Session> = None;
-        let mut tokens = None;
+        let mut session: Option<Subscriptions<Session, EventRegistrationToken>> = None;
         let mut last: Option<Media> = None;
         let mut delivered: Option<Media> = None;
         let mut sent_none = false;
         let mut track_id = 0u32;
-        let mut properties_changed = false;
         let mut retry_art_at = None;
+        let mut art_pending_until = None;
         let mut thumbnail = ThumbnailCache::default();
         let mut opaque_sources = std::collections::HashMap::new();
         loop {
+            let properties_changed = events.properties_changed.swap(false, Ordering::AcqRel);
             let prefs = crate::settings();
             let current = mgr.GetCurrentSession().ok();
             let mut chosen = current.clone().and_then(|s| read_basic(&s, &prefs, &mut opaque_sources).map(|basic| (s, basic)));
@@ -336,27 +377,16 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                 }
             }
             let (cur, basic) = chosen.map_or((None, None), |(s, b)| (Some(s), Some(b)));
-            let source_changed = cur != session;
+            let source_changed = cur.as_ref() != session.as_ref().map(Subscriptions::source);
             if source_changed {
-                if let (Some(s), Some((a, b, c))) = (&session, tokens.take()) {
-                    let _ = s.RemoveMediaPropertiesChanged(a);
-                    let _ = s.RemovePlaybackInfoChanged(b);
-                    let _ = s.RemoveTimelinePropertiesChanged(c);
-                }
-                if let Some(s) = &cur {
-                    let a = s.MediaPropertiesChanged(&TypedEventHandler::new(wake(tx.clone(), true)));
-                    let b = s.PlaybackInfoChanged(&TypedEventHandler::new(wake(tx.clone(), false)));
-                    let c = s.TimelinePropertiesChanged(&TypedEventHandler::new(wake(tx.clone(), false)));
-                    if let (Ok(a), Ok(b), Ok(c)) = (a, b, c) {
-                        tokens = Some((a, b, c));
-                    }
-                }
-                session = cur;
+                drop(session.take());
+                session = cur.map(|s| subscribe(s, &events));
             }
 
             match basic {
                 None => {
                     retry_art_at = None;
+                    art_pending_until = None;
                     if !sent_none {
                         *SELECTED.lock().unwrap() = None;
                         last = None;
@@ -372,9 +402,10 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     });
                     if !same_track {
                         retry_art_at = None;
+                        art_pending_until = Some(Instant::now() + INITIAL_ART_WAIT);
                         track_id = track_id.wrapping_add(1).max(1);
-                        *SELECTED.lock().unwrap() = session.clone().map(|session| SelectedTrack {
-                            session, id: track_id, title: title.clone(), artist: artist.clone(), duration_ms: dur_ms,
+                        *SELECTED.lock().unwrap() = session.as_ref().map(|handlers| SelectedTrack {
+                            session: handlers.source().clone(), id: track_id, title: title.clone(), artist: artist.clone(), duration_ms: dur_ms,
                         });
                     } else if dur_ms != 0 {
                         if let Some(track) = SELECTED.lock().unwrap().as_mut() {
@@ -383,12 +414,18 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     }
                     // A player can replace a placeholder thumbnail without changing tracks.
                     let cached_art = last.as_ref().filter(|l| same_track && l.art_id != 0);
+                    if properties_changed && cached_art.is_none() {
+                        art_pending_until = Some(Instant::now() + INITIAL_ART_WAIT);
+                    }
                     let retry_due = retry_art_at.is_some_and(|at| Instant::now() >= at);
                     let new_art = if properties_changed || retry_due || cached_art.is_none() {
                         read_thumbnail(&props).and_then(|bytes| thumbnail.read(&bytes))
                     } else {
                         None
                     };
+                    if new_art.is_some() {
+                        art_pending_until = None;
+                    }
                     if new_art.is_some() || retry_due {
                         retry_art_at = None;
                     } else if properties_changed && cached_art.is_some() {
@@ -434,10 +471,8 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                 }
             }
 
-            // Wait for an event; while playing, re-check every second (covers that arrive late, seeks
-            // some players don't announce)
-            properties_changed = rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false);
-            for event in rx.try_iter() { properties_changed |= event; }
+            let playing = last.as_ref().is_some_and(|m| m.playing);
+            events.wake.wait(rescan_delay(Instant::now(), playing, art_pending_until, retry_art_at));
         }
     });
 }
@@ -526,6 +561,7 @@ fn dispatch_command(command: MediaCommand) {
     } else {
         let _ = operation.and_then(|op| op.get());
     }
+    refresh();
 }
 
 #[cfg(test)]

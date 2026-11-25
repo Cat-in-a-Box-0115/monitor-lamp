@@ -817,6 +817,7 @@ fn apply_loaded_settings(ui: &AppWindow) {
         winutil::set_autostart(st.open_at_login);
     }
     companion::set_knob_accent(st.knob_accent());
+    media::refresh();
     publish_rules(ui, st.app_modes);
     show_settings(ui);
     show_status(ui);
@@ -1216,6 +1217,9 @@ fn wire_callbacks(ui: &AppWindow) {
         });
         if key == "openAtLogin" && is_installed() {
             winutil::set_autostart(v);
+        }
+        if key == "showBrowserMedia" {
+            media::refresh();
         }
         if key == "circadian.dim" {
             *app().circ_last.lock().unwrap() = (None, None);
