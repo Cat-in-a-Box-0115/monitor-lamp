@@ -19,6 +19,7 @@ pub mod media_watch;
 pub mod popup_position;
 pub mod knob_session;
 pub mod knob_transport;
+pub mod microphone;
 
 #[cfg(test)]
 mod popup_keyboard_tests;

@@ -501,6 +501,16 @@ fn show_monitor(b: Option<u8>) {
     });
 }
 
+fn show_mic(state: Option<detent::microphone::MicState>) {
+    ui_do(move |_| {
+        if let Some(p) = app().popup.upgrade() {
+            let (endpoint, muted) = state.map_or_else(|| (String::new(), false), |mic| (mic.endpoint, mic.muted));
+            p.set_mic_endpoint(endpoint.into());
+            p.set_mic_muted(muted);
+        }
+    });
+}
+
 /// "update firmware": pick the knob's app .bin, check it, send it, and show how it goes
 fn update_firmware() {
     use std::io::Read as _;
@@ -1170,7 +1180,8 @@ fn main() {
     };
     hooks::start(on_hook);
     scheduler();
-    companion::start(|m| ui_do(move |ui| show_media(ui, m)), |up| ui_do(move |ui| show_knob(ui, up)), on_knob, show_monitor);
+    companion::start(|m| ui_do(move |ui| show_media(ui, m)), |up| ui_do(move |ui| show_knob(ui, up)),
+        on_knob, show_monitor, show_mic);
     log(&format!(
         "window and tray created{}; lamp {}",
         if tray.is_some() { "" } else { " (NO tray)" },

@@ -80,4 +80,16 @@ fn popup_focus_routes_keys_to_actions_and_faders() {
     press(Key::Return);
     press(Key::Escape);
     assert_eq!(*actions.borrow(), ["desk", "back", "auto", "open", "dismiss"]);
+
+    popup.set_mic_endpoint("desk mic".into());
+    let toggled = Rc::new(RefCell::new(Vec::new()));
+    popup.on_mic_toggle({
+        let toggled = toggled.clone();
+        move |endpoint| toggled.borrow_mut().push(endpoint)
+    });
+    popup.invoke_focus_first();
+    for _ in 0..9 { press(Key::Tab); }
+    press(Key::Space);
+    assert_eq!(toggled.borrow().first().map(|id| id.as_str()), Some("desk mic"));
+    assert!(!popup.get_mic_muted()); // Only readback updates the displayed mute state.
 }

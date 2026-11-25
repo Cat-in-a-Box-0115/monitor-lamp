@@ -10,6 +10,7 @@ use crate::winutil::log;
 use detent::apps::{self, AppRule};
 use detent::link::{nothing_playing, Snapshot};
 use detent::lyrics::{self, Found, TrackKey, Tracker};
+use detent::microphone::{MicCommand, MicState};
 use detent::protocol::{
     Msg, DIAL_AUTO, DIAL_BRUSH_UNDO, DIAL_SCROLL, DIAL_SURFACE, DIAL_VOLUME, DIAL_ZOOM,
     MAX_APP, MODE_BRUSH_UNDO, MODE_SCROLL, MODE_SURFACE_DIAL, MODE_VOLUME, MODE_ZOOM,
@@ -397,7 +398,7 @@ fn from_knob(m: Msg, rest: &(dyn Fn(Msg) + Send)) {
         }
         Msg::SetMic { muted } => {
             log(&format!("knob: mic {}", if muted { "muted" } else { "on" }));
-            co.audio.send(Cmd::Mic(muted));
+            co.audio.send(Cmd::Mic(MicCommand::Set(muted)));
         }
         Msg::SetMonitor { bright } => {
             let _ = co.display.send(bright.min(100));
@@ -425,6 +426,7 @@ pub fn start(
     on_conn: impl Fn(Option<Transport>) + Send + 'static,
     on_knob: impl Fn(Msg) + Send + 'static,
     show_monitor: impl Fn(Option<u8>) + Send + 'static,
+    show_mic: impl Fn(Option<MicState>) + Send + 'static,
 ) {
     let snap = Arc::new(Mutex::new(Snapshot { time: Some(time_msg()), ui_accent: crate::settings().knob_accent(), ..Default::default() }));
     let connection = Arc::new(Mutex::new(Connection::default()));
@@ -480,7 +482,7 @@ pub fn start(
             snap.lock().unwrap().volume = Some(m.clone());
             let _ = tx.send(Out::Msg(m));
         }
-    });
+    }, show_mic);
     let display = crate::display::start({
         let (snap, tx) = (snap.clone(), tx.clone());
         move |b| {
@@ -534,6 +536,12 @@ pub fn set_rules(rules: Vec<AppRule>) {
 pub fn set_monitor(pct: u8) {
     if let Some(co) = C.get() {
         let _ = co.display.send(pct.min(100));
+    }
+}
+
+pub fn toggle_mic(endpoint: String) {
+    if let Some(co) = C.get() {
+        co.audio.send(Cmd::Mic(MicCommand::Toggle { endpoint }));
     }
 }
 
