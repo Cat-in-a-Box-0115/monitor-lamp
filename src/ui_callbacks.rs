@@ -7,11 +7,51 @@ use crate::{
     KnobColour, Popup, SMOOTH_LABELS,
 };
 use detent::apps::TURN_MODES;
+use detent::protocol::Msg;
+use detent::setup::{SetupKind, SetupResult};
 use serde_json::json;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
+
+fn send_setup(ui: &AppWindow, msg: Msg, kind: SetupKind, summary: String) -> Result<(), &'static str> {
+    if ui.get_fw_busy() { return Err("Wait for the firmware update to finish."); }
+    if ui.get_setup_busy() { return Err("Wait for the current setup to finish."); }
+    if !companion::send_setup(msg, move |result| ui_do(move |ui| {
+        ui.set_setup_busy(false);
+        let text = match (kind, result) {
+            (SetupKind::Wifi, SetupResult::Saved) => "Wi-Fi settings saved. Check the knob for its network connection.",
+            (SetupKind::Weather, SetupResult::Saved) => "Weather location saved.",
+            (_, SetupResult::Failed) => "The knob could not save these settings. Try again.",
+            (_, SetupResult::TimedOut) => "The knob did not confirm the save. Try again when USB reconnects.",
+            (_, SetupResult::Disconnected) => "USB disconnected before the save was confirmed. Reconnect and try again.",
+            (_, SetupResult::Busy) => "The knob is busy. Try again.",
+        };
+        let saved = result == SetupResult::Saved;
+        match kind {
+            SetupKind::Wifi => {
+                ui.set_provision_result(text.into());
+                ui.set_wifi_retry(!saved);
+                if saved { ui.set_wifi_summary(summary.into()); }
+            }
+            SetupKind::Weather => {
+                ui.set_weather_result(text.into());
+                ui.set_weather_retry(!saved);
+                if saved { ui.set_weather_summary(summary.into()); }
+            }
+        }
+    })) {
+        return Err("Connect the knob over USB first.");
+    }
+    ui.set_setup_busy(true);
+    let waiting = "Waiting for the knob to confirm the save…".into();
+    match kind {
+        SetupKind::Wifi => ui.set_provision_result(waiting),
+        SetupKind::Weather => ui.set_weather_result(waiting),
+    }
+    Ok(())
+}
 
 pub(super) fn wire_callbacks(ui: &AppWindow) {
     let w = ui.as_weak();
@@ -352,7 +392,7 @@ pub(super) fn wire_popup(p: &Popup, ui: &AppWindow) {
 
     ui.on_update_firmware(|| {
         let ui = app().ui.unwrap();
-        if ui.get_knob_wired() && !ui.get_fw_busy() {
+        if ui.get_knob_wired() && !ui.get_fw_busy() && !ui.get_setup_busy() {
             ui.set_fw_busy(true);
             thread::spawn(update_firmware);
         }
@@ -361,36 +401,25 @@ pub(super) fn wire_popup(p: &Popup, ui: &AppWindow) {
     ui.on_provision(|ssid, pass| {
         let ui = app().ui.unwrap();
         let st = settings();
-        let msg = if ui.get_fw_busy() {
-            "Wait for the firmware update to finish."
-        } else {
-            match detent::setup::provision(ssid.to_string(), pass.to_string(), &st.ip, &st.token) {
-                Err(message) => message,
-                Ok(details) => {
-                    if companion::provision(details) {
-                        ui.set_wifi_summary(format!("{ssid} · Join requested").into());
-                        ui.set_provision_result("Setup sent. Check the knob for its Wi-Fi connection.".into());
-                        return true;
-                    }
-                    "Connect the knob over USB first."
-                }
+        match detent::setup::provision(ssid.to_string(), pass.to_string(), &st.ip, &st.token)
+            .and_then(|msg| send_setup(&ui, msg, SetupKind::Wifi, ssid.to_string())) {
+            Ok(()) => true,
+            Err(message) => {
+                ui.set_provision_result(message.into());
+                false
             }
-        };
-        ui.set_provision_result(msg.into());
-        false
+        }
     });
     ui.on_weather_location(|lat, lon| {
         let ui = app().ui.unwrap();
         let coordinates = lat.trim().parse::<f64>().ok().zip(lon.trim().parse::<f64>().ok());
         let msg = match coordinates {
-            _ if ui.get_fw_busy() => "Wait for the firmware update to finish.",
             Some((lat, lon)) if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) => {
-                if companion::set_weather_location(lat, lon) {
-                    ui.set_weather_summary(format!("{lat:.6}, {lon:.6} · Last sent").into());
-                    ui.set_weather_result("Waiting for the knob to save the location…".into());
-                    return true;
+                let msg = Msg::WeatherLocation { lat: format!("{lat:.6}"), lon: format!("{lon:.6}") };
+                match send_setup(&ui, msg, SetupKind::Weather, format!("{lat:.6}, {lon:.6}")) {
+                    Ok(()) => return true,
+                    Err(message) => message,
                 }
-                "Connect the knob over USB first."
             }
             _ => "Enter latitude and longitude in decimal degrees.",
         };

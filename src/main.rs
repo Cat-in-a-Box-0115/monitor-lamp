@@ -372,15 +372,7 @@ fn on_knob(m: detent::protocol::Msg) {
                 }
             });
         }
-        Msg::Log(text) => {
-            log(&format!("knob says: {text}"));
-            match text.as_str() {
-                "Weather location saved" | "Weather location save failed" | "Invalid weather coordinates" => {
-                    ui_do(move |ui| ui.set_weather_result(text.into()));
-                }
-                _ => {}
-            }
-        }
+        Msg::Log(text) => log(&format!("knob says: {text}")),
         _ => {}
     }
 }

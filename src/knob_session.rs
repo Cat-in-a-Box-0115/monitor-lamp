@@ -2,6 +2,7 @@
 
 use crate::link::{Background, Cover, FwTimeouts, Session, Snapshot};
 use crate::protocol::{Msg, BLE_BACKGROUND_EDGE, COVER_CHUNK, MAX_VERSION, MEDIA_BACKGROUND_EDGE};
+use crate::setup::{SetupKind, SetupReply, SetupResult};
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Mutex;
@@ -19,10 +20,37 @@ pub trait Runtime {
 
 pub enum Out {
     Msg(Msg),
-    Wired { msg: Msg, generation: u64 },
+    Setup { msg: Msg, generation: u64, report: SetupReport },
     Media { now: Msg, source: Msg, clear_lyrics: bool, cover: Option<Cover>, background: Option<Background> },
     /// A new knob firmware image and its version; `report` follows the update
     Firmware { image: Vec<u8>, version: String, generation: u64, report: Report },
+}
+
+type SetupReport = Box<dyn FnOnce(SetupResult) + Send>;
+
+#[derive(Debug)]
+pub struct SetupTimedOut;
+
+impl std::fmt::Display for SetupTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("USB setup reply timed out")
+    }
+}
+
+impl std::error::Error for SetupTimedOut {}
+
+struct PendingSetup(SetupReply, Option<SetupReport>);
+
+impl PendingSetup {
+    fn finish(mut self, result: SetupResult) {
+        if let Some(report) = self.1.take() { report(result); }
+    }
+}
+
+impl Drop for PendingSetup {
+    fn drop(&mut self) {
+        if let Some(report) = self.1.take() { report(SetupResult::Disconnected); }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,8 +137,10 @@ pub fn expire_confirmation(runtime: &impl Runtime, pending: &mut Option<Confirma
 
 pub fn drain(rx: &Receiver<Out>) {
     while let Ok(o) = rx.try_recv() {
-        if let Out::Firmware { report, .. } = o {
-            report(FwEvent::Failed("the knob disconnected".into()));
+        match o {
+            Out::Firmware { report, .. } => report(FwEvent::Failed("the knob disconnected".into())),
+            Out::Setup { report, .. } => report(SetupResult::Disconnected),
+            _ => {}
         }
     }
 }
@@ -223,15 +253,35 @@ fn serve<T: Read + Write, W>(
 ) -> io::Result<Option<W>> {
     if transport == Transport::Usb { s.watch_usb_resume(); }
     let allow_art = transport == Transport::Usb || s.supports_ble_art();
+    let mut setup: Option<PendingSetup> = None;
     loop {
         expire_confirmation(runtime, pending);
         if let Some(wired) = promote() { return Ok(Some(wired)); }
+        if setup.as_ref().is_some_and(|p| p.0.expired(runtime.now())) {
+            setup.take().unwrap().finish(SetupResult::TimedOut);
+            // Firmware LOGs have no request ID. Reopen before allowing a retry.
+            return Err(io::Error::new(io::ErrorKind::TimedOut, SetupTimedOut));
+        }
         for m in s.poll()? {
+            if let Some(result) = setup.as_ref().and_then(|p| p.0.observe(&m)) {
+                setup.take().unwrap().finish(result);
+            }
             if transport.receives_live_message(&m) { on_msg(m); }
         }
         match runtime.receive(rx, transport, artwork.pending().is_some()) {
             Ok(Out::Msg(m)) if transport.sends_live_message(&m) => s.send(&m)?,
-            Ok(Out::Wired { msg, generation: target }) if transport == Transport::Usb && target == generation => s.send(&msg)?,
+            Ok(Out::Setup { msg, generation: target, report }) => {
+                let Some(kind) = SetupKind::of(&msg).filter(|_| transport == Transport::Usb && target == generation) else {
+                    report(SetupResult::Disconnected);
+                    continue;
+                };
+                if setup.is_some() {
+                    report(SetupResult::Busy);
+                    continue;
+                }
+                setup = Some(PendingSetup(SetupReply::new(kind, runtime.now()), Some(report)));
+                s.send(&msg)?;
+            }
             Ok(Out::Media { now, source, clear_lyrics, cover, background }) => {
                 s.send(&now)?;
                 s.send(&source)?;
@@ -242,6 +292,10 @@ fn serve<T: Read + Write, W>(
                 }
             }
             Ok(Out::Firmware { image, version, generation: requested, report }) => {
+                if setup.is_some() {
+                    report(FwEvent::Failed("wait for the USB setup to finish".into()));
+                    continue;
+                }
                 if transport != Transport::Usb {
                     report(FwEvent::Failed("connect the knob over USB to update its firmware".into()));
                     continue;
@@ -412,6 +466,40 @@ mod tests {
     }
 
     #[test]
+    fn usb_setup_reports_stale_timeout_and_disconnect_once() {
+        for (target, timeout, expected) in [
+            (1, false, SetupResult::Disconnected),
+            (2, false, SetupResult::Disconnected),
+            (2, true, SetupResult::TimedOut),
+        ] {
+            let runtime = TestRuntime::new();
+            let bytes = Arc::new(Mutex::new(Vec::new()));
+            let mut session = Session::new(MemoryIo(bytes.clone())).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let tx = RefCell::new(Some(tx));
+            let (reported, result) = mpsc::channel();
+            let msg = Msg::WeatherLocation { lat: "1".into(), lon: "2".into() };
+            tx.borrow().as_ref().unwrap().send(Out::Setup {
+                msg: msg.clone(), generation: target, report: Box::new(move |r| reported.send(r).unwrap()),
+            }).unwrap();
+            let mut iteration = 0;
+            let exit = serve::<_, ()>(&runtime, &mut session, &rx, &|_| {}, "test", 2,
+                Transport::Usb, &|_, _| {}, &mut None, &mut || {
+                    iteration += 1;
+                    if iteration == 2 {
+                        if timeout { runtime.advance(Duration::from_secs(5)); }
+                        tx.borrow_mut().take();
+                    }
+                    None
+                }, Artwork::default());
+            assert_eq!(exit.is_err(), timeout);
+            assert_eq!(result.try_iter().collect::<Vec<_>>(), [expected]);
+            let sent = crate::protocol::Decoder::new().push(&bytes.lock().unwrap());
+            assert_eq!(sent.contains(&msg), target == 2);
+        }
+    }
+
+    #[test]
     fn transfer_completion_waits_for_a_different_matching_boot_version() {
         let mut pending = confirmation("255dddd", "new-build");
         assert!(matches!(pending.expire(), FwEvent::Unconfirmed(_)));
@@ -519,8 +607,9 @@ mod tests {
                     let sender = tx.as_ref().unwrap();
                     if transport == Transport::Bluetooth {
                         sender.send(Out::Msg(Msg::Time { unix: 5, tz_min: 0 })).unwrap();
-                        sender.send(Out::Wired {
+                        sender.send(Out::Setup {
                             msg: Msg::WeatherLocation { lat: "1".into(), lon: "2".into() }, generation: 1,
+                            report: Box::new(|result| assert_eq!(result, SetupResult::Disconnected)),
                         }).unwrap();
                     }
                     sender.send(Out::Msg(volume.clone())).unwrap();

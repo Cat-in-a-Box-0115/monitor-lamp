@@ -1,7 +1,7 @@
 // Keeps one verified knob session over USB serial or opt-in Bluetooth.
 // Message rules are in docs/knob-protocol.md; the session logic is in detent::link (tested on any OS).
 
-use detent::knob_session::{drain, expire_confirmation, run_connection, Confirmation, Runtime, Verified};
+use detent::knob_session::{drain, expire_confirmation, run_connection, Confirmation, Runtime, SetupTimedOut, Verified};
 pub use detent::knob_session::{FwEvent, Out, Transport};
 use detent::knob_transport::{retry_delay, AfterUsb, Arbiter, Attempt, RECONNECT_INTERVAL};
 #[cfg(not(feature = "experimental-ble"))]
@@ -238,7 +238,7 @@ pub fn start(
                     let result = run_connection(&runtime, link, Transport::Usb, &snap, &rx, &on_msg, &on_conn,
                                                 &mut generation, &mut pending, &mut || None::<Wired>);
                     let resumed = result.as_ref().is_err_and(|error| {
-                        error.get_ref().is_some_and(|inner| inner.is::<UsbResumed>())
+                        error.get_ref().is_some_and(|inner| inner.is::<UsbResumed>() || inner.is::<SetupTimedOut>())
                     });
                     if let Err(e) = result {
                         crate::winutil::log(&format!("knob: {}: {e}", endpoint.name));

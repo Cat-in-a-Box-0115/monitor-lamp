@@ -571,6 +571,9 @@ export component AppWindow inherits Window {
     in property <string> weather-result;
     in property <string> fw-result;
     in property <bool> fw-busy;
+    in property <bool> setup-busy;
+    in property <bool> wifi-retry;
+    in property <bool> weather-retry;
     in property <string> wifi-summary: "Network unavailable";
     in property <string> weather-summary: "Location unavailable";
 
@@ -880,6 +883,9 @@ export component AppWindow inherits Window {
                         knob-text: root.knob-text;
                         knob-wired: root.knob-wired;
                         fw-busy: root.fw-busy;
+                        setup-busy: root.setup-busy;
+                        wifi-retry: root.wifi-retry;
+                        weather-retry: root.weather-retry;
                         fw-result: root.fw-result;
                         knob-colours: root.knob-colours;
                         prefs: root.prefs;

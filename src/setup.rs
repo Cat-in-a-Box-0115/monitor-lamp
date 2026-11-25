@@ -1,5 +1,46 @@
 use crate::protocol::{Msg, MAX_PASS, MAX_SSID, MAX_TOKEN};
 use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupKind { Wifi, Weather }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupResult { Saved, Failed, TimedOut, Disconnected, Busy }
+
+pub struct SetupReply {
+    kind: SetupKind,
+    deadline: Instant,
+}
+
+impl SetupKind {
+    pub fn of(message: &Msg) -> Option<Self> {
+        match message {
+            Msg::Provision { .. } => Some(Self::Wifi),
+            Msg::WeatherLocation { .. } => Some(Self::Weather),
+            _ => None,
+        }
+    }
+}
+
+impl SetupReply {
+    pub fn new(kind: SetupKind, now: Instant) -> Self {
+        Self { kind, deadline: now + Duration::from_secs(5) }
+    }
+
+    pub fn expired(&self, now: Instant) -> bool { now >= self.deadline }
+
+    pub fn observe(&self, message: &Msg) -> Option<SetupResult> {
+        let Msg::Log(text) = message else { return None };
+        match (self.kind, text.as_str()) {
+            (SetupKind::Wifi, "Provisioning saved") |
+            (SetupKind::Weather, "Weather location saved") => Some(SetupResult::Saved),
+            (SetupKind::Wifi, "Provisioning failed" | "Provisioning contains an invalid NUL") |
+            (SetupKind::Weather, "Weather location save failed" | "Invalid weather coordinates") => Some(SetupResult::Failed),
+            _ => None,
+        }
+    }
+}
 
 pub fn lamp_credentials(ip: &str, token: &str) -> Result<(String, String), &'static str> {
     let ip: Ipv4Addr = ip.trim().parse().map_err(|_| "Enter a valid IPv4 address.")?;
@@ -38,6 +79,22 @@ mod tests {
 
     const IP: &str = "192.168.1.5";
     const TOKEN: &str = "0123456789ABCDEF0123456789ABCDEF";
+
+    #[test]
+    fn setup_matches_only_the_operation_and_expires_at_its_deadline() {
+        let now = Instant::now();
+        let wifi = SetupReply::new(SetupKind::Wifi, now);
+        let weather = SetupReply::new(SetupKind::Weather, now);
+        let log = |s: &str| Msg::Log(s.into());
+        assert_eq!(wifi.observe(&log("Weather location saved")), None);
+        assert_eq!(weather.observe(&log("Provisioning saved")), None);
+        assert_eq!(wifi.observe(&log("Provisioning saved")), Some(SetupResult::Saved));
+        assert_eq!(wifi.observe(&log("Provisioning failed")), Some(SetupResult::Failed));
+        assert_eq!(weather.observe(&log("Weather location saved")), Some(SetupResult::Saved));
+        assert_eq!(weather.observe(&log("Invalid weather coordinates")), Some(SetupResult::Failed));
+        assert!(!weather.expired(now + Duration::from_millis(4999)));
+        assert!(weather.expired(now + Duration::from_secs(5)));
+    }
 
     #[test]
     fn validates_lamp_ipv4_and_hex_token() {

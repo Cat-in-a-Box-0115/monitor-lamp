@@ -5,6 +5,9 @@ export component KnobSettings inherits VerticalLayout {
     in property <string> knob-text;
     in property <bool> knob-wired;
     in property <bool> fw-busy;
+    in property <bool> setup-busy;
+    in property <bool> wifi-retry;
+    in property <bool> weather-retry;
     in property <string> fw-result;
     in property <[KnobColour]> knob-colours;
     in property <Prefs> prefs;
@@ -37,7 +40,7 @@ export component KnobSettings inherits VerticalLayout {
             SettingsButton {
                 label: "Update firmware";
                 primary: true;
-                enabled: root.knob-wired && !root.fw-busy;
+                enabled: root.knob-wired && !root.fw-busy && !root.setup-busy;
                 activate => { root.update-firmware(); }
             }
         }
@@ -75,7 +78,8 @@ export component KnobSettings inherits VerticalLayout {
                 SettingsText { text: "Network"; }
                 Value { text: root.wifi-summary; }
                 if !wifi.editing: SettingsButton {
-                    label: "Set up";
+                    label: root.wifi-retry ? "Retry" : "Set up";
+                    enabled: !root.setup-busy;
                     activate => { wifi.editing = true; }
                 }
             }
@@ -95,7 +99,7 @@ export component KnobSettings inherits VerticalLayout {
                     }
                     SettingsButton {
                         label: "Save";
-                        enabled: root.knob-wired && !root.fw-busy;
+                        enabled: root.knob-wired && !root.fw-busy && !root.setup-busy;
                         activate => {
                             if (root.provision(ssid.text, password.text)) { wifi.editing = false; }
                         }
@@ -117,7 +121,8 @@ export component KnobSettings inherits VerticalLayout {
                 SettingsText { text: "Location"; }
                 Value { text: root.weather-summary; }
                 if !weather.editing: SettingsButton {
-                    label: "Change";
+                    label: root.weather-retry ? "Retry" : "Change";
+                    enabled: !root.setup-busy;
                     activate => { weather.editing = true; }
                 }
             }
@@ -137,7 +142,7 @@ export component KnobSettings inherits VerticalLayout {
                     }
                     SettingsButton {
                         label: "Save";
-                        enabled: root.knob-wired && !root.fw-busy;
+                        enabled: root.knob-wired && !root.fw-busy && !root.setup-busy;
                         activate => {
                             if (root.weather-location(latitude.text, longitude.text)) { weather.editing = false; }
                         }

@@ -13,6 +13,7 @@ start Detent with DETENT_KNOB_PORT=tcp:127.0.0.1:5577 and run
 
 Select the HELLO capabilities with --profile legacy (default), media, or modern.
 For example, python tools/fake_knob.py --profile modern tcp:5577.
+Use --setup-result failed or --setup-result timeout to exercise setup errors.
 
 Prints every message Detent sends, and sends LAMP_STATE with a new brightness every 5 s, the way the
 real knob reports a change it made to the lamp. It also answers a firmware update like the real knob
@@ -90,6 +91,7 @@ def describe(ty: int, p: bytes) -> str:
         v = ["-" if x == 255 else x for x in p[:5]]; return f"PC_STATS cpu {v[0]}% {v[1]}C  gpu {v[2]}% {v[3]}C  ram {v[4]}%  {strs(p[5:], 1)[0][0]}"
     if ty == 0x20: (ssid, _pw, ip, _tok), _ = strs(p, 4); return f"PROVISION ssid={ssid} lamp={ip} (password and token hidden)"
     if ty == 0x21: u, tz = struct.unpack("<Ih", p); return f"TIME {time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(u + tz * 60))}"
+    if ty == 0x22: return "WEATHER_LOCATION"
     if ty == 0x15: return "AUDIO_APPS " + (", ".join(f"{a['name']} {a['vol']}%{' muted' if a['muted'] else ''}" for a in apps_of(p)) or "(none)")
     if ty == 0x16: return "MIC " + {0: "on", 1: "muted"}.get(p[0], "none")
     if ty == 0x17: return "MONITOR " + ("no ddc" if p[0] == 255 else f"{p[0]}%")
@@ -146,6 +148,8 @@ def main():
     parser.add_argument("port", help="serial port (e.g. COM11) or tcp:PORT")
     parser.add_argument("--profile", choices=PROFILES, default="legacy",
                         help="HELLO capability profile (default: legacy)")
+    parser.add_argument("--setup-result", choices=("saved", "failed", "timeout"), default="saved",
+                        help="result for Wi-Fi and weather setup")
     args = parser.parse_args()
     caps = PROFILES[args.profile]
     if args.port.startswith("tcp:"):
@@ -166,6 +170,11 @@ def main():
                 d = cobs_decode(raw); ty, n = d[0], struct.unpack("<H", d[1:3])[0]
                 if n != len(d) - 3: print("bad length"); continue
                 p = d[3:]
+                if ty in (0x20, 0x22) and args.setup_result != "timeout":
+                    saved = args.setup_result == "saved"
+                    reply = ("Provisioning saved" if saved else "Provisioning failed") if ty == 0x20 else (
+                        "Weather location saved" if saved else "Weather location save failed")
+                    port.write(frame(0x31, s(reply)))
                 if ty == 0x15: apps = apps_of(p)
                 if ty == 0x16: mic = p[0] == 1
                 if ty == 0x17 and p[0] != 255: monitor = p[0]

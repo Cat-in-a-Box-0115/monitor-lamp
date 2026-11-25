@@ -514,25 +514,14 @@ pub fn update_target() -> Option<u64> {
     state.wired().then_some(state.generation)
 }
 
-/// Sends Wi-Fi and lamp details to the knob ("Set up knob"). The password isn't kept anywhere.
-pub fn provision(msg: Msg) -> bool {
+/// Sends setup details to the currently verified USB session.
+pub fn send_setup(msg: Msg, report: impl FnOnce(detent::setup::SetupResult) + Send + 'static) -> bool {
     let Some(co) = C.get() else { return false };
     let state = co.connection.lock().unwrap();
     if !state.wired() {
         return false;
     }
-    log("knob: sending set-up details");
-    co.tx.send(Out::Wired { msg, generation: state.generation }).is_ok()
-}
-
-pub fn set_weather_location(lat: f64, lon: f64) -> bool {
-    let Some(co) = C.get() else { return false };
-    let state = co.connection.lock().unwrap();
-    if !state.wired() {
-        return false;
-    }
-    co.tx.send(Out::Wired { msg: Msg::WeatherLocation { lat: format!("{lat:.6}"), lon: format!("{lon:.6}") },
-        generation: state.generation }).is_ok()
+    co.tx.send(Out::Setup { msg, generation: state.generation, report: Box::new(report) }).is_ok()
 }
 
 /// The per-app knob modes (from settings); the program in front is checked again
