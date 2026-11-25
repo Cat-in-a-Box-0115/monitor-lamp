@@ -1,12 +1,14 @@
 // Now playing from Windows' media controls (SMTC): Melodia, browsers (YouTube), Spotify and anything else that
 // publishes a media session. Event-driven, with a 1 s resync while playing.
 
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
+    GlobalSystemMediaTransportControlsSessionMediaProperties as Properties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
 use windows::Media::MediaPlaybackType;
@@ -33,7 +35,7 @@ pub struct Media {
     pub at: Instant,
     /// Changes whenever the track or its cover changes (0 = no cover)
     pub art_id: u32,
-    pub art_rgba: Option<Vec<u8>>,
+    pub art_rgba: Option<Arc<[u8]>>,
     pub art_rgb565: Option<std::sync::Arc<[u8]>>,
 }
 
@@ -137,7 +139,7 @@ fn fnv(h: u32, bytes: &[u8]) -> u32 {
 }
 
 /// The cover, center-cropped square: (RGBA at ART_POPUP, RGB565 LE at ART_KNOB)
-struct CoverArt { small: Vec<u8>, sharp: Vec<u8>, background: std::sync::Arc<[u8]>, accent: u32 }
+struct CoverArt { small: Arc<[u8]>, sharp: Arc<[u8]>, background: Arc<[u8]>, accent: u32 }
 
 fn rgb565(pixels: &image::RgbImage) -> Vec<u8> {
     let mut out = Vec::with_capacity(pixels.as_raw().len() / 3 * 2);
@@ -165,15 +167,39 @@ fn decode_art(bytes: &[u8]) -> Option<CoverArt> {
     let softened = image::imageops::blur(&low, 0.85);
     let mut background = image::imageops::resize(&softened, edge, edge, image::imageops::FilterType::Triangle);
     for p in background.as_mut() { *p = (u16::from(*p) * 35 / 100) as u8; }
-    Some(CoverArt { small, sharp: rgb565(&big), background: rgb565(&background).into(), accent })
+    Some(CoverArt { small: small.into(), sharp: rgb565(&big).into(), background: rgb565(&background).into(), accent })
 }
 
-fn read_thumbnail(props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Option<Vec<u8>> {
+#[derive(Default)]
+struct ThumbnailCache {
+    good: Option<(u64, CoverArt)>,
+    rejected: Option<u64>,
+}
+
+impl ThumbnailCache {
+    fn read(&mut self, bytes: &[u8]) -> Option<&CoverArt> {
+        let mut hasher = DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        let fingerprint = hasher.finish();
+        if self.rejected == Some(fingerprint) { return None; }
+        if self.good.as_ref().is_none_or(|(old, _)| *old != fingerprint) {
+            let Some(art) = decode_art(bytes) else {
+                self.rejected = Some(fingerprint);
+                return None;
+            };
+            self.good = Some((fingerprint, art));
+        }
+        self.good.as_ref().map(|(_, art)| art)
+    }
+}
+
+fn read_thumbnail(props: &Properties) -> Option<Vec<u8>> {
     let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.get().ok()?;
-    let size = stream.Size().ok()? as u32;
+    let size = stream.Size().ok()?;
     if size == 0 || size > 8 << 20 {
         return None;
     }
+    let size = size as u32;
     let reader = DataReader::CreateDataReader(&stream).ok()?;
     reader.LoadAsync(size).ok()?.get().ok()?;
     let mut buf = vec![0u8; size as usize];
@@ -187,10 +213,20 @@ fn now_ticks() -> i64 {
     (d.as_nanos() / 100) as i64 + 116_444_736_000_000_000
 }
 
-/// Everything except the cover, which is read separately.
+struct Reading {
+    playing: bool,
+    title: String,
+    artist: String,
+    source: String,
+    pos_ms: u32,
+    dur_ms: u32,
+    can_seek: bool,
+    props: Properties,
+}
+
 fn read_basic(s: &Session, prefs: &detent::settings::Settings,
               opaque_sources: &mut std::collections::HashMap<String, (SourceKind, String)>)
-    -> Option<(bool, String, String, String, u32, u32, bool)> {
+    -> Option<Reading> {
     let props = s.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
     let title = props.Title().map(|t| t.to_string()).unwrap_or_default();
     let artist = props.Artist().map(|t| t.to_string()).unwrap_or_default();
@@ -232,7 +268,7 @@ fn read_basic(s: &Session, prefs: &detent::settings::Settings,
         source_info(&id)
     };
     allow_media(kind, video, prefs)
-        .then_some((playing, title, artist, source, pos_ms, dur_ms, can_seek))
+        .then_some(Reading { playing, title, artist, source, pos_ms, dur_ms, can_seek, props })
 }
 
 /// Wake the watcher and indicate if the player may have published new art.
@@ -279,18 +315,19 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
         let mut track_id = 0u32;
         let mut properties_changed = false;
         let mut retry_art_at = None;
+        let mut thumbnail = ThumbnailCache::default();
         let mut opaque_sources = std::collections::HashMap::new();
         loop {
             let prefs = crate::settings();
             let current = mgr.GetCurrentSession().ok();
             let mut chosen = current.clone().and_then(|s| read_basic(&s, &prefs, &mut opaque_sources).map(|basic| (s, basic)));
-            if !chosen.as_ref().is_some_and(|(_, basic)| basic.0) {
+            if !chosen.as_ref().is_some_and(|(_, basic)| basic.playing) {
                 if let Ok(sessions) = mgr.GetSessions() {
                     for candidate in sessions {
                         if current.as_ref() == Some(&candidate) { continue; }
                         if let Some(basic) = read_basic(&candidate, &prefs, &mut opaque_sources) {
-                            if basic.0 || chosen.is_none() {
-                                let playing = basic.0;
+                            if basic.playing || chosen.is_none() {
+                                let playing = basic.playing;
                                 chosen = Some((candidate, basic));
                                 if playing { break; }
                             }
@@ -328,7 +365,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         on_change(None);
                     }
                 }
-                Some((playing, title, artist, source, pos_ms, dur_ms, can_seek)) => {
+                Some(Reading { playing, title, artist, source, pos_ms, dur_ms, can_seek, props }) => {
                     let same_track = !source_changed && last.as_ref().is_some_and(|l| {
                         l.title == title && l.artist == artist
                             && (l.dur_ms == 0 || dur_ms == 0 || l.dur_ms.abs_diff(dur_ms) <= 3_000)
@@ -347,11 +384,11 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     // A player can replace a placeholder thumbnail without changing tracks.
                     let cached_art = last.as_ref().filter(|l| same_track && l.art_id != 0);
                     let retry_due = retry_art_at.is_some_and(|at| Instant::now() >= at);
-                    let new_art = (properties_changed || retry_due || cached_art.is_none()).then(|| {
-                        let props = session.as_ref().and_then(|s| s.TryGetMediaPropertiesAsync().ok()?.get().ok());
-                        let thumb = props.as_ref().and_then(read_thumbnail)?;
-                        decode_art(&thumb)
-                    }).flatten();
+                    let new_art = if properties_changed || retry_due || cached_art.is_none() {
+                        read_thumbnail(&props).and_then(|bytes| thumbnail.read(&bytes))
+                    } else {
+                        None
+                    };
                     if new_art.is_some() || retry_due {
                         retry_art_at = None;
                     } else if properties_changed && cached_art.is_some() {
@@ -359,9 +396,15 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         // replacement stream has had time to become readable.
                         retry_art_at.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
                     }
-                    let (art_id, art_rgba, art_rgb565, background, accent) = if let Some(a) = new_art {
+                    let changed_art = new_art.filter(|a| {
+                        !cached_art.and_then(|m| m.art_rgb565.as_ref()).is_some_and(|old| Arc::ptr_eq(old, &a.sharp))
+                    });
+                    let (art_id, art_rgba, art_rgb565, background, accent) = if let Some(a) = changed_art {
                         let id = fnv(fnv(2_166_136_261, title.as_bytes()), artist.as_bytes());
-                        (fnv(id, &a.sharp).max(1), Some(a.small), Some(a.sharp.into()), Some(a.background), a.accent)
+                        let popup = last.as_ref().and_then(|m| m.art_rgba.as_ref())
+                            .filter(|old| old.as_ref() == a.small.as_ref())
+                            .cloned().unwrap_or_else(|| a.small.clone());
+                        (fnv(id, &a.sharp).max(1), Some(popup), Some(a.sharp.clone()), Some(a.background.clone()), a.accent)
                     } else if let Some(l) = cached_art {
                         (l.art_id, l.art_rgba.clone(), l.art_rgb565.clone(), l.background.clone(), l.accent)
                     } else {
@@ -376,6 +419,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                             l.playing != m.playing
                                 || !same_track
                                 || l.art_id != m.art_id
+                                || !same_popup_art(&l.art_rgba, &m.art_rgba)
                                 || l.can_seek != m.can_seek
                                 || l.dur_ms != m.dur_ms
                                 || (l.pos_now() as i64 - m.pos_ms as i64).abs() > 1500
@@ -396,6 +440,14 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
             for event in rx.try_iter() { properties_changed |= event; }
         }
     });
+}
+
+pub fn same_popup_art(a: &Option<Arc<[u8]>>, b: &Option<Arc<[u8]>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Sends a media key to the current session (play/pause, next, previous), off the calling thread
@@ -500,6 +552,25 @@ mod tests {
         assert_eq!(art.background.len(), edge * edge * 2);
         let offset = (edge / 2 * edge + 55) * 2;
         assert_ne!(art.background[offset..offset + 2], [0, 0]);
+    }
+
+    #[test]
+    fn thumbnail_cache_reuses_decoded_pixels_and_accepts_a_replacement() {
+        let png = |color| {
+            let image = image::RgbImage::from_pixel(24, 24, image::Rgb(color));
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(image).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            bytes.into_inner()
+        };
+        let first = png([0, 0, 0]);
+        let mut cache = ThumbnailCache::default();
+        let popup = Some(cache.read(&first).unwrap().small.clone());
+        assert!(cache.read(b"unreadable").is_none());
+        assert!(cache.read(b"unreadable").is_none());
+        assert!(same_popup_art(&popup, &Some(cache.read(&first).unwrap().small.clone())));
+        let second = Some(cache.read(&png([255, 255, 255])).unwrap().small.clone());
+        assert!(!same_popup_art(&popup, &second));
+        assert!(!same_popup_art(&second, &None));
     }
 
     #[test]

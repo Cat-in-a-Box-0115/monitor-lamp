@@ -401,19 +401,26 @@ fn on_knob_lamp(r: KnobLamp) {
 
 fn show_media(_ui: &AppWindow, m: Option<media::Media>) {
     let Some(p) = app().popup.upgrade() else { return };
+    thread_local! {
+        static POPUP_ART: std::cell::RefCell<Option<std::sync::Arc<[u8]>>> = const { std::cell::RefCell::new(None) };
+    }
+    let art = m.as_ref().and_then(|m| m.art_rgba.clone());
+    POPUP_ART.with_borrow_mut(|shown| {
+        if media::same_popup_art(shown, &art) { return; }
+        if let Some(px) = &art {
+            let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(px, media::ART_POPUP, media::ART_POPUP);
+            p.set_art(slint::Image::from_rgba8(buf));
+        } else {
+            p.set_art(slint::Image::default());
+        }
+        p.set_has_art(art.is_some());
+        *shown = art;
+    });
     p.set_has_media(m.is_some());
     if let Some(m) = m {
         p.set_song(m.title.into());
         p.set_artist(if m.artist.is_empty() { m.source.into() } else { m.artist.into() });
         p.set_playing(m.playing);
-        match &m.art_rgba {
-            Some(px) => {
-                let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(px, media::ART_POPUP, media::ART_POPUP);
-                p.set_art(slint::Image::from_rgba8(buf));
-                p.set_has_art(true);
-            }
-            None => p.set_has_art(false),
-        }
     }
 }
 
