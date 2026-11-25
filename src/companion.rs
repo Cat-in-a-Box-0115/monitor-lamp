@@ -402,6 +402,7 @@ pub fn start(
     on_knob: impl Fn(Msg) + Send + 'static,
     show_monitor: impl Fn(Option<u8>) + Send + 'static,
     show_mic: impl Fn(Option<MicState>) + Send + 'static,
+    show_ble_status: impl Fn(String) + Send + 'static,
 ) {
     let snap = Arc::new(Mutex::new(Snapshot { time: Some(time_msg()), ui_accent: crate::settings().knob_accent(), ..Default::default() }));
     let connection = Arc::new(Mutex::new(Connection::default()));
@@ -428,6 +429,7 @@ pub fn start(
             let _ = ticker_wake.try_send(());
             on_conn(transport);
         },
+        show_ble_status,
     );
     // These report from their own threads, possibly before C is set, so they use their own handles
     let audio = audio::start({

@@ -19,6 +19,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Index into KNOB_COLOURS, with Teal at index zero for older settings.
     pub knob_colour: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ble_device_id: Option<String>,
     pub lyric_translations: bool,
     pub show_browser_media: bool,
     pub on_at_login: bool,
@@ -90,6 +92,7 @@ impl Default for Settings {
             start_hidden: true,
             close_to_tray: true,
             knob_colour: 0,
+            ble_device_id: None,
             lyric_translations: true,
             show_browser_media: false,
             on_at_login: true,

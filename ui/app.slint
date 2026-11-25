@@ -10,7 +10,7 @@ import { ScrollView } from "std-widgets.slint";
 import "../assets/fonts/JetBrainsMono-Regular.ttf";
 
 import { Theme, Fader } from "controls.slint";
-import { Prefs, KnobColour, AppMode, TurnOverride, MixerPinRow } from "settings/types.slint";
+import { Prefs, KnobColour, AppMode, TurnOverride, MixerPinRow, BleDeviceRow } from "settings/types.slint";
 import { SettingsStyle, SettingsText, SettingsAction, SettingsButton, Secondary, Card, CardNote } from "settings/shared.slint";
 import { KnobSettings } from "settings/knob.slint";
 import { LampSettings } from "settings/lamp.slint";
@@ -635,6 +635,12 @@ export component AppWindow inherits Window {
     in property <bool> weather-retry;
     in property <string> wifi-summary: "Network unavailable";
     in property <string> weather-summary: "Location unavailable";
+    in property <bool> ble-supported;
+    in property <bool> ble-scanning;
+    in property <string> ble-scan-note;
+    in property <string> ble-status;
+    in property <string> ble-saved-id;
+    in property <[BleDeviceRow]> ble-devices;
 
     callback retry();
     callback main-toggled(bool);
@@ -658,6 +664,8 @@ export component AppWindow inherits Window {
     callback settings-opened();
     callback provision(string, string) -> bool; // Wi-Fi name, password
     callback weather-location(string, string) -> bool;
+    callback ble-scan();
+    callback ble-remember(string);
     callback update-firmware();
 
     if root.view == 0: main-scroll := ScrollView {
@@ -960,10 +968,18 @@ export component AppWindow inherits Window {
                         provision-result <=> root.provision-result;
                         weather-summary: root.weather-summary;
                         weather-result: root.weather-result;
+                        ble-supported: root.ble-supported;
+                        ble-scanning: root.ble-scanning;
+                        ble-scan-note: root.ble-scan-note;
+                        ble-status: root.ble-status;
+                        ble-saved-id: root.ble-saved-id;
+                        ble-devices: root.ble-devices;
                         update-firmware => { root.update-firmware(); }
                         set-knob-colour(index) => { root.set-knob-colour(index); }
                         provision(ssid, password) => { return root.provision(ssid, password); }
                         weather-location(latitude, longitude) => { return root.weather-location(latitude, longitude); }
+                        ble-scan => { root.ble-scan(); }
+                        ble-remember(id) => { root.ble-remember(id); }
                     }
 
                     if root.settings-page == 1: LampSettings {

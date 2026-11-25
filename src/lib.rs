@@ -22,6 +22,7 @@ pub mod knob_transport;
 pub mod microphone;
 pub mod album_colour;
 pub mod popup_seek;
+pub mod ble_selection;
 
 #[cfg(test)]
 mod popup_keyboard_tests;

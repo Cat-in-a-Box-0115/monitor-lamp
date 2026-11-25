@@ -14,6 +14,7 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
 /// lets the session service one artwork chunk before checking live traffic again.
 pub trait Runtime {
     fn now(&self) -> Instant;
+    fn keep_running(&self) -> bool { true }
     fn receive(&self, rx: &Receiver<Out>, transport: Transport, art_pending: bool) -> Result<Out, TryRecvError>;
     fn log(&self, message: &str);
 }
@@ -255,6 +256,7 @@ fn serve<T: Read + Write, W>(
     let allow_art = transport == Transport::Usb || s.supports_ble_art();
     let mut setup: Option<PendingSetup> = None;
     loop {
+        if !runtime.keep_running() { return Ok(None); }
         expire_confirmation(runtime, pending);
         if let Some(wired) = promote() { return Ok(Some(wired)); }
         if setup.as_ref().is_some_and(|p| p.0.expired(runtime.now())) {

@@ -65,7 +65,58 @@ fn change_mixer_pins(change: impl FnOnce(&mut Vec<detent::apps::MixerPin>) -> bo
     companion::refresh_mixer();
 }
 
+#[cfg(feature = "experimental-ble")]
+fn wire_bluetooth_settings(ui: &AppWindow) {
+    use crate::{knob_ble, BleDeviceRow};
+
+    ui.set_ble_supported(true);
+    ui.on_ble_scan(|| {
+        let ui = app().ui.unwrap();
+        if ui.get_ble_scanning() { return; }
+        ui.set_ble_scanning(true);
+        ui.set_ble_scan_note("".into());
+        thread::spawn(|| {
+            let result = knob_ble::list_paired_devices();
+            ui_do(move |ui| {
+                ui.set_ble_scanning(false);
+                match result {
+                    Ok(mut devices) => {
+                        devices.sort_by_cached_key(|device| (
+                            !device.name.eq_ignore_ascii_case("Knob"), device.name.to_lowercase(), device.id.clone(),
+                        ));
+                        let rows = devices.iter().map(|device| {
+                            let mut label = if device.name.is_empty() { "Unnamed Bluetooth device".into() } else { device.name.clone() };
+                            if devices.iter().any(|other| other.id != device.id && other.name.eq_ignore_ascii_case(&device.name)) {
+                                let start = device.id.char_indices().rev().nth(16).map_or(0, |(i, _)| i);
+                                label.push_str(" · ");
+                                label.push_str(&device.id[start..]);
+                            }
+                            BleDeviceRow { id: device.id.as_str().into(), label: label.into() }
+                        });
+                        ui.set_ble_devices(ModelRc::new(VecModel::from_iter(rows)));
+                        if devices.is_empty() {
+                            ui.set_ble_scan_note("No paired BLE devices. Pair the knob in Windows first.".into());
+                        }
+                    }
+                    Err(error) => {
+                        ui.set_ble_devices(ModelRc::default());
+                        ui.set_ble_scan_note(knob_ble::short_error(&error).into());
+                    }
+                }
+            });
+        });
+    });
+    ui.on_ble_remember(|id| {
+        let ui = app().ui.unwrap();
+        if id == ui.get_ble_saved_id() { return; }
+        let st = update_settings(true, |s| s.ble_device_id = (!id.is_empty()).then(|| id.to_string()));
+        ui.set_ble_saved_id(st.ble_device_id.as_deref().unwrap_or_default().into());
+    });
+}
+
 pub(super) fn wire_callbacks(ui: &AppWindow) {
+    #[cfg(feature = "experimental-ble")]
+    wire_bluetooth_settings(ui);
     let w = ui.as_weak();
 
     ui.on_retry(poll_state);
@@ -304,6 +355,8 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
             ui.window().set_size(slint::LogicalSize::new(size.width.max(760.0), size.height.max(560.0)));
         }
         show_settings(&ui);
+        #[cfg(feature = "experimental-ble")]
+        ui.invoke_ble_scan();
     });
 
     let u = w.clone();

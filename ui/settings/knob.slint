@@ -1,5 +1,5 @@
 import { SettingsText, Secondary, Value, SettingsButton, SettingsSwatch, Section, Card, SettingsRow, SettingsField, Form, CardNote } from "shared.slint";
-import { Prefs, KnobColour } from "types.slint";
+import { Prefs, KnobColour, BleDeviceRow } from "types.slint";
 
 export component KnobSettings inherits VerticalLayout {
     in property <string> knob-text;
@@ -15,10 +15,18 @@ export component KnobSettings inherits VerticalLayout {
     in-out property <string> provision-result;
     in property <string> weather-summary;
     in property <string> weather-result;
+    in property <bool> ble-supported;
+    in property <bool> ble-scanning;
+    in property <string> ble-scan-note;
+    in property <string> ble-status;
+    in property <string> ble-saved-id;
+    in property <[BleDeviceRow]> ble-devices;
     callback update-firmware();
     callback set-knob-colour(int);
     callback provision(string, string) -> bool;
     callback weather-location(string, string) -> bool;
+    callback ble-scan();
+    callback ble-remember(string);
 
     spacing: 14px;
 
@@ -47,6 +55,38 @@ export component KnobSettings inherits VerticalLayout {
         if root.fw-result != "": CardNote { text: root.fw-result; }
         if root.fw-result == "" && !root.knob-wired: CardNote {
             text: "Connect the knob over USB to update firmware.";
+        }
+    }
+
+    if root.ble-supported: Section {
+        title: "Bluetooth";
+        Card {
+            SettingsRow {
+                divider: root.ble-devices.length > 0;
+                SettingsText { text: "Paired BLE devices"; horizontal-stretch: 1; }
+                if root.ble-saved-id != "": SettingsButton {
+                    label: "Forget device";
+                    activate => { root.ble-remember(""); }
+                }
+                SettingsButton {
+                    label: root.ble-scanning ? "Finding devices…" : "Refresh";
+                    enabled: !root.ble-scanning;
+                    activate => { root.ble-scan(); }
+                }
+            }
+            for device[i] in root.ble-devices: SettingsRow {
+                divider: i + 1 < root.ble-devices.length;
+                SettingsText { text: device.label; horizontal-stretch: 1; overflow: elide; }
+                SettingsButton {
+                    label: device.id == root.ble-saved-id ? "Remembered" : "Use device";
+                    enabled: device.id != root.ble-saved-id;
+                    activate => { root.ble-remember(device.id); }
+                }
+            }
+            if root.ble-scan-note != "": CardNote { text: root.ble-scan-note; }
+            if root.knob-wired || root.ble-status != "": CardNote {
+                text: root.knob-wired ? "USB is connected and takes priority." : root.ble-status;
+            }
         }
     }
 

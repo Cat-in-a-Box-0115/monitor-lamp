@@ -750,6 +750,7 @@ fn show_settings(ui: &AppWindow) {
     ui.set_flow_speed(st.flow_speed as f32);
     ui.set_sync_smooth(st.sync_smoothing as f32);
     ui.set_sync_smooth_label(SMOOTH_LABELS[st.sync_smoothing.min(10) as usize].into());
+    ui.set_ble_saved_id(st.ble_device_id.as_deref().unwrap_or_default().into());
     show_circadian(ui);
 
     tray::set_circadian_checked(c.enabled);
@@ -1261,7 +1262,7 @@ fn main() {
     hooks::start(on_hook);
     scheduler();
     companion::start(|m| ui_do(move |ui| show_media(ui, m)), |up| ui_do(move |ui| show_knob(ui, up)),
-        on_knob, show_monitor, show_mic);
+        on_knob, show_monitor, show_mic, |status| ui_do(move |ui| ui.set_ble_status(status.into())));
     log(&format!(
         "window and tray created{}; lamp {}",
         if tray.is_some() { "" } else { " (NO tray)" },

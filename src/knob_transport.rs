@@ -79,6 +79,11 @@ impl<W> Arbiter<W> {
         Self { bluetooth_enabled, bluetooth_first: false, reopen_wired: false, replacement: None }
     }
 
+    pub fn set_bluetooth_enabled(&mut self, enabled: bool) {
+        self.bluetooth_enabled = enabled;
+        if !enabled { self.bluetooth_first = false; }
+    }
+
     pub fn choose(
         &mut self, confirming: bool, poll_probe: impl FnOnce() -> ProbeResult<W>,
         connect_usb: impl FnOnce(bool) -> Option<W>,
@@ -207,5 +212,18 @@ mod tests {
         assert_eq!(retry_delay(now, None), RECONNECT_INTERVAL);
         assert_eq!(retry_delay(now, Some(now + Duration::from_millis(70))), Duration::from_millis(70));
         assert_eq!(retry_delay(now, Some(now)), Duration::ZERO);
+    }
+
+    #[test]
+    fn bluetooth_selection_changes_keep_verified_usb_first() {
+        let mut arbiter = Arbiter::new(false);
+        let choose = |arbiter: &mut Arbiter<()>, usb| arbiter.choose(false, || ProbeResult::Idle, |_| usb);
+        assert!(matches!(choose(&mut arbiter, None), Attempt::RetryLater));
+        arbiter.set_bluetooth_enabled(true);
+        assert!(matches!(choose(&mut arbiter, Some(())), Attempt::Usb(())));
+        assert!(matches!(choose(&mut arbiter, None), Attempt::Bluetooth));
+        assert!(matches!(arbiter.after_usb(false, false), AfterUsb::TryBluetooth));
+        arbiter.set_bluetooth_enabled(false);
+        assert!(matches!(choose(&mut arbiter, Some(())), Attempt::Usb(())));
     }
 }

@@ -2,6 +2,7 @@
 //! Selection, HELLO, and USB/firmware policy live above this transport.
 
 use detent::wake::Wake;
+use detent::ble_selection::{select_device, PairedDevice};
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -10,7 +11,7 @@ use std::sync::{
 };
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::core::{GUID, RuntimeType};
+use windows::core::{GUID, HSTRING, RuntimeType};
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattCharacteristic, GattClientCharacteristicConfigurationDescriptorValue as Cccd,
     GattCommunicationStatus, GattDeviceService, GattSession, GattValueChangedEventArgs,
@@ -58,7 +59,20 @@ impl WriteTiming {
     }
 }
 
-fn win_error(e: windows::core::Error) -> io::Error { io::Error::other(e) }
+fn win_error(e: windows::core::Error) -> io::Error {
+    let kind = if e.code().0 as u32 == 0x80070005 { ErrorKind::PermissionDenied } else { ErrorKind::Other };
+    io::Error::new(kind, e)
+}
+
+pub fn short_error(error: &io::Error) -> String {
+    if error.kind() == ErrorKind::PermissionDenied {
+        return "Windows denied Bluetooth access.".into();
+    }
+    if let Some(error) = error.get_ref().and_then(|source| source.downcast_ref::<windows::core::Error>()) {
+        return format!("Windows Bluetooth error (0x{:08X}).", error.code().0 as u32);
+    }
+    error.to_string()
+}
 
 fn complete<T: RuntimeType + 'static>(op: IAsyncOperation<T>, deadline: Instant) -> io::Result<T> {
     complete_until(op, deadline, &mut || false)
@@ -70,7 +84,7 @@ fn complete_until<T: RuntimeType + 'static>(
     loop {
         if cancelled() {
             let _ = op.Cancel();
-            return Err(io::Error::new(ErrorKind::Interrupted, "USB knob is ready"));
+            return Err(io::Error::new(ErrorKind::Interrupted, "Bluetooth connection interrupted"));
         }
         if op.Status().map_err(win_error)? != AsyncStatus::Started {
             return op.GetResults().map_err(win_error);
@@ -92,7 +106,12 @@ fn require_success(status: GattCommunicationStatus) -> io::Result<()> {
     } else {
         ErrorKind::Other
     };
-    Err(io::Error::new(kind, format!("Windows GATT status {}", status.0)))
+    let reason = if status == GattCommunicationStatus::Unreachable {
+        "Bluetooth device is unreachable.".into()
+    } else {
+        format!("Windows GATT status {}", status.0)
+    };
+    Err(io::Error::new(kind, reason))
 }
 
 struct Apartment;
@@ -104,6 +123,30 @@ impl Apartment {
 }
 impl Drop for Apartment {
     fn drop(&mut self) { unsafe { RoUninitialize() }; }
+}
+
+pub fn list_paired_devices() -> io::Result<Vec<PairedDevice>> {
+    let _apartment = Apartment::enter()?;
+    paired_devices(Instant::now() + CONNECT_TIMEOUT, &mut || false)
+}
+
+fn paired_devices(deadline: Instant, cancelled: &mut impl FnMut() -> bool) -> io::Result<Vec<PairedDevice>> {
+    let selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true).map_err(win_error)?;
+    let devices = complete_until(
+        DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
+            &selector, None, DeviceInformationKind::AssociationEndpoint,
+        ).map_err(win_error)?,
+        deadline, cancelled,
+    )?;
+    let mut paired = Vec::new();
+    for item in devices {
+        if item.Pairing().and_then(|p| p.IsPaired()).map_err(win_error)? {
+            let id = item.Id().map_err(win_error)?.to_string();
+            let name = item.Name().map_err(win_error)?.to_string();
+            if !id.is_empty() { paired.push(PairedDevice { id, name }); }
+        }
+    }
+    Ok(paired)
 }
 
 fn characteristic(
@@ -160,30 +203,10 @@ impl GattPort {
     pub fn open(selected_id: Option<&str>, cancelled: &mut impl FnMut() -> bool, wake: Arc<Wake>) -> io::Result<Self> {
         let apartment = Apartment::enter()?;
         let deadline = Instant::now() + CONNECT_TIMEOUT;
-        let selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true).map_err(win_error)?;
-        let devices = complete_until(
-            DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
-                &selector, None, DeviceInformationKind::AssociationEndpoint,
-            ).map_err(win_error)?,
-            deadline, cancelled,
-        )?;
-        let mut matches = Vec::new();
-        for item in devices {
-            let id = item.Id().map_err(win_error)?;
-            let wanted = match selected_id {
-                Some(expected) => id.to_string() == expected,
-                None => item.Name().map_err(win_error)?.to_string().eq_ignore_ascii_case("Knob"),
-            };
-            if wanted && item.Pairing().and_then(|p| p.IsPaired()).unwrap_or(false) {
-                matches.push(id);
-            }
-        }
-        let id = match matches.as_slice() {
-            [id] => id,
-            [] => return Err(io::Error::new(ErrorKind::NotFound, "no paired BLE knob")),
-            _ => return Err(io::Error::new(ErrorKind::InvalidInput, "set DETENT_KNOB_BLE_ID to the exact paired Windows device ID")),
-        };
-        let device = complete_until(BluetoothLEDevice::FromIdAsync(id).map_err(win_error)?, deadline, cancelled)?;
+        let devices = paired_devices(deadline, cancelled)?;
+        let selected = select_device(&devices, selected_id).map_err(|reason| io::Error::new(ErrorKind::NotFound, reason))?;
+        let id = HSTRING::from(selected.id.as_str());
+        let device = complete_until(BluetoothLEDevice::FromIdAsync(&id).map_err(win_error)?, deadline, cancelled)?;
         // Windows can reject an uncached service lookup on the paired knob.
         // Characteristic discovery and the protocol handshake still use the live link.
         let found = complete_until(

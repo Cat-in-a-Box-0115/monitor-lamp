@@ -48,18 +48,22 @@ If the linker fails with `LNK1104` because the project's path is very long, poin
 ### Experimental Bluetooth
 
 Use BLE-enabled knob firmware and enable pairing on the knob before pairing it in Windows.
-Exit any running Detent instance, then launch the test build from PowerShell.
+Build with `cargo build --locked --features experimental-ble`. In Detent, open
+**Settings → Knob → Bluetooth** and choose the paired device. Detent remembers
+its Windows device ID and verifies its knob service and protocol before connecting.
+If you re-pair the knob, refresh the list and select it again.
+
+For testing, exit the running instance and launch from PowerShell with the override below.
 
 ```powershell
-cargo build --locked --features experimental-ble
 $env:DETENT_KNOB_BLE = '1'
 .\target\debug\detent.exe
 ```
 
-Detent selects the sole paired device named `Knob`. If Windows has several candidates, set
-`DETENT_KNOB_BLE_ID` to the intended paired device's exact Windows ID before launching. A
-compatible USB connection takes priority. Setup details, weather location, and firmware updates
-are available over USB.
+With no remembered device, `DETENT_KNOB_BLE=1` selects the sole paired device named `Knob`.
+Set `DETENT_KNOB_BLE_ID` to override the device ID when Bluetooth is enabled.
+A compatible USB connection takes priority. Setup details, weather location, and firmware
+updates are available over USB.
 
 ## Files
 - `src/main.rs`: window, tray, startup, scheduling, UI wiring
