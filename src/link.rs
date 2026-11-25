@@ -80,7 +80,7 @@ impl<T: Read + Write> Session<T> {
     pub fn new(io: T) -> io::Result<Self> {
         let mut s = Session { io, dec: Decoder::new(), peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
         s.send(&Msg::Hello { proto: PROTO_VER, version: env!("CARGO_PKG_VERSION").into(),
-            caps: crate::protocol::CAP_MEDIA_EXT | crate::protocol::CAP_DIAL_MODE
+            caps: crate::protocol::CAP_MEDIA_EXT | crate::protocol::CAP_DIAL_MODE | crate::protocol::CAP_SURFACE_DIAL
                 | crate::protocol::CAP_USB_RESUME })?;
         Ok(s)
     }
@@ -135,17 +135,25 @@ impl<T: Read + Write> Session<T> {
 
     /// Sends one message
     pub fn send(&mut self, m: &Msg) -> io::Result<()> {
+        use crate::protocol::{CAP_DIAL_MODE, CAP_SURFACE_DIAL, DIAL_SURFACE, DIAL_VOLUME,
+            MODE_BRUSH_UNDO, MODE_SURFACE_DIAL, MODE_VOLUME};
+        let dial = self.peer_caps & CAP_DIAL_MODE != 0;
+        let surface = self.peer_caps & CAP_SURFACE_DIAL != 0;
         let dial_legacy;
-        let m = if self.peer_caps & crate::protocol::CAP_DIAL_MODE == 0 {
-            match m {
-                Msg::DialMode { .. } => return Ok(()),
-                Msg::Focus { mode: crate::protocol::MODE_BRUSH_UNDO, label } => {
-                    dial_legacy = Msg::Focus { mode: crate::protocol::MODE_VOLUME, label: label.clone() };
-                    &dial_legacy
-                }
-                _ => m,
+        let m = match m {
+            Msg::DialMode { .. } if !dial => return Ok(()),
+            Msg::Focus { mode, label }
+                if (*mode == MODE_BRUSH_UNDO && !dial) || (*mode == MODE_SURFACE_DIAL && !surface) =>
+            {
+                dial_legacy = Msg::Focus { mode: MODE_VOLUME, label: label.clone() };
+                &dial_legacy
             }
-        } else { m };
+            Msg::DialMode { mode: DIAL_SURFACE, app, focus_id } if !surface => {
+                dial_legacy = Msg::DialMode { mode: DIAL_VOLUME, app: app.clone(), focus_id: *focus_id };
+                &dial_legacy
+            }
+            _ => m,
+        };
         if matches!(m, Msg::MediaSource { .. }) && !self.supports_media_ext() { return Ok(()); }
         let legacy;
         let m = match (self.peer_caps & crate::protocol::CAP_MEDIA_EXT == 0, m) {
@@ -490,6 +498,30 @@ mod tests {
         let messages = sent(&s.io);
         assert_eq!(messages[messages.len() - 2], snap.focus.unwrap());
         assert_eq!(messages[messages.len() - 1], snap.dial_mode.unwrap());
+    }
+
+    #[test]
+    fn surface_dial_falls_back_to_volume_for_older_firmware() {
+        use crate::protocol::{CAP_DIAL_MODE, CAP_SURFACE_DIAL, DIAL_SURFACE, DIAL_VOLUME, MODE_SURFACE_DIAL, MODE_VOLUME};
+        let focus = Msg::Focus { mode: MODE_SURFACE_DIAL, label: "Paint".into() };
+        let dial = Msg::DialMode { mode: DIAL_SURFACE, app: "Paint".into(), focus_id: 11 };
+        for caps in [0, CAP_DIAL_MODE, CAP_DIAL_MODE | CAP_SURFACE_DIAL] {
+            let mut s = Session::new(Pipe::default()).unwrap();
+            s.peer_caps = caps;
+            s.send(&focus).unwrap();
+            s.send(&dial).unwrap();
+            let frames = sent(&s.io);
+            if caps & CAP_SURFACE_DIAL != 0 {
+                assert_eq!(&frames[1..], [focus.clone(), dial.clone()]);
+            } else {
+                assert_eq!(frames[1], Msg::Focus { mode: MODE_VOLUME, label: "Paint".into() });
+                if caps & CAP_DIAL_MODE != 0 {
+                    assert_eq!(frames[2], Msg::DialMode { mode: DIAL_VOLUME, app: "Paint".into(), focus_id: 11 });
+                } else {
+                    assert_eq!(frames.len(), 2);
+                }
+            }
+        }
     }
 
     #[test]

@@ -485,7 +485,7 @@ fn update_firmware() {
     }
 }
 
-const APP_RULE_MODES: [&str; 4] = ["volume", "scroll", "zoom", "sideways"];
+const APP_RULE_MODES: [&str; 5] = ["volume", "scroll", "zoom", "sideways", "surfaceDial"];
 
 fn app_mode_rows(rules: &[detent::apps::AppRule]) -> ModelRc<AppMode> {
     ModelRc::new(VecModel::from_iter(rules.iter().map(|rule| {

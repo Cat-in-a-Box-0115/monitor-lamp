@@ -39,7 +39,7 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
 | 0x15 | AUDIO_APPS | app → knob | `n u8 (≤ 8)`, then n × `id u32, vol u8 (0–100), muted u8, name str[23]` |
 | 0x16 | MIC | app → knob | `state u8`: 0 on, 1 muted, 0xFF no microphone |
 | 0x17 | MONITOR | app → knob | `bright opt8` (0–100); missing = no monitor takes brightness over DDC/CI |
-| 0x18 | FOCUS | app → knob | `mode u8, label str[23]`: the program in front. Modes: 0 volume, 1 scroll, 2 zoom, 3 sideways, 4 undo/redo (dial extension only) |
+| 0x18 | FOCUS | app → knob | `mode u8, label str[23]`: the program in front. Modes: 0 volume, 1 scroll, 2 zoom, 3 sideways, 4 undo/redo (dial extension only), 5 Surface Dial (bit 12) |
 | 0x19 | VOLUME | app → knob | `value opt8` (0–100), `mute u8` (0 or 1). Default Windows playback endpoint. |
 | 0x1a | MEDIA_SOURCE | app → knob | `name str[23], can_seek u8, accent_rgb u32, track_id u32`. Empty clears the source. |
 | 0x1b | MEDIA_BACKGROUND | app → knob | Same chunk format as COVER, for the darkened colour wash. Detent sends 120 × 120 on USB and 60 × 60 over Bluetooth. The knob scales either to fit. |
@@ -71,11 +71,18 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
   receives the existing combined original/translated LYRICS message. Older Detent keeps HID media
   controls and provides no scrub capability. Each artwork stream has its own chunk assembly.
 
+- **Surface Dial:** HELLO capability bit 12 advertises support for value 5 in FOCUS, DIAL_MODE and
+  SET_DIAL_MODE. The knob sends Windows Radial Controller HID input in this mode over the active USB
+  or BLE link. It sends no TURN or SCOPED_TURN for value 5. Detent maps Surface Dial to volume when
+  sending to a knob without bit 12, and a knob receiving an unknown FOCUS mode uses volume. Peers
+  without bit 9 still receive FOCUS but no DIAL_MODE.
+  Both codec suites check exact COBS frames for FOCUS, DIAL_MODE and SET_DIAL_MODE with Surface Dial
+  and the label `Paint` (focus ID `0x00051208` on the two selection messages).
 - **Bluetooth artwork:** HELLO capability bit 10 means the knob can receive artwork over Bluetooth.
   Detent skips Bluetooth images on older knobs that advertise only the media extensions bit.
 
 - **Dial mode extension:** HELLO capability bit 9 advertises the picker and scoped turns. FOCUS describes the
-  effective behavior, and DIAL_MODE describes the saved choice: 0 auto, 1 volume, 2 scroll, 3 zoom, 4 brush/undo.
+  effective behavior, and DIAL_MODE describes the saved choice: 0 auto, 1 volume, 2 scroll, 3 zoom, 4 brush/undo, 5 Surface Dial (bit 12).
   Auto uses the configured per-app rule. Other choices are saved for the full executable path.
   Detent publishes FOCUS before DIAL_MODE, verifies the window identity and app label on selection, and
   drops scoped turns whose identity or mode is stale. Counter-clockwise undo sends Ctrl+Z and clockwise redo
@@ -132,7 +139,9 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
   - Sent at start, after every change, and when the level changes on the monitor itself (read every minute).
   - SET_MONITOR applies to every monitor that supports DDC/CI. The same 500 ms rule as AUDIO_APPS applies.
 - **FOCUS and TURN:**
-  - FOCUS is sent whenever the program in front changes. The mode comes from `appModes` in Detent's settings.
+  - FOCUS is sent whenever the program in front changes. Base rules come from `appModes` in Detent's settings.
+    The Turn modes list stores Surface Dial as `"surfaceDial"`. A choice saved from the knob for the same executable
+    overrides this rule until the user cycles back to AUTO on the knob.
   - In mode 0 the knob works as the volume knob (HID keys). In modes 1–3 it sends TURN instead, with the mode it
     is in. Detent drops a TURN whose mode isn't the current one (sent just before a switch). Detent turns that
     into mouse-wheel input for the window under the pointer:

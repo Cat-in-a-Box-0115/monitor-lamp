@@ -11,8 +11,8 @@ use detent::apps::{self, AppRule};
 use detent::link::{nothing_playing, Snapshot};
 use detent::lyrics::{self, Found, TrackKey, Tracker};
 use detent::protocol::{
-    Msg, DIAL_AUTO, DIAL_BRUSH_UNDO, DIAL_SCROLL, DIAL_VOLUME, DIAL_ZOOM,
-    MAX_APP, MODE_BRUSH_UNDO, MODE_SCROLL, MODE_VOLUME, MODE_ZOOM,
+    Msg, DIAL_AUTO, DIAL_BRUSH_UNDO, DIAL_SCROLL, DIAL_SURFACE, DIAL_VOLUME, DIAL_ZOOM,
+    MAX_APP, MODE_BRUSH_UNDO, MODE_SCROLL, MODE_SURFACE_DIAL, MODE_VOLUME, MODE_ZOOM,
 };
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -40,12 +40,12 @@ struct Focus {
 impl Focus {
     fn accepts_choice(&self, mode: u8, app: &str, id: u32,
                       current: Option<crate::focus::Foreground>) -> bool {
-        mode <= DIAL_BRUSH_UNDO && id != 0 && id == self.id && self.app == app
+        mode <= DIAL_SURFACE && id != 0 && id == self.id && self.app == app
             && !app.is_empty() && !self.exe.is_empty() && current.is_some() && self.foreground == current
     }
 
     fn turn_target(&self, mode: u8, focus_id: Option<u32>) -> Option<crate::focus::Foreground> {
-        if mode != self.mode || focus_id.is_some_and(|id| id == 0 || id != self.id)
+        if mode == MODE_SURFACE_DIAL || mode != self.mode || focus_id.is_some_and(|id| id == 0 || id != self.id)
             || (mode == MODE_BRUSH_UNDO && focus_id.is_none()) {
             return None;
         }
@@ -291,7 +291,7 @@ fn refresh_focus(force: bool) {
     let (base_mode, label) = apps::focus_for(&exe, &RULES.lock().unwrap());
     let selection = if exe.is_empty() { DIAL_AUTO } else {
         crate::settings().dial_modes.get(&exe.to_lowercase()).copied()
-            .filter(|mode| *mode <= DIAL_BRUSH_UNDO).unwrap_or(DIAL_AUTO)
+            .filter(|mode| *mode <= DIAL_SURFACE).unwrap_or(DIAL_AUTO)
     };
     let mode = effective_mode(selection, base_mode);
     let app = dial_label(apps::display_name(&exe));
@@ -326,6 +326,7 @@ fn effective_mode(selection: u8, default: u8) -> u8 {
         DIAL_SCROLL => MODE_SCROLL,
         DIAL_ZOOM => MODE_ZOOM,
         DIAL_BRUSH_UNDO => MODE_BRUSH_UNDO,
+        DIAL_SURFACE => MODE_SURFACE_DIAL,
         _ => default,
     }
 }
@@ -341,7 +342,7 @@ fn update_dial_preference(settings: &mut detent::settings::Settings, exe: &str, 
     let key = exe.to_lowercase();
     if mode == DIAL_AUTO {
         settings.dial_modes.remove(&key);
-    } else if mode <= DIAL_BRUSH_UNDO {
+    } else if mode <= DIAL_SURFACE {
         settings.dial_modes.insert(key, mode);
     }
 }
@@ -554,6 +555,9 @@ mod tests {
         update_dial_preference(&mut settings, r"c:\APPS\plot.exe", DIAL_AUTO);
         assert!(settings.dial_modes.is_empty());
         assert_eq!(effective_mode(DIAL_AUTO, MODE_ZOOM), MODE_ZOOM);
+        update_dial_preference(&mut settings, exe, DIAL_SURFACE);
+        assert_eq!(effective_mode(settings.dial_modes[&exe.to_lowercase()], MODE_VOLUME), MODE_SURFACE_DIAL);
+        update_dial_preference(&mut settings, exe, DIAL_AUTO);
         update_dial_preference(&mut settings, exe, 200);
         assert!(settings.dial_modes.is_empty());
     }

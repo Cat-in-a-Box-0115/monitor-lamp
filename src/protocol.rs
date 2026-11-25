@@ -8,6 +8,7 @@ pub const PID: u16 = 0x8D01;
 pub const PROTO_VER: u8 = 2;
 pub const CAP_MEDIA_EXT: u32 = 1 << 8;
 pub const CAP_DIAL_MODE: u32 = 1 << 9;
+pub const CAP_SURFACE_DIAL: u32 = 1 << 12;
 pub const CAP_BLE_ART: u32 = 1 << 10;
 pub const CAP_USB_RESUME: u32 = 1 << 11;
 
@@ -51,12 +52,14 @@ pub const MODE_SCROLL: u8 = 1;
 pub const MODE_ZOOM: u8 = 2;
 pub const MODE_SIDEWAYS: u8 = 3;
 pub const MODE_BRUSH_UNDO: u8 = 4;
+pub const MODE_SURFACE_DIAL: u8 = 5;
 
 pub const DIAL_AUTO: u8 = 0;
 pub const DIAL_VOLUME: u8 = 1;
 pub const DIAL_SCROLL: u8 = 2;
 pub const DIAL_ZOOM: u8 = 3;
 pub const DIAL_BRUSH_UNDO: u8 = 4;
+pub const DIAL_SURFACE: u8 = 5;
 
 /// FW_STATUS states
 pub const FW_OK: u8 = 0;
@@ -366,7 +369,7 @@ fn decode(raw: &[u8]) -> Option<Msg> {
             let mode = r.u8()?;
             let app = r.str()?;
             let focus_id = r.u32()?;
-            if mode > DIAL_BRUSH_UNDO || app.len() > MAX_APP { return None; }
+            if mode > DIAL_SURFACE || app.len() > MAX_APP { return None; }
             if raw[0] == 0x1d { Msg::DialMode { mode, app, focus_id } }
             else { Msg::SetDialMode { mode, app, focus_id } }
         }
@@ -612,6 +615,22 @@ mod tests {
         let frame = [0x03, 0x1e, 0x04, 0x04, 0xb6, 0xc4, 0x2e, 0x01, 0];
         assert_eq!(encode(&msg), frame);
         assert_eq!(Decoder::new().push(&frame), [msg]);
+    }
+
+    #[test]
+    fn surface_dial_matches_firmware_wire_vectors() {
+        let vectors: [(Msg, &[u8]); 3] = [
+            (Msg::Focus { mode: MODE_SURFACE_DIAL, label: "Paint".into() },
+             &[0x03, 0x18, 0x07, 0x08, 0x05, 0x05, 0x50, 0x61, 0x69, 0x6e, 0x74, 0x00]),
+            (Msg::DialMode { mode: DIAL_SURFACE, app: "Paint".into(), focus_id: 0x51208 },
+             &[0x03, 0x1d, 0x0b, 0x0b, 0x05, 0x05, 0x50, 0x61, 0x69, 0x6e, 0x74, 0x08, 0x12, 0x05, 0x01, 0x00]),
+            (Msg::SetDialMode { mode: DIAL_SURFACE, app: "Paint".into(), focus_id: 0x51208 },
+             &[0x03, 0x38, 0x0b, 0x0b, 0x05, 0x05, 0x50, 0x61, 0x69, 0x6e, 0x74, 0x08, 0x12, 0x05, 0x01, 0x00]),
+        ];
+        for (msg, frame) in vectors {
+            assert_eq!(encode(&msg), frame);
+            assert_eq!(Decoder::new().push(frame), [msg]);
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Per-app volume and per-app knob modes: the platform-neutral parts (naming, grouping, rules).
 
-use crate::protocol::{AudioApp, MAX_APPS, MODE_SCROLL, MODE_SIDEWAYS, MODE_VOLUME, MODE_ZOOM};
+use crate::protocol::{AudioApp, MAX_APPS, MODE_SCROLL, MODE_SIDEWAYS, MODE_SURFACE_DIAL, MODE_VOLUME, MODE_ZOOM};
 use serde::{Deserialize, Serialize};
 
 /// "C:\\...\\Spotify.exe" or "Spotify.exe" -> "Spotify"
@@ -71,7 +71,7 @@ pub fn group(sessions: &[Session]) -> Vec<AudioApp> {
 pub struct AppRule {
     /// The program's file name, e.g. "Fusion360.exe" (case doesn't matter)
     pub exe: String,
-    /// "scroll", "zoom" (ctrl + wheel) or "sideways"
+    /// "volume", "scroll", "zoom" (ctrl + wheel), "sideways" or "surfaceDial"
     pub mode: String,
     /// What the knob shows; the app's name when empty
     #[serde(default)]
@@ -96,6 +96,7 @@ fn mode_code(mode: &str) -> u8 {
         "scroll" => MODE_SCROLL,
         "zoom" => MODE_ZOOM,
         "sideways" => MODE_SIDEWAYS,
+        "surfaceDial" => MODE_SURFACE_DIAL,
         _ => MODE_VOLUME,
     }
 }
@@ -173,11 +174,14 @@ mod tests {
         assert_eq!(focus_for("chrome.exe", &[rule]), (MODE_VOLUME, "Chrome".into()));
         let custom = vec![AppRule { exe: "excel.exe".into(), mode: "sideways".into(), label: String::new() }];
         assert_eq!(focus_for("EXCEL.EXE", &custom), (MODE_SIDEWAYS, "EXCEL".into()));
+        let dial = AppRule { exe: "mspaint.exe".into(), mode: "surfaceDial".into(), label: "Paint".into() };
+        assert_eq!(focus_for("MSPAINT.EXE", &[dial]), (MODE_SURFACE_DIAL, "Paint".into()));
     }
 
     #[test]
     fn turns_become_wheel_input() {
         assert_eq!(wheel_for(MODE_VOLUME, 3), None);
+        assert_eq!(wheel_for(MODE_SURFACE_DIAL, 3), None);
         assert_eq!(wheel_for(MODE_SCROLL, 2), Some(Wheel { delta: -240, horizontal: false, ctrl: false }));
         assert_eq!(wheel_for(MODE_ZOOM, -1), Some(Wheel { delta: -120, horizontal: false, ctrl: true }));
         assert_eq!(wheel_for(MODE_SIDEWAYS, 1), Some(Wheel { delta: 120, horizontal: true, ctrl: false }));
