@@ -584,6 +584,12 @@ fn show_turn_overrides(ui: &AppWindow, st: &Settings) {
     }))));
 }
 
+fn show_mixer_pins(ui: &AppWindow, st: &Settings) {
+    ui.set_mixer_pins(ModelRc::new(VecModel::from_iter(st.mixer_pins.iter().map(|pin| MixerPinRow {
+        id: pin.id as i32, name: pin.name.as_str().into(),
+    }))));
+}
+
 fn publish_rules(ui: &AppWindow, st: &Settings) {
     ui.set_app_modes(app_mode_rows(&st.app_modes));
     show_turn_overrides(ui, st);
@@ -743,6 +749,8 @@ fn apply_loaded_settings(ui: &AppWindow) {
     companion::set_knob_accent(st.knob_accent());
     media::refresh();
     publish_rules(ui, &st);
+    show_mixer_pins(ui, &st);
+    companion::refresh_mixer();
     show_settings(ui);
     show_status(ui);
     if let Some(f) = &st.flow {

@@ -52,23 +52,51 @@ pub struct Session {
     pub muted: bool,
 }
 
-/// Turns sessions into the knob's app list: one entry per app (Chrome's many sessions become one), in first-seen
-/// order, at most MAX_APPS. An app shows the loudest of its sessions' volumes and is muted only if all are.
-pub fn group(sessions: &[Session]) -> Vec<AudioApp> {
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MixerPin {
+    pub id: u32,
+    pub name: String,
+}
+
+pub fn pin_app(pins: &mut Vec<MixerPin>, path: &str) -> bool {
+    let name = display_name(path);
+    let id = app_id(&name);
+    if name.is_empty() || pins.iter().any(|pin| pin.id == id) {
+        return false;
+    }
+    pins.push(MixerPin { id, name });
+    true
+}
+
+pub fn move_pin(pins: &mut [MixerPin], id: u32, offset: isize) -> bool {
+    let Some(index) = pins.iter().position(|pin| pin.id == id) else { return false };
+    let Some(next) = index.checked_add_signed(offset).filter(|&next| next < pins.len()) else { return false };
+    if index == next { return false; }
+    pins.swap(index, next);
+    true
+}
+
+/// Group sessions by their wire ID, then put present pins first in their saved order.
+/// An app shows the loudest of its sessions' volumes and is muted only if all are.
+pub fn group(sessions: &[Session], pins: &[MixerPin]) -> Vec<AudioApp> {
     let mut out: Vec<AudioApp> = Vec::new();
     for s in sessions {
         let name = display_name(&s.exe);
         if name.is_empty() {
             continue;
         }
+        let id = app_id(&name);
         let vol = (s.vol.clamp(0.0, 1.0) * 100.0).round() as u8;
-        match out.iter_mut().find(|a| a.name == name) {
+        match out.iter_mut().find(|a| a.id == id) {
             Some(a) => {
                 a.vol = a.vol.max(vol);
                 a.muted &= s.muted;
             }
-            None => out.push(AudioApp { id: app_id(&name), vol, muted: s.muted, name }),
+            None => out.push(AudioApp { id, vol, muted: s.muted, name }),
         }
+    }
+    if !pins.is_empty() {
+        out.sort_by_cached_key(|app| pins.iter().position(|pin| pin.id == app.id).unwrap_or(pins.len()));
     }
     out.truncate(MAX_APPS);
     out
@@ -283,13 +311,29 @@ mod tests {
     #[test]
     fn sessions_group_by_app() {
         let s = |exe: &str, vol: f32, muted: bool| Session { exe: exe.into(), vol, muted };
-        let apps = group(&[s("chrome.exe", 0.4, true), s("Spotify.exe", 0.8, false), s("chrome.exe", 0.6, false), s("", 1.0, false)]);
+        let apps = group(&[s("chrome.exe", 0.4, true), s("Spotify.exe", 0.8, false), s("chrome.exe", 0.6, false), s("", 1.0, false)], &[]);
         assert_eq!(apps.len(), 2);
         assert_eq!((apps[0].name.as_str(), apps[0].vol, apps[0].muted), ("Chrome", 60, false));
         assert_eq!((apps[1].name.as_str(), apps[1].vol), ("Spotify", 80));
         assert_eq!(apps[0].id, app_id("chrome"), "id ignores case and survives restarts");
         let many: Vec<Session> = (0..20).map(|i| s(&format!("a{i}.exe"), 0.5, false)).collect();
-        assert_eq!(group(&many).len(), MAX_APPS);
+        assert_eq!(group(&many, &[]).len(), MAX_APPS);
+    }
+
+    #[test]
+    fn mixer_pins_are_ordered_before_the_cap_and_absent_pins_use_no_slot() {
+        let mut pins = Vec::new();
+        assert!(pin_app(&mut pins, "absent.exe"));
+        assert!(pin_app(&mut pins, "app10.exe"));
+        assert!(pin_app(&mut pins, r"C:\Apps\APP9.EXE"));
+        assert!(!pin_app(&mut pins, "app9.exe"));
+        assert!(move_pin(&mut pins, app_id("app9"), -1));
+        assert!(!move_pin(&mut pins, app_id("absent"), -1));
+        let sessions: Vec<_> = (0..12).map(|i| Session { exe: format!("app{i}.exe"), vol: 0.5, muted: false }).collect();
+        let names: Vec<_> = group(&sessions, &pins).into_iter().map(|app| app.name).collect();
+        assert_eq!(names, ["app9", "app10", "app0", "app1", "app2", "app3", "app4", "app5"]);
+        let stored: Vec<MixerPin> = serde_json::from_str(&serde_json::to_string(&pins).unwrap()).unwrap();
+        assert_eq!(stored, pins);
     }
 
     #[test]

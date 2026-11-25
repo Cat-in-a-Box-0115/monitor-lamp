@@ -211,7 +211,8 @@ unsafe fn read(en: &IMMDeviceEnumerator, mic: Option<bool>) -> Audio {
             muted: v.GetMute().map(|b| b.as_bool()).unwrap_or(false),
         })
         .collect();
-    Audio { apps: apps::group(&list), mic }
+    let settings = crate::app().settings.lock().unwrap();
+    Audio { apps: apps::group(&list, &settings.mixer_pins), mic }
 }
 
 unsafe fn apply(en: &IMMDeviceEnumerator, cmd: Cmd) {

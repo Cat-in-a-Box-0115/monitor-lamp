@@ -1,15 +1,19 @@
 import { ComboBox } from "std-widgets.slint";
 import { Section, SettingsText, Secondary, SettingsButton, Card, SettingsRow, CardNote } from "shared.slint";
-import { AppMode, TurnOverride } from "types.slint";
+import { AppMode, TurnOverride, MixerPinRow } from "types.slint";
 
 export component AppSettings inherits Section {
     in property <[AppMode]> app-modes;
     in property <[string]> mode-names;
     in property <[TurnOverride]> turn-overrides;
     in property <string> app-editor-result;
+    in property <[MixerPinRow]> mixer-pins;
     callback set-app-mode(string, int);
     callback add-app-rule();
     callback clear-turn-override(string);
+    callback pin-mixer-app();
+    callback remove-mixer-pin(int);
+    callback move-mixer-pin(int, int);
     callback open-settings-file();
 
     title: "Turn modes";
@@ -58,6 +62,39 @@ export component AppSettings inherits Section {
                 SettingsButton {
                     label: "Clear override";
                     activate => { root.clear-turn-override(item.path); }
+                }
+            }
+        }
+    }
+    Section {
+        title: "Mixer pins";
+        Card {
+            for pin[i] in root.mixer-pins: SettingsRow {
+                divider: true;
+                SettingsText { text: pin.name; horizontal-stretch: 1; overflow: elide; }
+                SettingsButton {
+                    label: "Up";
+                    accessible-label: "Move " + pin.name + " up";
+                    enabled: i > 0;
+                    activate => { root.move-mixer-pin(pin.id, -1); }
+                }
+                SettingsButton {
+                    label: "Down";
+                    accessible-label: "Move " + pin.name + " down";
+                    enabled: i + 1 < root.mixer-pins.length;
+                    activate => { root.move-mixer-pin(pin.id, 1); }
+                }
+                SettingsButton {
+                    label: "Remove";
+                    accessible-label: "Remove " + pin.name + " from mixer pins";
+                    activate => { root.remove-mixer-pin(pin.id); }
+                }
+            }
+            SettingsRow {
+                Secondary { text: "Pins with audio sessions fill the first of eight slots."; horizontal-stretch: 1; wrap: word-wrap; }
+                SettingsButton {
+                    label: "Pin app";
+                    activate => { root.pin-mixer-app(); }
                 }
             }
         }

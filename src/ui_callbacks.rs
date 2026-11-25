@@ -2,7 +2,7 @@ use crate::{
     app, apply_circadian, apply_state, begin_power, change_settings, circadian, companion,
     hue_to_rgb, is_installed, kelvin_color, media, persist_settings, poll_state, popup, publish_rules, quit,
     rgb_of, set_bg_color, set_circadian_enabled, set_power, settings, show_bright_label, show_circadian,
-    show_curve, show_settings, show_turn_overrides, show_window, start_flow, start_sync, stop_flow, stop_sync,
+    show_curve, show_mixer_pins, show_settings, show_turn_overrides, show_window, start_flow, start_sync, stop_flow, stop_sync,
     test_lamp_settings, toggle_circadian_pause, touched, ui_do, unix_now, update_firmware, update_settings, winutil, AppWindow,
     KnobColour, Popup, SMOOTH_LABELS,
 };
@@ -51,6 +51,17 @@ fn send_setup(ui: &AppWindow, msg: Msg, kind: SetupKind, summary: String) -> Res
         SetupKind::Weather => ui.set_weather_result(waiting),
     }
     Ok(())
+}
+
+fn change_mixer_pins(change: impl FnOnce(&mut Vec<detent::apps::MixerPin>) -> bool) {
+    let st = {
+        let mut st = app().settings.lock().unwrap();
+        if !change(&mut st.mixer_pins) { return; }
+        persist_settings(&st, Duration::ZERO);
+        st.clone()
+    };
+    show_mixer_pins(&app().ui.unwrap(), &st);
+    companion::refresh_mixer();
 }
 
 pub(super) fn wire_callbacks(ui: &AppWindow) {
@@ -338,6 +349,19 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
         show_turn_overrides(&app().ui.unwrap(), &st);
         companion::set_rules(st.app_modes);
     });
+
+    ui.on_pin_mixer_app(|| {
+        let Some(path) = winutil::pick_file("Pin an app to the knob mixer", &[("Windows programs (*.exe)", "*.exe")]) else { return };
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+            change_mixer_pins(|pins| detent::apps::pin_app(pins, &path.to_string_lossy()));
+        }
+    });
+    ui.on_remove_mixer_pin(|id| change_mixer_pins(|pins| {
+        let len = pins.len();
+        pins.retain(|pin| pin.id != id as u32);
+        pins.len() != len
+    }));
+    ui.on_move_mixer_pin(|id, offset| change_mixer_pins(|pins| detent::apps::move_pin(pins, id as u32, offset as isize)));
 
     ui.on_open_settings_file(|| {
         let path = settings::file();

@@ -507,6 +507,10 @@ pub fn set_rules(rules: Vec<AppRule>) {
     if C.get().is_some() { refresh_focus(true); }
 }
 
+pub fn refresh_mixer() {
+    if let Some(co) = C.get() { co.audio.refresh_mixer(); }
+}
+
 /// Monitor brightness from the popup
 pub fn set_monitor(pct: u8) {
     if let Some(co) = C.get() {

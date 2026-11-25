@@ -35,6 +35,7 @@ pub struct Settings {
     pub circadian: Circadian,
     /// Programs where a knob turn scrolls or zooms instead of changing the volume
     pub app_modes: Vec<crate::apps::AppRule>,
+    pub mixer_pins: Vec<crate::apps::MixerPin>,
     /// Manual dial choices keyed by normalized executable path. Auto removes the override.
     pub dial_modes: BTreeMap<String, u8>,
 }
@@ -102,6 +103,7 @@ impl Default for Settings {
             sync_smoothing: 3,
             circadian: Circadian::default(),
             app_modes: crate::apps::default_rules(),
+            mixer_pins: Vec::new(),
             dial_modes: BTreeMap::new(),
         }
     }
