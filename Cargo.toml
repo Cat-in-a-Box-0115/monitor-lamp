@@ -47,10 +47,12 @@ ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.21"
 serialport = { version = "4", default-features = false }
+windows-core = "0.58"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
 features = [
+    "implement",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
@@ -66,6 +68,7 @@ features = [
     "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
 ]
 
 [target.'cfg(windows)'.dependencies.windows-sys]

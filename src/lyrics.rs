@@ -2,9 +2,10 @@
 //! Only the knob shows them; nothing here is stored in the repo.
 
 use crate::lrc::{self, Lrc};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 pub enum Found {
     Synced(Lrc),
@@ -17,45 +18,167 @@ pub struct MelodiaSheet {
     pub lyrics: Lrc,
 }
 
-/// The cache is keyed by service IDs. Match TTML metadata against the Windows session.
-pub fn melodia_cached(dir: &Path, key: &TrackKey) -> Result<MelodiaSheet, String> {
-    const MAX_SHEET: u64 = 512 * 1024;
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("cache unavailable ({e})"))?;
-    let mut reason = SheetMiss::NoTtml;
-    let mut best: Option<(usize, MelodiaSheet)> = None;
-    let title = normalize_metadata(&key.title);
-    let artist = normalize_metadata(&key.artist);
-    for entry in entries {
-        let Ok(entry) = entry else { reason = reason.max(SheetMiss::Unreadable); continue };
-        let path = entry.path();
-        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ttml")) {
-            continue;
-        }
-        let mut text = String::new();
-        let parsed = (|| {
-            if !entry.file_type().map_err(|_| SheetMiss::Unreadable)?.is_file() {
-                return Err(SheetMiss::NoTtml);
-            }
-            std::fs::File::open(&path).map_err(|_| SheetMiss::Unreadable)?
-                .take(MAX_SHEET + 1).read_to_string(&mut text).map_err(|_| SheetMiss::Unreadable)?;
-            if text.len() as u64 > MAX_SHEET { return Err(SheetMiss::Unreadable); }
-            parse_melodia(&text, &title, &artist, key.dur_s)
-        })();
-        match parsed {
-            Ok(lyrics) => {
-                let count = lyrics.translations.iter().flatten().count();
-                if best.as_ref().is_none_or(|(n, old)| count > *n || (count == *n && path < old.path)) {
-                    best = Some((count, MelodiaSheet { path, lyrics }));
-                }
-            }
-            Err(miss) => reason = reason.max(miss),
-        }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: SystemTime,
+}
+
+impl FileStamp {
+    fn read(metadata: &std::fs::Metadata) -> Option<Self> {
+        Some(Self { size: metadata.len(), modified: metadata.modified().ok()? })
     }
-    best.map(|(_, sheet)| sheet).ok_or_else(|| reason.describe().into())
+}
+
+struct SheetMetadata {
+    titles: Vec<String>,
+    artists: Vec<String>,
+    timing: Option<(u32, usize)>, // Last timestamp and translated line count
+}
+
+impl SheetMetadata {
+    fn score(&self, title: &str, artist: &[&str], dur_s: u32) -> Result<usize, SheetMiss> {
+        if !self.titles.iter().any(|name| name == title) { return Err(SheetMiss::Title); }
+        if artist.is_empty() || self.artists != artist { return Err(SheetMiss::Artist); }
+        let (last_ms, translations) = self.timing.ok_or(SheetMiss::NoTimedLines)?;
+        if dur_s != 0 && last_ms / 1000 > dur_s.saturating_add(3) { return Err(SheetMiss::Duration); }
+        Ok(translations)
+    }
+}
+
+#[derive(Default)]
+pub struct MelodiaIndex {
+    files: HashMap<PathBuf, (FileStamp, Result<SheetMetadata, SheetMiss>)>,
+    last: Option<(PathBuf, FileStamp, Lrc)>,
+    #[cfg(test)]
+    parsed: usize,
+    #[cfg(test)]
+    bytes_read: usize,
+}
+
+impl MelodiaIndex {
+    /// The cache is keyed by service IDs. Match TTML metadata against the Windows session.
+    pub fn lookup(&mut self, dir: &Path, key: &TrackKey) -> Result<MelodiaSheet, String> {
+        self.lookup_once(dir, key, true)
+    }
+
+    fn lookup_once(&mut self, dir: &Path, key: &TrackKey, retry_changed: bool) -> Result<MelodiaSheet, String> {
+        let entries = std::fs::read_dir(dir).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                self.files.clear();
+                self.last = None;
+            }
+            format!("cache unavailable ({e})")
+        })?;
+        let mut old = std::mem::take(&mut self.files);
+        self.files.reserve(old.len());
+        let mut reason = SheetMiss::NoTtml;
+        let mut candidates = Vec::new();
+        let mut fresh_best = None;
+        let title = normalize_metadata(&key.title);
+        let artist = normalize_metadata(&key.artist);
+        let mut credits: Vec<_> = artist_credits(&artist).collect();
+        credits.sort_unstable();
+
+        for entry in entries {
+            let Ok(entry) = entry else { reason = reason.max(SheetMiss::Unreadable); continue };
+            let path = entry.path();
+            if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ttml")) { continue; }
+            let Ok(metadata) = entry.metadata() else { reason = reason.max(SheetMiss::Unreadable); continue };
+            if !metadata.is_file() { continue; }
+            let stamp = FileStamp::read(&metadata);
+            let cached = old.remove(&path).filter(|(old_stamp, _)| Some(*old_stamp) == stamp);
+            let (metadata, lyrics) = match cached {
+                Some((_, metadata)) => (metadata, None),
+                None => match self.load(&path, stamp) {
+                    Ok((metadata, lyrics)) => (Ok(metadata), Some(lyrics)),
+                    Err(miss) => (Err(miss), None),
+                },
+            };
+            match metadata.as_ref().map_err(|miss| *miss).and_then(|m| m.score(&title, &credits, key.dur_s)) {
+                Ok(score) => {
+                    let rank = (std::cmp::Reverse(score), path.clone());
+                    if let Some(lyrics) = lyrics {
+                        if fresh_best.as_ref().is_none_or(|(best, _)| rank < *best) {
+                            fresh_best = Some((rank.clone(), lyrics));
+                        }
+                    }
+                    candidates.push((rank, stamp));
+                }
+                Err(miss) => reason = reason.max(miss),
+            }
+            // An unreadable file may be temporarily locked by the player.
+            if let Some(stamp) = stamp.filter(|_| !matches!(metadata, Err(SheetMiss::Unreadable | SheetMiss::Changed))) {
+                self.files.insert(path, (stamp, metadata));
+            }
+        }
+
+        if retry_changed && reason == SheetMiss::Changed {
+            return self.lookup_once(dir, key, false);
+        }
+        if self.last.as_ref().is_some_and(|(path, stamp, _)| {
+            self.files.get(path).is_none_or(|(live, _)| live != stamp)
+        }) {
+            self.last = None;
+        }
+        candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (rank, stamp) in candidates {
+            let path = &rank.1;
+            let lyrics = if fresh_best.as_ref().is_some_and(|(best, _)| *best == rank) {
+                fresh_best.take().unwrap().1
+            } else if let Some((_, _, lyrics)) = self.last.as_ref().filter(|(old, version, _)| {
+                old == path && Some(*version) == stamp
+            }) {
+                return Ok(MelodiaSheet { path: path.clone(), lyrics: lyrics.clone() });
+            } else {
+                match self.load(path, stamp).and_then(|(metadata, lyrics)| {
+                    metadata.score(&title, &credits, key.dur_s).map(|_| lyrics)
+                }) {
+                    Ok(lyrics) => lyrics,
+                    Err(miss) => {
+                        self.files.remove(path);
+                        if retry_changed && miss == SheetMiss::Changed {
+                            return self.lookup_once(dir, key, false);
+                        }
+                        reason = reason.max(miss);
+                        continue;
+                    }
+                }
+            };
+            self.last = stamp.map(|stamp| (path.clone(), stamp, lyrics.clone()));
+            return Ok(MelodiaSheet { path: path.clone(), lyrics });
+        }
+        Err(reason.describe().into())
+    }
+
+    fn load(&mut self, path: &Path, expected: Option<FileStamp>) -> Result<(SheetMetadata, Lrc), SheetMiss> {
+        const MAX_SHEET: u64 = 512 * 1024;
+        if expected.is_some_and(|stamp| stamp.size > MAX_SHEET) { return Err(SheetMiss::Unreadable); }
+        let mut text = String::new();
+        let mut file = std::fs::File::open(path).map_err(|_| SheetMiss::Unreadable)?;
+        let check_stamp = |metadata: std::io::Result<std::fs::Metadata>| {
+            if metadata.ok().as_ref().and_then(FileStamp::read) != expected {
+                Err(SheetMiss::Changed)
+            } else {
+                Ok(())
+            }
+        };
+        if expected.is_some() { check_stamp(file.metadata())?; }
+        let count = (&mut file).take(MAX_SHEET + 1).read_to_string(&mut text);
+        if expected.is_some() { check_stamp(std::fs::metadata(path))?; }
+        let count = count.map_err(|_| SheetMiss::Unreadable)?;
+        if count as u64 > MAX_SHEET { return Err(SheetMiss::Unreadable); }
+        #[cfg(test)]
+        {
+            self.bytes_read += count;
+            self.parsed += 1;
+        }
+        parse_melodia(&text)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum SheetMiss { NoTtml, Unreadable, InvalidXml, Title, Artist, NoTimedLines, Duration }
+enum SheetMiss { NoTtml, Unreadable, InvalidXml, Title, Artist, NoTimedLines, Duration, Changed }
 
 impl SheetMiss {
     fn describe(self) -> &'static str {
@@ -67,6 +190,7 @@ impl SheetMiss {
             Self::Artist => "TTML title matches but artist credits differ",
             Self::NoTimedLines => "matching TTML has no timed originals",
             Self::Duration => "matching TTML extends past the track duration",
+            Self::Changed => "TTML changed during lookup",
         }
     }
 }
@@ -80,15 +204,17 @@ fn role<'a>(node: roxmltree::Node<'a, '_>) -> Option<&'a str> {
     node.attributes().find(|attr| attr.name() == "role").map(|attr| attr.value())
 }
 
-fn parse_melodia(text: &str, title: &str, artist: &str, dur_s: u32) -> Result<Lrc, SheetMiss> {
+fn parse_melodia(text: &str) -> Result<(SheetMetadata, Lrc), SheetMiss> {
     let doc = roxmltree::Document::parse(text).map_err(|_| SheetMiss::InvalidXml)?;
     let metadata = |name| doc.descendants().filter_map(move |n| {
         (n.has_tag_name("meta") && n.attribute("key") == Some(name))
             .then(|| n.attribute("value")).flatten()
             .map(normalize_metadata).filter(|value| !value.is_empty())
     });
-    if !metadata("musicName").any(|name| name == title) { return Err(SheetMiss::Title); }
-    if !matches_melodia_artists(metadata("artists").collect(), artist) { return Err(SheetMiss::Artist); }
+    let titles = metadata("musicName").collect();
+    let mut artists: Vec<_> = metadata("artists")
+        .flat_map(|value| artist_credits(&value).map(str::to_owned).collect::<Vec<_>>()).collect();
+    artists.sort_unstable();
     let mut lines = Vec::new();
     for p in doc.descendants().filter(|n| n.has_tag_name("p")) {
         let Some(ms) = p.attribute("begin").and_then(ttml_stamp) else { continue };
@@ -109,24 +235,16 @@ fn parse_melodia(text: &str, title: &str, artist: &str, dur_s: u32) -> Result<Lr
         }
     }
     lines.sort_by_key(|(line, _)| line.0);
-    let Some(last) = lines.last() else { return Err(SheetMiss::NoTimedLines) };
-    if dur_s != 0 && last.0.0 / 1000 > dur_s.saturating_add(3) { return Err(SheetMiss::Duration); }
+    let timing = lines.last().map(|((last, _), _)| {
+        (*last, lines.iter().filter(|(_, translation)| translation.is_some()).count())
+    });
     let (lines, translations) = lines.into_iter().unzip();
-    Ok(Lrc { lines, translations })
+    Ok((SheetMetadata { titles, artists, timing }, Lrc { lines, translations }))
 }
 
 fn artist_credits(value: &str) -> impl Iterator<Item = &str> {
     value.split([',', '、', ';']).flat_map(|credit| credit.split(" / "))
         .map(str::trim).filter(|credit| !credit.is_empty())
-}
-
-// SMTC and AMLL can put the same credits in one string or in separate metadata tags.
-fn matches_melodia_artists(cached: Vec<String>, artist: &str) -> bool {
-    let mut credits: Vec<_> = artist_credits(artist).collect();
-    let mut cached: Vec<_> = cached.iter().flat_map(|credit| artist_credits(credit)).collect();
-    credits.sort_unstable();
-    cached.sort_unstable();
-    !credits.is_empty() && cached == credits
 }
 
 fn ttml_stamp(value: &str) -> Option<u32> {
@@ -213,7 +331,12 @@ mod tests {
     use super::*;
 
     fn parse_fixture(xml: &str, key: &TrackKey) -> Result<Lrc, SheetMiss> {
-        parse_melodia(xml, &normalize_metadata(&key.title), &normalize_metadata(&key.artist), key.dur_s)
+        let (metadata, lyrics) = parse_melodia(xml)?;
+        let artist = normalize_metadata(&key.artist);
+        let mut credits: Vec<_> = artist_credits(&artist).collect();
+        credits.sort_unstable();
+        metadata.score(&normalize_metadata(&key.title), &credits, key.dur_s)?;
+        Ok(lyrics)
     }
 
     #[test]
@@ -281,12 +404,76 @@ mod tests {
         std::fs::write(&translated, xml.replace("{}", r#"<span ttm:role="x-vocal">
             <span ttm:role="x-translation">歌曲</span></span>"#)).unwrap();
         let mut key = TrackKey { title: "迷星叫～ﾗｲﾌﾞ".into(), artist: "Guest，ＭｙＧＯ！！！！！".into(), dur_s: 200 };
-        let found = melodia_cached(&dir, &key).unwrap();
+        let mut index = MelodiaIndex::default();
+        let found = index.lookup(&dir, &key).unwrap();
         assert_eq!(found.path, translated);
         assert_eq!(found.lyrics.lines, [(100, "歌".into())]);
         assert_eq!(found.lyrics.translations, [Some("歌曲".into())]);
         key.artist = "Another artist".into();
-        assert_eq!(melodia_cached(&dir, &key).err().as_deref(), Some("TTML title matches but artist credits differ"));
+        assert_eq!(index.lookup(&dir, &key).err().as_deref(), Some("TTML title matches but artist credits differ"));
+    }
+
+    #[test]
+    fn melodia_index_cold_and_warm() {
+        use std::fs;
+        use std::time::Instant;
+
+        for count in [10, 100, 1_000] {
+            let dir = std::env::temp_dir().join(format!("detent-melodia-{}-{count}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let fixture = |title: &str, start: &str, translation: &str| {
+                let lines: String = (0..40).map(|_| format!(
+                    r#"<p begin="{start}">Original<ttm:span ttm:role="x-translation">{translation}</ttm:span></p>"#
+                )).collect();
+                format!(r#"<tt xmlns:ttm="urn:ttm"><meta key="musicName" value="{title}"/><meta key="artists" value="Other / Singer"/>{lines}</tt>"#)
+            };
+            let a = dir.join("0000.ttml");
+            let b = dir.join("0001.ttml");
+            let mut written = 0;
+            for i in 0..count {
+                let title = if i < 2 { "Match" } else { "Unrelated" };
+                let xml = fixture(title, "1", "");
+                written += xml.len();
+                fs::write(dir.join(format!("{i:04}.ttml")), xml).unwrap();
+            }
+            let mut key = TrackKey { title: "Match".into(), artist: "Singer、Other".into(), dur_s: 10 };
+            let mut index = MelodiaIndex::default();
+            let start = Instant::now();
+            assert_eq!(index.lookup(&dir, &key).unwrap().path, a);
+            let cold = start.elapsed();
+            assert_eq!((index.parsed, index.bytes_read), (count, written));
+            let start = Instant::now();
+            for _ in 0..10 {
+                assert_eq!(index.lookup(&dir, &key).unwrap().path, a);
+            }
+            let warm = start.elapsed() / 10;
+            assert_eq!((index.parsed, index.bytes_read), (count, written));
+            println!("Melodia {count}: cold {cold:?} ({count} parses, {written} bytes), warm {warm:?} (0 parses, 0 bytes)");
+
+            let mtime = fs::metadata(&b).unwrap().modified().unwrap();
+            let change = fs::OpenOptions::new().write(true).open(&b).unwrap();
+            // Change only the mtime, then only the size, and check both invalidations.
+            change.set_times(fs::FileTimes::new().set_modified(mtime - Duration::from_secs(2))).unwrap();
+            assert_eq!(index.lookup(&dir, &key).unwrap().path, a);
+            assert_eq!(index.parsed, count + 1);
+            fs::write(&b, fixture("Match", "1", "Translated")).unwrap();
+            change.set_times(fs::FileTimes::new().set_modified(mtime - Duration::from_secs(2))).unwrap();
+            let sheet = index.lookup(&dir, &key).unwrap();
+            assert_eq!(sheet.path, b);
+            assert_eq!(sheet.lyrics.translations.iter().flatten().count(), 40);
+            assert_eq!(index.parsed, count + 2);
+            fs::write(&b, fixture("Match", "99", "Translated")).unwrap();
+            assert_eq!(index.lookup(&dir, &key).unwrap().path, a);
+            fs::remove_file(&a).unwrap();
+            assert_eq!(index.lookup(&dir, &key).err().as_deref(), Some(SheetMiss::Duration.describe()));
+            assert!(!index.files.contains_key(&a));
+            key.dur_s = 0;
+            assert_eq!(index.lookup(&dir, &key).unwrap().path, b);
+            drop(change);
+            fs::remove_dir_all(&dir).unwrap();
+            assert!(index.lookup(&dir, &key).is_err());
+            assert!(index.files.is_empty() && index.last.is_none());
+        }
     }
 
     #[test]
