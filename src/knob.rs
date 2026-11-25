@@ -3,6 +3,7 @@
 
 use detent::link::{Background, Cover, FwTimeouts, Session, Snapshot, UsbResumed};
 use detent::protocol::{Msg, BLE_BACKGROUND_EDGE, COVER_CHUNK, MAX_VERSION, MEDIA_BACKGROUND_EDGE, PID, VID};
+use detent::usb_discovery::{Identity as Endpoint, PortBackoff};
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -172,11 +173,6 @@ fn drain(rx: &Receiver<Out>) {
     }
 }
 
-struct Endpoint {
-    name: String,
-    serial: Option<String>,
-}
-
 trait LinkIo: Read + Write {}
 impl<T: Read + Write> LinkIo for T {}
 type WiredIo = Box<dyn LinkIo + Send>;
@@ -194,17 +190,15 @@ impl<T: Read + Write> Verified<T> {
     }
 }
 
-impl Endpoint {
-    fn open(&self) -> io::Result<WiredIo> {
-        if let Some(addr) = self.name.strip_prefix("tcp:") {
-            return Ok(Box::new(open_tcp(addr)?));
-        }
-        let mut port = serialport::new(&self.name, 115_200).timeout(Duration::from_secs(2)).open()?;
-        // TinyUSB's CDC only sends once the host raises DTR.
-        port.write_data_terminal_ready(true)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("couldn't raise DTR: {e}")))?;
-        Ok(Box::new(Port(port)))
+fn open_wired(endpoint: &Endpoint) -> io::Result<WiredIo> {
+    if let Some(addr) = endpoint.name.strip_prefix("tcp:") {
+        return Ok(Box::new(open_tcp(addr)?));
     }
+    let mut port = serialport::new(&endpoint.name, 115_200).timeout(Duration::from_secs(2)).open()?;
+    // TinyUSB's CDC only sends once the host raises DTR.
+    port.write_data_terminal_ready(true)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("couldn't raise DTR: {e}")))?;
+    Ok(Box::new(Port(port)))
 }
 
 struct Wired {
@@ -212,19 +206,32 @@ struct Wired {
     link: Verified<WiredIo>,
 }
 
-fn connect_wired(target: Option<&Endpoint>, deadline: Option<Instant>) -> Option<Wired> {
-    let endpoint = find_port(target)?;
-    let result = endpoint.open().and_then(|io| {
-        let limit = Instant::now() + HELLO_TIMEOUT;
-        Verified::open(io, deadline.map_or(limit, |end| end.min(limit)))
-    });
-    match result {
-        Ok(link) => Some(Wired { endpoint, link }),
-        Err(error) => {
-            crate::winutil::log(&format!("knob: {}: {error}", endpoint.name));
-            None
+fn connect_wired(
+    target: Option<&Endpoint>, deadline: Option<Instant>, backoff: &Mutex<PortBackoff>,
+) -> Option<Wired> {
+    let mut backoff = backoff.lock().unwrap();
+    backoff.prune(Instant::now());
+    for endpoint in find_ports(target) {
+        let now = Instant::now();
+        if deadline.is_some_and(|end| end <= now) {
+            break;
+        }
+        if !backoff.ready(&endpoint.name, now) {
+            continue;
+        }
+        let result = open_wired(&endpoint).and_then(|io| {
+            let limit = Instant::now() + HELLO_TIMEOUT;
+            Verified::open(io, deadline.map_or(limit, |end| end.min(limit)))
+        });
+        match result {
+            Ok(link) => return Some(Wired { endpoint, link }),
+            Err(error) => {
+                crate::winutil::log(&format!("knob: {}: {error}", endpoint.name));
+                backoff.failed(endpoint.name, Instant::now());
+            }
         }
     }
+    None
 }
 
 /// A slow or unresponsive CDC endpoint must not stop polling Bluetooth.
@@ -232,12 +239,13 @@ fn connect_wired(target: Option<&Endpoint>, deadline: Option<Instant>) -> Option
 struct UsbProbe {
     result: Option<Receiver<Option<Wired>>>,
     next: Instant,
+    backoff: Arc<Mutex<PortBackoff>>,
 }
 
 #[cfg(feature = "experimental-ble")]
 impl UsbProbe {
-    fn new() -> Self {
-        Self { result: None, next: Instant::now() + RECONNECT_INTERVAL }
+    fn new(backoff: Arc<Mutex<PortBackoff>>) -> Self {
+        Self { result: None, next: Instant::now(), backoff }
     }
 
     fn poll(&mut self) -> Option<Wired> {
@@ -256,8 +264,9 @@ impl UsbProbe {
         if wired.is_some() || self.result.is_some() { return wired; }
         if Instant::now() >= self.next {
             let (tx, rx) = mpsc::sync_channel(1);
+            let backoff = self.backoff.clone();
             let worker = thread::Builder::new().name("knob-usb-probe".into())
-                .spawn(move || { let _ = tx.send(connect_wired(None, None)); });
+                .spawn(move || { let _ = tx.send(connect_wired(None, None, &backoff)); });
             match worker {
                 Ok(_) => self.result = Some(rx),
                 Err(error) => {
@@ -270,27 +279,24 @@ impl UsbProbe {
     }
 }
 
-fn find_port(target: Option<&Endpoint>) -> Option<Endpoint> {
+fn find_ports(target: Option<&Endpoint>) -> Vec<Endpoint> {
     // For testing with tools/fake_knob.py: a virtual COM port (which has no VID/PID), or tcp:host:port
     if let Some(p) = std::env::var_os("DETENT_KNOB_PORT") {
         let name = p.to_string_lossy().into_owned();
-        return target.is_none_or(|t| t.name == name).then_some(Endpoint { name, serial: None });
+        return target.is_none_or(|t| t.name == name).then_some(Endpoint { name, serial: None }).into_iter().collect();
     }
-    serialport::available_ports().ok()?.into_iter().find_map(|p| match p.port_type {
+    serialport::available_ports().unwrap_or_default().into_iter().filter_map(|p| match p.port_type {
         serialport::SerialPortType::UsbPort(u) if u.vid == VID && u.pid == PID => {
             // The knob uses a 12-digit hex USB serial. Windows may expose only the composite
             // interface instance instead, in which case use the original COM name.
             let serial = u.serial_number
                 .filter(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                 .map(|s| s.to_ascii_uppercase());
-            let same = target.is_none_or(|t| match &t.serial {
-                Some(id) => serial.as_ref() == Some(id),
-                None => p.port_name == t.name,
-            });
-            same.then_some(Endpoint { name: p.port_name, serial })
+            let endpoint = Endpoint { name: p.port_name, serial };
+            target.is_none_or(|t| t.matches(&endpoint)).then_some(endpoint)
         }
         _ => None,
-    })
+    }).collect()
 }
 
 #[derive(Default)]
@@ -508,13 +514,14 @@ pub fn start(
         let mut replacement: Option<Wired> = None;
         let mut generation = 0u64;
         let mut reopen_wired = false;
+        let backoff = Arc::new(Mutex::new(PortBackoff::default()));
         #[cfg(feature = "experimental-ble")]
         let bluetooth = std::env::var_os("DETENT_KNOB_PORT").is_none()
             && std::env::var("DETENT_KNOB_BLE").as_deref() == Ok("1");
         #[cfg(feature = "experimental-ble")]
         let bluetooth_id = std::env::var("DETENT_KNOB_BLE_ID").ok();
         #[cfg(feature = "experimental-ble")]
-        let mut probe = UsbProbe::new();
+        let mut probe = UsbProbe::new(backoff.clone());
         #[cfg(feature = "experimental-ble")]
         let mut try_bluetooth_first = false;
         loop {
@@ -529,7 +536,7 @@ pub fn start(
                 #[cfg(feature = "experimental-ble")]
                 if probe.result.is_some() { return probe.poll(); }
                 let same_knob = std::mem::take(&mut reopen_wired) || pending.is_some();
-                connect_wired(target.as_ref().filter(|_| same_knob), pending.as_ref().map(|p| p.deadline))
+                connect_wired(target.as_ref().filter(|_| same_knob), pending.as_ref().map(|p| p.deadline), &backoff)
             });
             if let Some(Wired { endpoint, link }) = wired {
                 let result = run_connection(link, Transport::Usb, &snap, &rx, &on_msg, &on_conn,
@@ -545,7 +552,7 @@ pub fn start(
                 #[cfg(feature = "experimental-ble")]
                 if bluetooth && pending.is_none() {
                     try_bluetooth_first = true;
-                    probe = UsbProbe::new();
+                    probe = UsbProbe::new(backoff.clone());
                     continue;
                 }
             } else {
@@ -558,8 +565,18 @@ pub fn start(
                 #[cfg(feature = "experimental-ble")]
                 if bluetooth && pending.is_none() {
                     let started = Instant::now();
-                    let result = crate::knob_ble::GattPort::open(bluetooth_id.as_deref())
-                        .and_then(|io| Verified::open(io, Instant::now() + HELLO_TIMEOUT));
+                    let mut promote = || {
+                        if replacement.is_none() { replacement = probe.promote(); }
+                        replacement.is_some()
+                    };
+                    let result = crate::knob_ble::GattPort::open(bluetooth_id.as_deref(), &mut promote)
+                        .and_then(|io| {
+                            let mut session = Session::new(io)?;
+                            let hello = session.await_hello_until(Instant::now() + HELLO_TIMEOUT, &mut promote,
+                                || thread::sleep(Duration::from_millis(2)))?;
+                            Ok(Verified { session, hello })
+                        });
+                    if replacement.is_some() { continue; }
                     match result {
                         Ok(link) => {
                             crate::winutil::log(&format!("knob: Bluetooth HELLO after {} ms", started.elapsed().as_millis()));
@@ -820,7 +837,7 @@ mod tests {
             let link = Verified::open(io, Instant::now() + Duration::from_secs(1)).ok()?;
             Some(Wired { endpoint: Endpoint { name: "mock".into(), serial: None }, link })
         }
-        let mut probe = UsbProbe::new();
+        let mut probe = UsbProbe::new(backoff.clone());
         let (tx, rx) = mpsc::channel();
         probe.result = Some(rx);
         assert!(probe.promote().is_none()); // USB response is pending; continue serving Bluetooth.

@@ -87,7 +87,16 @@ impl<T: Read + Write> Session<T> {
 
     /// Waits for a compatible HELLO and keeps frames that arrived after it for the live session.
     pub fn await_hello(&mut self, deadline: Instant) -> io::Result<Msg> {
+        self.await_hello_until(deadline, || false, || std::thread::sleep(Duration::from_millis(2)))
+    }
+
+    pub fn await_hello_until(
+        &mut self, deadline: Instant, mut cancelled: impl FnMut() -> bool, mut wait: impl FnMut(),
+    ) -> io::Result<Msg> {
         loop {
+            if cancelled() {
+                return Err(io::Error::new(ErrorKind::Interrupted, "knob HELLO interrupted"));
+            }
             if Instant::now() >= deadline {
                 return Err(io::Error::new(ErrorKind::TimedOut, "knob HELLO timed out"));
             }
@@ -102,7 +111,7 @@ impl<T: Read + Write> Session<T> {
             }
             self.pending = self.read_frames()?.into();
             if self.pending.is_empty() {
-                std::thread::sleep(Duration::from_millis(2));
+                wait();
             }
         }
     }
@@ -386,6 +395,18 @@ mod tests {
 
     fn hello(proto: u8) -> Msg {
         Msg::Hello { proto, version: "0.4.0".into(), caps: 0 }
+    }
+
+    #[test]
+    fn usb_promotion_interrupts_a_pending_hello() {
+        let mut session = Session::new(Pipe::default()).unwrap();
+        let mut checks = 0;
+        let cancelled = || {
+            checks += 1;
+            checks == 3
+        };
+        let err = session.await_hello_until(Instant::now() + Duration::from_secs(1), cancelled, || {}).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Interrupted);
     }
 
     #[test]

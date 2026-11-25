@@ -60,14 +60,26 @@ impl WriteTiming {
 fn win_error(e: windows::core::Error) -> io::Error { io::Error::other(e) }
 
 fn complete<T: RuntimeType + 'static>(op: IAsyncOperation<T>, deadline: Instant) -> io::Result<T> {
-    while op.Status().map_err(win_error)? == AsyncStatus::Started {
+    complete_until(op, deadline, &mut || false)
+}
+
+fn complete_until<T: RuntimeType + 'static>(
+    op: IAsyncOperation<T>, deadline: Instant, cancelled: &mut impl FnMut() -> bool,
+) -> io::Result<T> {
+    loop {
+        if cancelled() {
+            let _ = op.Cancel();
+            return Err(io::Error::new(ErrorKind::Interrupted, "USB knob is ready"));
+        }
+        if op.Status().map_err(win_error)? != AsyncStatus::Started {
+            return op.GetResults().map_err(win_error);
+        }
         if Instant::now() >= deadline {
             let _ = op.Cancel();
             return Err(io::Error::new(ErrorKind::TimedOut, "Windows GATT operation timed out"));
         }
         thread::sleep(Duration::from_millis(10));
     }
-    op.GetResults().map_err(win_error)
 }
 
 fn require_success(status: GattCommunicationStatus) -> io::Result<()> {
@@ -93,11 +105,13 @@ impl Drop for Apartment {
     fn drop(&mut self) { unsafe { RoUninitialize() }; }
 }
 
-fn characteristic(service: &GattDeviceService, id: GUID, deadline: Instant) -> io::Result<GattCharacteristic> {
-    let found = complete(
+fn characteristic(
+    service: &GattDeviceService, id: GUID, deadline: Instant, cancelled: &mut impl FnMut() -> bool,
+) -> io::Result<GattCharacteristic> {
+    let found = complete_until(
         service.GetCharacteristicsForUuidWithCacheModeAsync(id, BluetoothCacheMode::Uncached)
             .map_err(win_error)?,
-        deadline,
+        deadline, cancelled,
     )?;
     require_success(found.Status().map_err(win_error)?)?;
     let chars = found.Characteristics().map_err(win_error)?;
@@ -141,15 +155,15 @@ pub struct GattPort {
 impl GattPort {
     /// Open the paired device selected by its exact Windows ID, or the only
     /// paired device named Knob. Never pair or pick among ambiguous matches.
-    pub fn open(selected_id: Option<&str>) -> io::Result<Self> {
+    pub fn open(selected_id: Option<&str>, cancelled: &mut impl FnMut() -> bool) -> io::Result<Self> {
         let apartment = Apartment::enter()?;
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true).map_err(win_error)?;
-        let devices = complete(
+        let devices = complete_until(
             DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
                 &selector, None, DeviceInformationKind::AssociationEndpoint,
             ).map_err(win_error)?,
-            deadline,
+            deadline, cancelled,
         )?;
         let mut matches = Vec::new();
         for item in devices {
@@ -167,13 +181,13 @@ impl GattPort {
             [] => return Err(io::Error::new(ErrorKind::NotFound, "no paired BLE knob")),
             _ => return Err(io::Error::new(ErrorKind::InvalidInput, "set DETENT_KNOB_BLE_ID to the exact paired Windows device ID")),
         };
-        let device = complete(BluetoothLEDevice::FromIdAsync(id).map_err(win_error)?, deadline)?;
+        let device = complete_until(BluetoothLEDevice::FromIdAsync(id).map_err(win_error)?, deadline, cancelled)?;
         // Windows can reject an uncached service lookup on the paired knob.
         // Characteristic discovery and the protocol handshake still use the live link.
-        let found = complete(
+        let found = complete_until(
             device.GetGattServicesForUuidWithCacheModeAsync(SERVICE, BluetoothCacheMode::Cached)
                 .map_err(win_error)?,
-            deadline,
+            deadline, cancelled,
         )?;
         require_success(found.Status().map_err(win_error)?)?;
         let services = found.Services().map_err(win_error)?;
@@ -181,8 +195,8 @@ impl GattPort {
             return Err(io::Error::new(ErrorKind::NotFound, "missing or ambiguous knob BLE service"));
         }
         let service = services.GetAt(0).map_err(win_error)?;
-        let rx = characteristic(&service, RX, deadline)?;
-        let tx = characteristic(&service, TX, deadline)?;
+        let rx = characteristic(&service, RX, deadline, cancelled)?;
+        let tx = characteristic(&service, TX, deadline, cancelled)?;
         let session = service.Session().map_err(win_error)?;
         let (queue, incoming) = mpsc::sync_channel(32);
         let bad_stream = Arc::new(AtomicBool::new(false));
@@ -209,8 +223,8 @@ impl GattPort {
         let mut notifications = Notifications { characteristic: tx, token, enabled: false };
         let subscribe = notifications.characteristic.WriteClientCharacteristicConfigurationDescriptorAsync(Cccd::Notify)
             .map_err(win_error)?;
-        require_success(complete(subscribe, deadline)?)?;
-        notifications.enabled = true;
+        notifications.enabled = true; // clean up even if USB wins just as the write completes
+        require_success(complete_until(subscribe, deadline, cancelled)?)?;
         Ok(Self { write_timing: WriteTiming::default(), _notifications: notifications, rx, session, _service: service, device, incoming,
                   bad_stream, partial: Vec::new(), offset: 0, _apartment: apartment })
     }
