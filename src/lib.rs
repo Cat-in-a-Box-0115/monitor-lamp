@@ -16,3 +16,9 @@ pub mod wake;
 pub mod miio;
 pub mod setup;
 pub mod media_watch;
+pub mod popup_position;
+pub mod knob_session;
+pub mod knob_transport;
+
+#[cfg(test)]
+mod popup_keyboard_tests;

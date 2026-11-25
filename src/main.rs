@@ -15,6 +15,8 @@ mod lamp;
 mod media;
 mod popup;
 mod stats;
+mod tray;
+mod ui_callbacks;
 mod winutil;
 
 slint::include_modules!();
@@ -25,9 +27,9 @@ use lamp::{Lamp, State};
 use detent::latest::Latest;
 use detent::power_request::{PowerRequests, Request};
 use serde_json::json;
+use detent::apps::turn_mode_index;
 use detent::settings::{self, Settings};
-use slint::{Color, ComponentHandle, Model, ModelRc, VecModel};
-use std::cell::RefCell;
+use slint::{Color, ComponentHandle, ModelRc, VecModel};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -82,10 +84,6 @@ static APP: OnceLock<App> = OnceLock::new();
 
 pub(crate) fn app() -> &'static App {
     APP.get().expect("app not initialised")
-}
-
-thread_local! {
-    static TRAY_CIRCADIAN: RefCell<Option<tray_icon::menu::CheckMenuItem>> = const { RefCell::new(None) };
 }
 
 // --- helpers -------------------------------------------------------------
@@ -539,8 +537,6 @@ fn update_firmware() {
     }
 }
 
-const APP_RULE_MODES: [&str; 5] = ["volume", "scroll", "zoom", "sideways", "surfaceDial"];
-
 fn app_mode_rows(rules: &[detent::apps::AppRule]) -> ModelRc<AppMode> {
     ModelRc::new(VecModel::from_iter(rules.iter().map(|rule| {
         let name = detent::apps::display_name(&rule.exe);
@@ -553,7 +549,7 @@ fn app_mode_rows(rules: &[detent::apps::AppRule]) -> ModelRc<AppMode> {
         AppMode {
             app: name.into(),
             exe: rule.exe.clone().into(),
-            mode: APP_RULE_MODES.iter().position(|&mode| mode == rule.mode).unwrap_or(0) as i32,
+            mode: turn_mode_index(&rule.mode) as i32,
         }
     })))
 }
@@ -561,108 +557,6 @@ fn app_mode_rows(rules: &[detent::apps::AppRule]) -> ModelRc<AppMode> {
 fn publish_rules(ui: &AppWindow, rules: Vec<detent::apps::AppRule>) {
     ui.set_app_modes(app_mode_rows(&rules));
     companion::set_rules(rules);
-}
-
-fn wire_popup(p: &Popup, ui: &AppWindow) {
-    let w = ui.as_weak();
-    let pw = p.as_weak();
-    p.on_main_toggled({
-        let w = w.clone();
-        move |v| w.unwrap().invoke_main_toggled(v)
-    });
-    p.on_bg_toggled({
-        let w = w.clone();
-        move |v| w.unwrap().invoke_bg_toggled(v)
-    });
-    p.on_auto_clicked({
-        let w = w.clone();
-        move || w.unwrap().invoke_auto_clicked()
-    });
-    p.on_bright_moved({
-        let w = w.clone();
-        move |v| {
-            let ui = w.unwrap();
-            ui.set_main_bright(v);
-            ui.invoke_main_bright_moved(v);
-        }
-    });
-    p.on_temp_moved({
-        let w = w.clone();
-        move |v| {
-            let ui = w.unwrap();
-            ui.set_main_temp(v);
-            ui.invoke_main_temp_moved(v);
-        }
-    });
-    p.on_media(|i| {
-        media::key(match i {
-            0 => media::MediaKey::Prev,
-            2 => media::MediaKey::Next,
-            _ => media::MediaKey::PlayPause,
-        })
-    });
-    let open = {
-        let (w, pw) = (w.clone(), pw.clone());
-        move || {
-            if let Some(p) = pw.upgrade() {
-                popup::hide(&p);
-            }
-            let ui = w.unwrap();
-            ui.set_view(0);
-            show_window(&ui);
-        }
-    };
-    p.on_bg_options(open.clone());
-    p.on_open_window(open);
-    p.on_screen_moved(|v| companion::set_monitor(v.round().clamp(0.0, 100.0) as u8));
-
-    ui.on_update_firmware(|| {
-        let ui = app().ui.unwrap();
-        if ui.get_knob_wired() && !ui.get_fw_busy() {
-            ui.set_fw_busy(true);
-            thread::spawn(update_firmware);
-        }
-    });
-
-    ui.on_provision(|ssid, pass| {
-        let ui = app().ui.unwrap();
-        let st = settings();
-        let msg = if ui.get_fw_busy() {
-            "Wait for the firmware update to finish."
-        } else {
-            match detent::setup::provision(ssid.to_string(), pass.to_string(), &st.ip, &st.token) {
-                Err(message) => message,
-                Ok(details) => {
-                    if companion::provision(details) {
-                        ui.set_wifi_summary(format!("{ssid} · Join requested").into());
-                        ui.set_provision_result("Setup sent. Check the knob for its Wi-Fi connection.".into());
-                        return true;
-                    }
-                    "Connect the knob over USB first."
-                }
-            }
-        };
-        ui.set_provision_result(msg.into());
-        false
-    });
-    ui.on_weather_location(|lat, lon| {
-        let ui = app().ui.unwrap();
-        let coordinates = lat.trim().parse::<f64>().ok().zip(lon.trim().parse::<f64>().ok());
-        let msg = match coordinates {
-            _ if ui.get_fw_busy() => "Wait for the firmware update to finish.",
-            Some((lat, lon)) if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) => {
-                if companion::set_weather_location(lat, lon) {
-                    ui.set_weather_summary(format!("{lat:.6}, {lon:.6} · Last sent").into());
-                    ui.set_weather_result("Waiting for the knob to save the location…".into());
-                    return true;
-                }
-                "Connect the knob over USB first."
-            }
-            _ => "Enter latitude and longitude in decimal degrees.",
-        };
-        ui.set_weather_result(msg.into());
-        false
-    });
 }
 
 fn apply_state(ui: &AppWindow, s: &State) {
@@ -797,11 +691,8 @@ fn show_settings(ui: &AppWindow) {
     ui.set_sync_smooth(st.sync_smoothing as f32);
     ui.set_sync_smooth_label(SMOOTH_LABELS[st.sync_smoothing.min(10) as usize].into());
     show_circadian(ui);
-    TRAY_CIRCADIAN.with(|t| {
-        if let Some(item) = t.borrow().as_ref() {
-            item.set_checked(c.enabled);
-        }
-    });
+
+    tray::set_circadian_checked(c.enabled);
 }
 
 fn apply_loaded_settings(ui: &AppWindow) {
@@ -1069,363 +960,6 @@ fn test_lamp_settings(ip: String, token: String) {
     }
 }
 
-fn wire_callbacks(ui: &AppWindow) {
-    let w = ui.as_weak();
-
-    ui.on_retry(poll_state);
-
-    let u = w.clone();
-    ui.on_main_toggled(move |on| {
-        let ui = u.unwrap();
-        let seq = touched();
-        let request = begin_power(on);
-        ui.set_main_on(on);
-        thread::spawn(move || {
-            let s = set_power(request, on, Some(false), false, 300);
-            ui_do(move |ui| {
-                if let Some(s) = s {
-                    if app().input_seq.load(Ordering::SeqCst) == seq {
-                        request.run(|| apply_state(ui, &s));
-                    }
-                }
-            });
-        });
-    });
-
-    let u = w.clone();
-    ui.on_main_bright_moved(move |v| {
-        touched();
-        let bright = v.round() as u32;
-        change_settings(Some(settings::SLIDER_SAVE_DELAY), |s| s.user_brightness = Some(bright));
-        show_bright_label(&u.unwrap());
-        app().send_bright.push(bright);
-    });
-
-    let u = w.clone();
-    ui.on_main_temp_moved(move |v| {
-        touched();
-        let ui = u.unwrap();
-        let k = v.round() as u32;
-        ui.set_main_tint(kelvin_color(k));
-        // Picking a temperature by hand takes over from time-of-day lighting
-        if settings().circadian.enabled {
-            update_settings(true, |s| s.circadian.enabled = false);
-            show_settings(&ui);
-        }
-        app().send_temp.push(k);
-    });
-
-    let u = w.clone();
-    ui.on_auto_clicked(move || {
-        let ui = u.unwrap();
-        set_circadian_enabled(&ui, !settings().circadian.enabled);
-    });
-
-    let u = w.clone();
-    ui.on_bg_toggled(move |on| {
-        touched();
-        let ui = u.unwrap();
-        ui.set_bg_on(on);
-        if !on {
-            stop_sync(&ui);
-            if app().flow.running() {
-                stop_flow(&ui);
-            }
-        }
-        thread::spawn(move || {
-            let _ = app().lamp.call("bg_set_power", json!([if on { "on" } else { "off" }, "smooth", 300]));
-        });
-    });
-
-    ui.on_bg_bright_moved(|v| {
-        touched();
-        app().send_bg_bright.push(v.round() as u32);
-    });
-
-    let u = w.clone();
-    ui.on_hue_moved(move |h| {
-        touched();
-        set_bg_color(&u.unwrap(), hue_to_rgb(h as f64), false);
-    });
-
-    let u = w.clone();
-    ui.on_pick_color(move |c| {
-        touched();
-        set_bg_color(&u.unwrap(), rgb_of(c), true);
-    });
-
-    let u = w.clone();
-    ui.on_custom_hex(move |t| {
-        let hex = t.trim().trim_start_matches('#');
-        if let (6, Ok(rgb)) = (hex.len(), u32::from_str_radix(hex, 16)) {
-            touched();
-            set_bg_color(&u.unwrap(), rgb, true);
-        }
-    });
-
-    let u = w.clone();
-    ui.on_mode_selected(move |i| {
-        let ui = u.unwrap();
-        if i != 2 {
-            stop_sync(&ui);
-        }
-        ui.set_mode(i);
-    });
-
-    let u = w.clone();
-    ui.on_flow_picked(move |name| start_flow(&u.unwrap(), &name));
-
-    let u = w.clone();
-    ui.on_sync_clicked(move || {
-        let ui = u.unwrap();
-        if app().sync.running() { stop_sync(&ui) } else { start_sync(&ui) }
-    });
-
-    ui.set_knob_colours(ModelRc::new(VecModel::from_iter(detent::settings::KNOB_COLOURS.map(|(name, rgb)| KnobColour {
-        name: name.into(), fill: slint::Color::from_argb_encoded(0xff00_0000 | rgb),
-    }))));
-    let u = w.clone();
-    ui.on_set_knob_colour(move |index| {
-        let index = index as usize;
-        if index < detent::settings::KNOB_COLOURS.len() {
-            let st = update_settings(true, |s| s.knob_colour = index);
-            companion::set_knob_accent(st.knob_accent());
-            show_settings(&u.unwrap());
-        }
-    });
-
-    let u = w.clone();
-    ui.on_set_bool(move |key, v| {
-        let ui = u.unwrap();
-        if key == "circadian.enabled" {
-            set_circadian_enabled(&ui, v);
-            return;
-        }
-        update_settings(true, |s| match key.as_str() {
-            "openAtLogin" => s.open_at_login = v,
-            "startHidden" => s.start_hidden = v,
-            "closeToTray" => s.close_to_tray = v,
-            "lyricTranslations" => s.lyric_translations = v,
-            "showBrowserMedia" => s.show_browser_media = v,
-            "onAtLogin" => s.on_at_login = v,
-            "offAtShutdown" => s.off_at_shutdown = v,
-            "sleepWake" => s.sleep_wake = v,
-            "lockUnlock" => s.lock_unlock = v,
-            "backlightWithMain" => s.backlight_with_main = v,
-            "circadian.dim" => s.circadian.dim = v,
-            _ => {}
-        });
-        if key == "openAtLogin" && is_installed() {
-            winutil::set_autostart(v);
-        }
-        if key == "showBrowserMedia" {
-            media::refresh();
-        }
-        if key == "circadian.dim" {
-            *app().circ_last.lock().unwrap() = (None, None);
-            thread::spawn(apply_circadian);
-        }
-        show_settings(&ui);
-    });
-
-    let u = w.clone();
-    ui.on_set_number(move |key, v, done| {
-        let ui = u.unwrap();
-        let n = v.round() as u32;
-        let st = update_settings(done, |s| match key.as_str() {
-            "flowSpeed" => s.flow_speed = n,
-            "syncSmoothing" => s.sync_smoothing = n,
-            "circadian.windDown" => s.circadian.wind_down = n,
-            "circadian.dayTemp" => s.circadian.day_temp = n,
-            "circadian.nightTemp" => s.circadian.night_temp = n,
-            "circadian.nightLevel" => s.circadian.night_level = n,
-            _ => {}
-        });
-        match key.as_str() {
-            "flowSpeed" => app().flow.set_speed(n),
-            "syncSmoothing" => {
-                app().sync.smoothing.store(n, Ordering::Relaxed);
-                ui.set_sync_smooth_label(SMOOTH_LABELS[n.min(10) as usize].into());
-            }
-            _ => {
-                show_curve(&ui, &st.circadian);
-                if done {
-                    show_circadian(&ui);
-                    thread::spawn(apply_circadian);
-                }
-            }
-        }
-    });
-
-    let u = w.clone();
-    ui.on_set_text(move |key, t| {
-        let t = t.trim().to_string();
-        if circadian::to_minutes(&t).is_none() {
-            return;
-        }
-        update_settings(true, |s| match key.as_str() {
-            "circadian.wake" => s.circadian.wake = t,
-            "circadian.bed" => s.circadian.bed = t,
-            _ => {}
-        });
-        show_circadian(&u.unwrap());
-        thread::spawn(apply_circadian);
-    });
-
-    let u = w.clone();
-    ui.on_save_lamp(move |ip, token| {
-        let ui = u.unwrap();
-        if ui.get_lamp_testing() {
-            return;
-        }
-        match detent::setup::lamp_credentials(&ip, &token) {
-            Ok((ip, token)) => {
-                ui.set_lamp_testing(true);
-                ui.set_lamp_test("Connecting…".into());
-                thread::spawn(move || test_lamp_settings(ip, token));
-            }
-            Err(message) => ui.set_lamp_test(message.into()),
-        }
-    });
-
-    ui.on_open_log(|| winutil::open_path(&winutil::log_file()));
-
-    let u = w.clone();
-    ui.on_settings_opened(move || {
-        let ui = u.unwrap();
-        let size = ui.window().size().to_logical(ui.window().scale_factor());
-        if size.width < 760.0 || size.height < 560.0 {
-            ui.window().set_size(slint::LogicalSize::new(size.width.max(760.0), size.height.max(560.0)));
-        }
-        show_settings(&ui);
-    });
-
-    let u = w.clone();
-    ui.on_set_app_mode(move |exe, mode| {
-        let Some(&setting) = APP_RULE_MODES.get(mode as usize) else { return };
-        let rules = {
-            let mut st = app().settings.lock().unwrap();
-            if detent::apps::set_rule_mode(&mut st.app_modes, &exe, setting) {
-                persist_settings(&st, Duration::ZERO);
-                st.app_modes.clone()
-            } else {
-                return;
-            }
-        };
-        let model = u.unwrap().get_app_modes();
-        if let Some((i, mut row)) = model.iter().enumerate().find(|(_, row)| row.exe.eq_ignore_ascii_case(&exe)) {
-            row.mode = mode;
-            model.set_row_data(i, row);
-        }
-        companion::set_rules(rules);
-    });
-
-    ui.on_open_settings_file(|| {
-        let path = settings::file();
-        if path.is_file() {
-            winutil::open_path(&path);
-        } else {
-            update_settings(true, |_| {});
-            thread::spawn(move || {
-                app().settings_writer.flush();
-                if path.is_file() {
-                    ui_do(move |_| winutil::open_path(&path));
-                }
-            });
-        }
-    });
-
-    ui.window().on_close_requested(|| {
-        app().visible.store(false, Ordering::Relaxed);
-        if !settings().close_to_tray {
-            quit();
-        }
-        slint::CloseRequestResponse::HideWindow
-    });
-}
-
-fn tray_icon_image() -> Option<tray_icon::Icon> {
-    let mut dec = png::Decoder::new(std::io::Cursor::new(include_bytes!("../assets/tray@2x.png")));
-    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
-    let mut reader = dec.read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).ok()?;
-    buf.truncate(info.buffer_size());
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => buf,
-        png::ColorType::GrayscaleAlpha => buf.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
-        _ => return None,
-    };
-    tray_icon::Icon::from_rgba(rgba, info.width, info.height).ok()
-}
-
-fn create_tray() -> Option<tray_icon::TrayIcon> {
-    use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-
-    let open = MenuItem::new("Open Detent", true, None);
-    let on = MenuItem::new("Lamp on", true, None);
-    let off = MenuItem::new("Lamp off", true, None);
-    let sync = MenuItem::new("Screen sync", true, None);
-    let circ = CheckMenuItem::new("Time-of-day lighting", true, settings().circadian.enabled, None);
-    let open_log = MenuItem::new("Open log", true, None);
-    let quit_item = MenuItem::new("Quit", true, None);
-    let menu = Menu::new();
-    menu.append_items(&[
-        &open,
-        &PredefinedMenuItem::separator(),
-        &on,
-        &off,
-        &sync,
-        &PredefinedMenuItem::separator(),
-        &circ,
-        &PredefinedMenuItem::separator(),
-        &open_log,
-        &quit_item,
-    ])
-    .ok()?;
-
-    let ids = [open.id(), on.id(), off.id(), sync.id(), circ.id(), open_log.id(), quit_item.id()].map(|i| i.clone());
-    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-        let Some(which) = ids.iter().position(|id| *id == e.id) else { return };
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(ui) = app().ui.upgrade() else { return };
-            match which {
-                0 => show_window(&ui),
-                1 => {
-                    request_power(true, None, false, 300);
-                }
-                2 => {
-                    request_power(false, None, false, 300);
-                }
-                3 => {
-                    if app().sync.running() { stop_sync(&ui) } else { start_sync(&ui) }
-                }
-                4 => set_circadian_enabled(&ui, !settings().circadian.enabled),
-                5 => winutil::open_path(&winutil::log_file()),
-                _ => quit(),
-            }
-        });
-    }));
-    TrayIconEvent::set_event_handler(Some(|e: TrayIconEvent| {
-        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-            let _ = slint::invoke_from_event_loop(|| {
-                if let (Some(ui), Some(p)) = (app().ui.upgrade(), app().popup.upgrade()) {
-                    popup::toggle(&p, &ui);
-                }
-            });
-        }
-    }));
-
-    let mut b = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("Detent").with_menu_on_left_click(false);
-    if let Some(icon) = tray_icon_image() {
-        b = b.with_icon(icon);
-    }
-    let tray = b.build().map_err(|e| log(&format!("tray: {e}"))).ok()?;
-    TRAY_CIRCADIAN.with(|t| *t.borrow_mut() = Some(circ));
-    Some(tray)
-}
-
 /// Background checks: the lamp every 30s (keeps the status honest, reconnects
 /// after network hiccups, and keeps the handshake fresh so the instant "off"
 /// at sign-out can be sent), time-of-day every minute, and the shown state
@@ -1577,9 +1111,9 @@ fn main() {
         dry_run: std::env::var_os("LAMP_DRY_RUN").is_some(),
     });
 
-    wire_callbacks(&ui);
-    wire_popup(&pop, &ui);
-    let tray = create_tray();
+    ui_callbacks::wire_callbacks(&ui);
+    ui_callbacks::wire_popup(&pop, &ui);
+    let tray = tray::create_tray();
     apply_loaded_settings(&ui);
     let startup_request = if at_login && on_at_login {
         begin_power(true)

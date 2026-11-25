@@ -1,0 +1,22 @@
+import { Section, Card, ToggleRow } from "shared.slint";
+import { Prefs } from "types.slint";
+
+export component MediaSettings inherits Section {
+    in property <Prefs> prefs;
+    callback set-bool(string, bool);
+
+    title: "Now playing";
+    Card {
+        ToggleRow {
+            label: "Show lyric translations";
+            checked: root.prefs.lyric-translations;
+            divider: true;
+            toggled(v) => { root.set-bool("lyricTranslations", v); }
+        }
+        ToggleRow {
+            label: "Show browser media";
+            checked: root.prefs.show-browser-media;
+            toggled(v) => { root.set-bool("showBrowserMedia", v); }
+        }
+    }
+}

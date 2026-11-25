@@ -3,21 +3,18 @@
 
 use crate::{app, AppWindow, Popup};
 use slint::{ComponentHandle, PhysicalPosition, Timer, TimerMode};
-use std::cell::{Cell, RefCell};
+use detent::popup_position::WorkArea;
+use std::cell::Cell;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{HWND, RECT};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, SetForegroundWindow, SystemParametersInfoW, SM_CXSCREEN, SPI_GETWORKAREA,
-};
-
-const MARGIN: f32 = 12.0;
+use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
 thread_local! {
     static TIMER: Timer = Timer::default();
     static HWND_CACHE: Cell<Option<HWND>> = const { Cell::new(None) };
     static HIDDEN_AT: Cell<Option<Instant>> = const { Cell::new(None) };
     static AWAY_TICKS: Cell<u32> = const { Cell::new(0) };
-    static LAST_SIZE: RefCell<(u32, u32)> = const { RefCell::new((0, 0)) };
 }
 
 fn hwnd() -> Option<HWND> {
@@ -29,22 +26,23 @@ fn hwnd() -> Option<HWND> {
     })
 }
 
-/// Bottom-right corner of the work area (or top-right when the taskbar is at the top)
-fn place(p: &Popup) {
-    let sf = p.window().scale_factor();
-    let size = p.window().size();
-    let (w, h) = if size.width > 0 { (size.width, size.height) } else { LAST_SIZE.with(|s| *s.borrow()) };
-    LAST_SIZE.with(|s| *s.borrow_mut() = (w, h));
-    let mut wa = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    unsafe {
-        if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut _, 0) == 0 {
-            wa.right = GetSystemMetrics(SM_CXSCREEN);
-        }
+fn work_area((x, y): (i32, i32)) -> Option<WorkArea> {
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..unsafe { std::mem::zeroed() } };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return None;
     }
-    let m = (MARGIN * sf) as i32;
-    let x = wa.right - w as i32 - m;
-    let y = if wa.top > 0 { wa.top + m } else { wa.bottom - h as i32 - m };
-    p.window().set_position(PhysicalPosition::new(x, y));
+    let area = info.rcWork;
+    Some(WorkArea { left: area.left, top: area.top, right: area.right, bottom: area.bottom })
+}
+
+fn place(p: &Popup, area: WorkArea, click: (i32, i32)) {
+    let window = p.window();
+    let (x, y) = area.popup_origin(click, (p.get_popup_width(), p.get_popup_height()), window.scale_factor());
+    let position = PhysicalPosition::new(x, y);
+    if window.position() != position {
+        window.set_position(position);
+    }
 }
 
 /// Copies the lamp state from the window (which the rest of the app keeps current)
@@ -76,7 +74,7 @@ pub fn hide(p: &Popup) {
 }
 
 /// Tray left click: open, or close if open
-pub fn toggle(p: &Popup, ui: &AppWindow) {
+pub fn toggle(p: &Popup, ui: &AppWindow, click: (i32, i32)) {
     if p.window().is_visible() {
         hide(p);
         return;
@@ -88,12 +86,18 @@ pub fn toggle(p: &Popup, ui: &AppWindow) {
     mirror(p, ui);
     // The window may have been hidden for hours: read the lamp now, and every few seconds while open
     crate::refresh_shown_state();
-    place(p);
+    let area = work_area(click);
+    if let Some(area) = area {
+        place(p, area, click);
+    }
     let _ = p.show();
-    place(p);
+    if let Some(area) = area {
+        place(p, area, click);
+    }
     if let Some(h) = hwnd() {
         unsafe { SetForegroundWindow(h) };
     }
+    p.invoke_focus_first();
     AWAY_TICKS.with(|a| a.set(0));
     let (pw, uw) = (p.as_weak(), ui.as_weak());
     let ticks = Cell::new(0u32);
@@ -105,6 +109,11 @@ pub fn toggle(p: &Popup, ui: &AppWindow) {
                 crate::refresh_shown_state();
             }
             mirror(&p, &ui);
+            // Slint updates the scale after crossing monitors, and the layout can
+            // grow or shrink when media or monitor brightness appears or disappears.
+            if let Some(area) = area {
+                place(&p, area, click);
+            }
             // Hide once focus has been elsewhere for two ticks
             let fg = unsafe { GetForegroundWindow() };
             let away = hwnd().map_or(false, |h| fg != h);

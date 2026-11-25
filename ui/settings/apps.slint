@@ -1,0 +1,39 @@
+import { ComboBox } from "std-widgets.slint";
+import { Section, SettingsText, Secondary, SettingsButton, Card, SettingsRow, CardNote } from "shared.slint";
+import { AppMode } from "types.slint";
+
+export component AppSettings inherits Section {
+    in property <[AppMode]> app-modes;
+    in property <[string]> mode-names;
+    callback set-app-mode(string, int);
+    callback open-settings-file();
+
+    title: "Turn modes";
+    Card {
+        for rule in root.app-modes: SettingsRow {
+            divider: true;
+            SettingsText { text: rule.app; horizontal-stretch: 1; overflow: elide; }
+            ComboBox {
+                y: (parent.height - self.height) / 2;
+                height: 32px;
+                width: 164px;
+                model: root.mode-names;
+                current-index: rule.mode;
+                accessible-label: rule.app + " turn mode";
+                selected => { root.set-app-mode(rule.exe, self.current-index); }
+            }
+        }
+        if root.app-modes.length == 0: SettingsRow {
+            Secondary { text: "No app-specific turn modes are configured."; }
+        }
+        SettingsRow {
+            Rectangle { horizontal-stretch: 1; }
+            SettingsButton {
+                label: "Open settings file";
+                link: true;
+                activate => { root.open-settings-file(); }
+            }
+        }
+        CardNote { text: "If you edit settings.json directly, restart Detent to load your changes."; }
+    }
+}

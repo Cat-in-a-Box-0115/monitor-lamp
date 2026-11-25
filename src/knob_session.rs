@@ -1,0 +1,614 @@
+//! Transport-independent session dispatch, firmware confirmation, and artwork scheduling.
+
+use crate::link::{Background, Cover, FwTimeouts, Session, Snapshot};
+use crate::protocol::{Msg, BLE_BACKGROUND_EDGE, COVER_CHUNK, MAX_VERSION, MEDIA_BACKGROUND_EDGE};
+use std::io::{self, Read, Write};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Supplies time and the backend's wait for outbound work. An empty queue
+/// lets the session service one artwork chunk before checking live traffic again.
+pub trait Runtime {
+    fn now(&self) -> Instant;
+    fn receive(&self, rx: &Receiver<Out>, transport: Transport, art_pending: bool) -> Result<Out, TryRecvError>;
+    fn log(&self, message: &str);
+}
+
+pub enum Out {
+    Msg(Msg),
+    Wired { msg: Msg, generation: u64 },
+    Media { now: Msg, source: Msg, clear_lyrics: bool, cover: Option<Cover>, background: Option<Background> },
+    /// A new knob firmware image and its version; `report` follows the update
+    Firmware { image: Vec<u8>, version: String, generation: u64, report: Report },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    Usb,
+    Bluetooth,
+}
+
+impl Transport {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Usb => "USB",
+            Self::Bluetooth => "Bluetooth",
+        }
+    }
+
+    fn sends_live_message(self, msg: &Msg) -> bool {
+        self == Self::Usb || matches!(msg, Msg::NowPlaying { .. } | Msg::MediaSource { .. }
+            | Msg::UiAccent { .. } | Msg::Lyrics { .. } | Msg::LyricsTranslated { .. } | Msg::LyricsNone
+            | Msg::PcStats { .. } | Msg::AudioApps(_) | Msg::Mic { .. } | Msg::Monitor { .. }
+            | Msg::Focus { .. } | Msg::DialMode { .. } | Msg::Volume { .. })
+    }
+
+    fn receives_live_message(self, msg: &Msg) -> bool {
+        self == Self::Usb || matches!(msg,
+            Msg::LampState { .. } | Msg::SetAppVolume { .. } | Msg::SetMic { .. }
+            | Msg::SetMonitor { .. } | Msg::Turn { .. } | Msg::ScopedTurn { .. }
+            | Msg::SetDialMode { .. } | Msg::Seek { .. } | Msg::MediaControl { .. })
+            || matches!(msg, Msg::Log(text) if text.starts_with("BLE heap "))
+    }
+}
+
+pub enum FwEvent {
+    Preparing,
+    Progress(usize, usize),
+    Rebooting { acknowledged: bool },
+    Updated,
+    RolledBack(String),
+    Unconfirmed(String),
+    Failed(String),
+}
+
+type Report = Box<dyn Fn(FwEvent) + Send>;
+
+pub struct Confirmation {
+    report: Report,
+    previous: String,
+    expected: String,
+    last_seen: Option<String>,
+    pub deadline: Instant,
+}
+
+impl Confirmation {
+    fn observe(&mut self, version: &str) -> bool {
+        if self.expected.len() <= MAX_VERSION && self.previous != self.expected && version == self.expected {
+            return true;
+        }
+        self.last_seen = Some(version.into());
+        false
+    }
+
+    fn expire(&self) -> FwEvent {
+        if self.expected.len() > MAX_VERSION {
+            return FwEvent::Unconfirmed(format!("image version {} exceeds HELLO's {MAX_VERSION}-byte limit; full build identity cannot be checked", self.expected));
+        }
+        match &self.last_seen {
+            Some(version) if self.previous == self.expected && version == &self.expected => {
+                FwEvent::Unconfirmed(format!("both builds report {version}"))
+            }
+            Some(version) if !version.is_empty() && version == &self.previous => FwEvent::RolledBack(version.clone()),
+            Some(version) if !version.is_empty() => FwEvent::Unconfirmed(format!("the knob reported {version}")),
+            _ => FwEvent::Unconfirmed("no compatible firmware version received after reconnecting".into()),
+        }
+    }
+}
+
+pub fn expire_confirmation(runtime: &impl Runtime, pending: &mut Option<Confirmation>) {
+    if pending.as_ref().is_some_and(|p| runtime.now() >= p.deadline) {
+        let p = pending.take().unwrap();
+        runtime.log(&format!("knob: confirmation timed out, expected {}, last HELLO version {:?}", p.expected, p.last_seen));
+        (p.report)(p.expire());
+    }
+}
+
+pub fn drain(rx: &Receiver<Out>) {
+    while let Ok(o) = rx.try_recv() {
+        if let Out::Firmware { report, .. } = o {
+            report(FwEvent::Failed("the knob disconnected".into()));
+        }
+    }
+}
+
+pub struct Verified<T: Read + Write> {
+    session: Session<T>,
+    hello: Msg,
+}
+
+impl<T: Read + Write> Verified<T> {
+    pub fn open(io: T, deadline: Instant) -> io::Result<Self> {
+        Self::open_with(io, |session| session.await_hello(deadline))
+    }
+
+    pub fn open_with(io: T, handshake: impl FnOnce(&mut Session<T>) -> io::Result<Msg>) -> io::Result<Self> {
+        let mut session = Session::new(io)?;
+        let hello = handshake(&mut session)?;
+        Ok(Self { session, hello })
+    }
+}
+
+#[derive(Default)]
+struct Artwork {
+    track_id: u32,
+    background: Option<ArtImage>,
+    cover: Option<ArtImage>,
+}
+
+struct ArtImage {
+    art: Cover,
+    next: usize,
+    started: Option<Instant>,
+}
+
+impl Artwork {
+    fn queue(&mut self, track_id: u32, cover: Option<Cover>, background: Option<Background>, transport: Transport) {
+        if self.track_id != track_id {
+            *self = Self { track_id, ..Self::default() };
+        }
+        if let Some((id, px)) = background.filter(|(id, _)| self.background.as_ref().is_none_or(|b| b.art.0 != *id)) {
+            let (edge, pixels) = if transport == Transport::Bluetooth {
+                const ROW_BYTES: usize = MEDIA_BACKGROUND_EDGE as usize * 2;
+                // The image is already blurred. Sample alternate rows and columns in RGB565.
+                let small: Vec<_> = px.chunks_exact(2 * ROW_BYTES).flat_map(|rows| {
+                    rows[..ROW_BYTES].chunks_exact(4).flat_map(|pixels| pixels[..2].iter().copied())
+                }).collect();
+                (BLE_BACKGROUND_EDGE, small.into())
+            } else {
+                (MEDIA_BACKGROUND_EDGE, px)
+            };
+            self.background = Some(ArtImage::new((id, edge, edge, pixels)));
+        }
+        if let Some(art) = cover.filter(|(id, ..)| self.cover.as_ref().is_none_or(|c| c.art.0 != *id)) {
+            self.cover = Some(ArtImage::new(art));
+        }
+    }
+
+    fn pending(&mut self) -> Option<(&mut ArtImage, bool)> {
+        if let Some(image) = self.background.as_mut().filter(|image| !image.done()) {
+            return Some((image, true));
+        }
+        self.cover.as_mut().filter(|image| !image.done()).map(|image| (image, false))
+    }
+}
+
+impl ArtImage {
+    fn new(art: Cover) -> Self { Self { art, next: 0, started: None } }
+
+    fn done(&self) -> bool { self.next * COVER_CHUNK >= self.art.3.len() }
+
+    fn send_chunk<T: Read + Write>(
+        &mut self, runtime: &impl Runtime, s: &mut Session<T>, background: bool, transport: Transport,
+    ) -> io::Result<()> {
+        let (art_id, w, h, pixels) = &self.art;
+        let start = self.next * COVER_CHUNK;
+        let data = pixels[start..(start + COVER_CHUNK).min(pixels.len())].to_vec();
+        let chunk = self.next as u16;
+        let chunks = pixels.len().div_ceil(COVER_CHUNK) as u16;
+        let (art_id, w, h) = (*art_id, *w, *h);
+        let msg = if background { Msg::MediaBackground { art_id, w, h, chunk, chunks, data } }
+                  else { Msg::Cover { art_id, w, h, chunk, chunks, data } };
+        let started = *self.started.get_or_insert_with(|| runtime.now());
+        s.send(&msg)?;
+        self.next += 1;
+        if self.done() {
+            let kind = if background { "background" } else { "cover" };
+            runtime.log(&format!("knob: {} {kind} {art_id:08x} {w}x{h} ({} bytes) sent in {} ms",
+                transport.label(), self.art.3.len(), runtime.now().saturating_duration_since(started).as_millis()));
+        }
+        Ok(())
+    }
+}
+
+fn track_id(source: Option<&Msg>) -> u32 {
+    match source { Some(Msg::MediaSource { track_id, .. }) => *track_id, _ => 0 }
+}
+
+fn serve<T: Read + Write, W>(
+    runtime: &impl Runtime,
+    s: &mut Session<T>,
+    rx: &Receiver<Out>,
+    on_msg: &impl Fn(Msg),
+    version_before: &str,
+    generation: u64,
+    transport: Transport,
+    on_conn: &impl Fn(Option<Transport>, u64),
+    pending: &mut Option<Confirmation>,
+    promote: &mut impl FnMut() -> Option<W>,
+    mut artwork: Artwork,
+) -> io::Result<Option<W>> {
+    if transport == Transport::Usb { s.watch_usb_resume(); }
+    let allow_art = transport == Transport::Usb || s.supports_ble_art();
+    loop {
+        expire_confirmation(runtime, pending);
+        if let Some(wired) = promote() { return Ok(Some(wired)); }
+        for m in s.poll()? {
+            if transport.receives_live_message(&m) { on_msg(m); }
+        }
+        match runtime.receive(rx, transport, artwork.pending().is_some()) {
+            Ok(Out::Msg(m)) if transport.sends_live_message(&m) => s.send(&m)?,
+            Ok(Out::Wired { msg, generation: target }) if transport == Transport::Usb && target == generation => s.send(&msg)?,
+            Ok(Out::Media { now, source, clear_lyrics, cover, background }) => {
+                s.send(&now)?;
+                s.send(&source)?;
+                if clear_lyrics { s.send(&Msg::LyricsNone)?; }
+                if allow_art {
+                    let background = background.filter(|_| transport == Transport::Bluetooth || s.supports_media_ext());
+                    artwork.queue(track_id(Some(&source)), cover, background, transport);
+                }
+            }
+            Ok(Out::Firmware { image, version, generation: requested, report }) => {
+                if transport != Transport::Usb {
+                    report(FwEvent::Failed("connect the knob over USB to update its firmware".into()));
+                    continue;
+                }
+                if requested != generation {
+                    report(FwEvent::Failed("the knob connection changed; select the image again".into()));
+                    continue;
+                }
+                if pending.is_some() {
+                    report(FwEvent::Failed("still confirming the previous update".into()));
+                    continue;
+                }
+                runtime.log(&format!("knob: updating firmware to {version} ({} bytes)", image.len()));
+                on_conn(None, generation);
+                report(FwEvent::Preparing);
+                let transfer = s.update_firmware(
+                    &image, FwTimeouts::default(), &mut |a, b| report(FwEvent::Progress(a, b)),
+                    &mut |m| on_msg(m),
+                    &mut |phase, elapsed| runtime.log(&format!("knob: {phase} after {} ms", elapsed.as_millis())),
+                );
+                if let Err(e) = &transfer {
+                    runtime.log(&format!("knob: firmware transfer: {}", e.text));
+                }
+                match transfer {
+                    Err(e) if !e.unconfirmed => report(FwEvent::Failed(e.text)),
+                    result => {
+                        report(FwEvent::Rebooting { acknowledged: result.is_ok() });
+                        *pending = Some(Confirmation {
+                            report,
+                            previous: version_before.into(),
+                            expected: version,
+                            last_seen: None,
+                            deadline: runtime.now() + CONFIRM_TIMEOUT,
+                        });
+                    }
+                }
+                return Ok(None);
+            }
+            Ok(_) => {}
+            Err(TryRecvError::Disconnected) => return Ok(None),
+            Err(TryRecvError::Empty) => {
+                if let Some((image, background)) = artwork.pending() {
+                    image.send_chunk(runtime, s, background, transport)?;
+                }
+            }
+        }
+    }
+}
+
+pub fn run_connection<T: Read + Write, W>(
+    runtime: &impl Runtime,
+    mut link: Verified<T>,
+    transport: Transport,
+    snap: &Mutex<Snapshot>,
+    rx: &Receiver<Out>,
+    on_msg: &impl Fn(Msg),
+    on_conn: &impl Fn(Option<Transport>, u64),
+    generation: &mut u64,
+    pending: &mut Option<Confirmation>,
+    promote: &mut impl FnMut() -> Option<W>,
+) -> io::Result<Option<W>> {
+    let Msg::Hello { version, .. } = &link.hello else { unreachable!() };
+    expire_confirmation(runtime, pending);
+    if transport == Transport::Usb && pending.as_mut().is_some_and(|p| p.observe(version)) {
+        let p = pending.take().unwrap();
+        runtime.log(&format!("knob: reboot confirmed, firmware {version}"));
+        (p.report)(FwEvent::Updated);
+    }
+    drain(rx);
+    let mut current = snap.lock().unwrap().clone();
+    let mut artwork = Artwork::default();
+    if transport == Transport::Bluetooth { current.time = None; }
+    link.session.send_snapshot(&current)?;
+    *generation = generation.wrapping_add(1);
+    runtime.log(&format!("knob: connected over {}", transport.label()));
+    on_conn(Some(transport), *generation);
+    on_msg(link.hello.clone());
+    if transport == Transport::Usb || link.session.supports_ble_art() {
+        artwork.queue(track_id(current.media_source.as_ref()), current.cover.take(),
+            current.media_background.take().filter(|_| transport == Transport::Bluetooth || link.session.supports_media_ext()),
+            transport);
+    }
+    let result = serve(runtime, &mut link.session, rx, on_msg, version, *generation,
+                       transport, on_conn, pending, promote, artwork);
+    runtime.log(&format!("knob: disconnected from {}", transport.label()));
+    on_conn(None, *generation);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use crate::link::UsbResumed;
+    use std::sync::{mpsc, Arc};
+
+    struct TestRuntime {
+        now: Cell<Instant>,
+        log: RefCell<Vec<String>>,
+    }
+
+    impl TestRuntime {
+        fn new() -> Self {
+            Self { now: Cell::new(Instant::now()), log: RefCell::new(Vec::new()) }
+        }
+
+        fn advance(&self, duration: Duration) {
+            self.now.set(self.now.get() + duration);
+        }
+    }
+
+    impl Runtime for TestRuntime {
+        fn now(&self) -> Instant { self.now.get() }
+
+        fn receive(&self, rx: &Receiver<Out>, _: Transport, _: bool) -> Result<Out, TryRecvError> {
+            rx.try_recv()
+        }
+
+        fn log(&self, message: &str) {
+            self.log.borrow_mut().push(message.into());
+        }
+    }
+
+
+    struct MemoryIo(Arc<Mutex<Vec<u8>>>);
+    impl Read for MemoryIo {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "no incoming bytes"))
+        }
+    }
+    impl Write for MemoryIo {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    struct RecordingIo<'a> { input: &'a mut io::Cursor<Vec<u8>>, output: Arc<Mutex<Vec<u8>>> }
+    impl Read for RecordingIo<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.input.read(buf) }
+    }
+    impl Write for RecordingIo<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.output.lock().unwrap().write(buf) }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    struct ScriptedIo(io::Cursor<Vec<u8>>);
+    impl Read for ScriptedIo {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.0.read(buf) }
+    }
+    impl Write for ScriptedIo {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> { Ok(buf.len()) }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+    impl ScriptedIo {
+        fn with_messages(messages: &[Msg]) -> Self {
+            Self(io::Cursor::new(messages.iter().flat_map(crate::protocol::encode).collect()))
+        }
+    }
+
+    fn confirmation(previous: &str, expected: &str) -> Confirmation {
+        Confirmation {
+            report: Box::new(|_| {}),
+            previous: previous.into(), expected: expected.into(), last_seen: None,
+            deadline: Instant::now() + CONFIRM_TIMEOUT,
+        }
+    }
+
+    #[test]
+    fn transfer_completion_waits_for_a_different_matching_boot_version() {
+        let mut pending = confirmation("255dddd", "new-build");
+        assert!(matches!(pending.expire(), FwEvent::Unconfirmed(_)));
+        assert!(!pending.observe("255dddd"));
+        assert!(matches!(pending.expire(), FwEvent::RolledBack(v) if v == "255dddd"));
+        assert!(!pending.observe("other-build"));
+        assert!(matches!(pending.expire(), FwEvent::Unconfirmed(_)));
+        assert!(pending.observe("new-build"));
+    }
+
+    #[test]
+    fn reinstalling_an_identically_named_build_cannot_prove_success() {
+        let mut pending = confirmation("same-name", "same-name");
+        assert!(!pending.observe("same-name"));
+        assert!(matches!(pending.expire(), FwEvent::Unconfirmed(reason) if reason.contains("both builds")));
+    }
+
+    #[test]
+    fn long_build_versions_cannot_be_confirmed_from_a_shared_wire_prefix() {
+        let prefix = "123456789012345";
+        let mut pending = confirmation(prefix, "123456789012345-build-b");
+        assert!(!pending.observe(prefix));
+        assert!(matches!(pending.expire(), FwEvent::Unconfirmed(reason) if reason.contains("full build identity")));
+    }
+
+    #[test]
+    fn stale_picker_request_never_reaches_another_verified_session() {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let io = MemoryIo(bytes.clone());
+        let mut session = Session::new(io).unwrap();
+        bytes.lock().unwrap().clear(); // Disregard Detent's initial HELLO.
+        let (tx, rx) = mpsc::channel();
+        let result = Arc::new(Mutex::new(None));
+        let reported = result.clone();
+        tx.send(Out::Firmware { image: vec![], version: "new".into(), generation: 1,
+            report: Box::new(move |event| *reported.lock().unwrap() = Some(event)) }).unwrap();
+        drop(tx);
+        serve::<_, ()>(&TestRuntime::new(), &mut session, &rx, &|_| {}, "old", 2, Transport::Usb, &|_, _| {}, &mut None, &mut || None, Artwork::default()).unwrap();
+        assert!(bytes.lock().unwrap().is_empty());
+        assert!(matches!(&*result.lock().unwrap(), Some(FwEvent::Failed(reason)) if reason.contains("connection changed")));
+    }
+
+    #[test]
+    fn bluetooth_snapshot_and_live_art_follow_track_metadata_and_yield_to_live_messages() {
+        check_art_scheduling(Transport::Bluetooth, 60, 8);
+    }
+
+    #[test]
+    fn wired_snapshot_and_live_art_follow_track_metadata_and_yield_to_live_messages() {
+        check_art_scheduling(Transport::Usb, 120, 29);
+    }
+
+    #[test]
+    fn artwork_deduplicates_within_a_track_and_restarts_after_track_change() {
+        let mut artwork = Artwork::default();
+        let cover = || Some((1, 1, 1, Arc::from([0, 0])));
+        artwork.queue(1, cover(), None, Transport::Usb);
+        artwork.pending().unwrap().0.next = 1;
+        artwork.queue(1, cover(), None, Transport::Usb);
+        assert!(artwork.pending().is_none());
+        artwork.queue(2, cover(), None, Transport::Usb);
+        assert_eq!(artwork.pending().unwrap().0.next, 0);
+    }
+
+    fn check_art_scheduling(transport: Transport, edge: u16, chunks: usize) {
+        let volume = Msg::Volume { value: Some(48), muted: false };
+        let accent = Msg::UiAccent { rgb: 0x9b7bff };
+        let focus = Msg::Focus { mode: 1, label: "Browser".into() };
+        let dial = Msg::DialMode { mode: 2, app: "Browser".into(), focus_id: 4 };
+        let lyric = Msg::LyricsTranslated { line_id: 7, prev: "".into(), cur: "星が降る".into(),
+            next: "".into(), translation: "星星落下".into() };
+        let metadata = |track_id| (
+            Msg::NowPlaying { playing: true, pos_ms: 0, dur_ms: 3000, title: format!("Track {track_id}"), artist: "Artist".into() },
+            Msg::MediaSource { track_id, name: "Melodia".into(), can_seek: true, accent: 0, },
+        );
+        let (now, source) = metadata(1);
+        let background = |id| Some((id, vec![42; usize::from(MEDIA_BACKGROUND_EDGE).pow(2) * 2].into()));
+        let snapshot = Mutex::new(Snapshot {
+            time: Some(Msg::Time { unix: 5, tz_min: 0 }), now: Some(now), media_source: Some(source),
+            cover: Some((1, 1, 1, Arc::from([0, 0]))), media_background: background(1),
+            ui_accent: 0x9b7bff, lyrics: lyric.clone(), focus: Some(focus.clone()), dial_mode: Some(dial.clone()),
+            ..Default::default()
+        });
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let mut io = ScriptedIo::with_messages(&[Msg::Hello { proto: crate::protocol::PROTO_VER,
+            version: "test".into(), caps: crate::protocol::CAP_MEDIA_EXT | crate::protocol::CAP_BLE_ART | crate::protocol::CAP_DIAL_MODE }]);
+        let link = Verified::open(RecordingIo { input: &mut io.0, output: bytes.clone() },
+            Instant::now() + Duration::from_secs(1)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut tx = Some(tx);
+        let mut switched = false;
+        let mut remaining_polls = 150;
+        let decode = || crate::protocol::Decoder::new().push(&bytes.lock().unwrap());
+        run_connection::<_, ()>(&TestRuntime::new(), link, transport, &snapshot, &rx, &|_| {}, &|connected, _| {
+            if connected.is_some() {
+                let messages = decode();
+                assert!(messages.contains(&focus) && messages.contains(&dial));
+                assert!(!messages.iter().any(|m| matches!(m, Msg::Cover { .. } | Msg::MediaBackground { .. })));
+            }
+        }, &mut 0, &mut None, &mut || {
+            remaining_polls -= 1;
+            assert!(remaining_polls > 0, "test did not finish its artwork");
+            match decode().last() {
+                Some(Msg::MediaBackground { art_id: 1, chunk: 0, .. }) if !switched => {
+                    let sender = tx.as_ref().unwrap();
+                    if transport == Transport::Bluetooth {
+                        sender.send(Out::Msg(Msg::Time { unix: 5, tz_min: 0 })).unwrap();
+                        sender.send(Out::Wired {
+                            msg: Msg::WeatherLocation { lat: "1".into(), lon: "2".into() }, generation: 1,
+                        }).unwrap();
+                    }
+                    sender.send(Out::Msg(volume.clone())).unwrap();
+                    sender.send(Out::Msg(lyric.clone())).unwrap();
+                    let (now, source) = metadata(2);
+                    sender.send(Out::Media { now, source, clear_lyrics: true,
+                        cover: Some((2, 150, 150, vec![0; 45_000].into())), background: background(2) }).unwrap();
+                    switched = true;
+                }
+                Some(Msg::Cover { art_id: 2, chunk, chunks, .. }) if *chunk + 1 == *chunks => drop(tx.take()),
+                _ => {}
+            }
+            None
+        }).unwrap();
+        let mut messages = decode();
+        if transport == Transport::Usb {
+            assert!(matches!(messages.remove(1), Msg::Time { .. }));
+        }
+        assert!(matches!(messages[0], Msg::Hello { .. }));
+        assert!(matches!(messages[1], Msg::NowPlaying { .. }));
+        assert!(matches!(messages[2], Msg::MediaSource { track_id: 1, .. }));
+        assert_eq!(messages[3], lyric);
+        assert_eq!(messages[4], accent);
+        assert_eq!(messages[5], focus);
+        assert_eq!(messages[6], dial);
+        assert!(matches!(messages[7], Msg::MediaBackground { art_id: 1, w, h, chunk: 0, chunks: n, .. } if w == edge && h == edge && usize::from(n) == chunks));
+        assert_eq!(messages[8], volume);
+        assert_eq!(messages[9], lyric);
+        assert!(matches!(messages[10], Msg::NowPlaying { .. }));
+        assert!(matches!(messages[11], Msg::MediaSource { track_id: 2, .. }));
+        assert_eq!(messages[12], Msg::LyricsNone);
+        assert!(messages[13..13 + chunks].iter().all(|msg| matches!(msg, Msg::MediaBackground { art_id: 2, .. })));
+        assert_eq!(messages[13 + chunks..].len(), 44);
+        assert!(messages[13 + chunks..].iter().all(|msg| matches!(msg, Msg::Cover { art_id: 2, .. })));
+    }
+
+    #[test]
+    fn wired_resume_requires_a_new_verified_session() {
+        let hello = Msg::Hello {
+            proto: crate::protocol::PROTO_VER,
+            version: "test".into(),
+            caps: crate::protocol::CAP_USB_RESUME,
+        };
+        let io = ScriptedIo::with_messages(&[hello.clone(), hello]);
+        let mut link = Verified::open(io, Instant::now() + Duration::from_secs(1)).unwrap();
+        let (_tx, rx) = mpsc::channel();
+        let error = serve::<_, ()>(&TestRuntime::new(), &mut link.session, &rx, &|_| {}, "test", 1, Transport::Usb,
+                          &|_, _| {}, &mut None, &mut || None, Artwork::default())
+            .err().expect("the resumed wired session must reopen");
+        assert!(error.get_ref().is_some_and(|inner| inner.is::<UsbResumed>()));
+    }
+
+    #[test]
+    fn bluetooth_ignores_pre_hello_controls_and_wired_status_frames() {
+        let hello = Msg::Hello { proto: crate::protocol::PROTO_VER, version: "test".into(), caps: 0 };
+        let live_turn = Msg::ScopedTurn { mode: 1, steps: 1, focus_id: 9 };
+        let io = ScriptedIo::with_messages(&[
+            Msg::ScopedTurn { mode: 1, steps: 5, focus_id: 9 }, hello,
+            Msg::FwStatus { state: 2, offset: 1, text: "irrelevant".into() },
+            Msg::Log("Weather location saved".into()), live_turn.clone(),
+        ]);
+        let mut link = Verified::open(io, Instant::now() + Duration::from_secs(1)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        let seen = Mutex::new(Vec::new());
+        serve::<_, ()>(&TestRuntime::new(), &mut link.session, &rx, &|msg| seen.lock().unwrap().push(msg), "test", 1,
+              Transport::Bluetooth, &|_, _| {}, &mut None, &mut || None, Artwork::default()).unwrap();
+        assert_eq!(*seen.lock().unwrap(), [live_turn]);
+    }
+
+    #[test]
+    fn artwork_timing_and_firmware_confirmation_use_the_supplied_clock() {
+        let runtime = TestRuntime::new();
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let mut session = Session::new(MemoryIo(bytes)).unwrap();
+        let mut image = ArtImage::new((1, 1, 1, vec![0; COVER_CHUNK + 2].into()));
+        image.send_chunk(&runtime, &mut session, false, Transport::Usb).unwrap();
+        assert!(runtime.log.borrow().is_empty());
+        runtime.advance(Duration::from_millis(125));
+        image.send_chunk(&runtime, &mut session, false, Transport::Usb).unwrap();
+        assert!(runtime.log.borrow()[0].ends_with("sent in 125 ms"));
+
+        let mut pending = Some(confirmation("old", "new"));
+        pending.as_mut().unwrap().deadline = runtime.now() + CONFIRM_TIMEOUT;
+        expire_confirmation(&runtime, &mut pending);
+        assert!(pending.is_some());
+        runtime.advance(CONFIRM_TIMEOUT);
+        expire_confirmation(&runtime, &mut pending);
+        assert!(pending.is_none());
+    }
+}

@@ -1,0 +1,45 @@
+import { Secondary, SettingsButton, Section, Card, SettingsRow, ToggleRow } from "shared.slint";
+import { Prefs } from "types.slint";
+
+export component GeneralSettings inherits Section {
+    in property <Prefs> prefs;
+    callback set-bool(string, bool);
+
+    title: "Startup and window";
+    Card {
+        ToggleRow {
+            label: "Start with Windows";
+            checked: root.prefs.open-at-login;
+            divider: true;
+            toggled(v) => { root.set-bool("openAtLogin", v); }
+        }
+        ToggleRow {
+            label: "Start hidden";
+            checked: root.prefs.start-hidden;
+            divider: true;
+            toggled(v) => { root.set-bool("startHidden", v); }
+        }
+        ToggleRow {
+            label: "Keep running when closed";
+            checked: root.prefs.close-to-tray;
+            toggled(v) => { root.set-bool("closeToTray", v); }
+        }
+    }
+}
+
+export component GeneralFooter inherits VerticalLayout {
+    in property <string> version;
+    callback open-log();
+
+    padding-left: 20px;
+    padding-right: 20px;
+    padding-bottom: 10px;
+    SettingsRow {
+        Secondary { text: "Detent " + root.version; horizontal-stretch: 1; }
+        SettingsButton {
+            label: "Open log";
+            link: true;
+            activate => { root.open-log(); }
+        }
+    }
+}

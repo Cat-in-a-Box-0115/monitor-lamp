@@ -103,14 +103,23 @@ pub fn default_rules() -> Vec<AppRule> {
     ]
 }
 
-fn mode_code(mode: &str) -> u8 {
-    match mode {
-        "scroll" => MODE_SCROLL,
-        "zoom" => MODE_ZOOM,
-        "sideways" => MODE_SIDEWAYS,
-        "surfaceDial" => MODE_SURFACE_DIAL,
-        _ => MODE_VOLUME,
-    }
+pub struct TurnMode {
+    pub setting: &'static str,
+    pub label: &'static str,
+    pub code: u8,
+}
+
+// Order in the Settings picker. Its first row is the fallback for unknown saved modes.
+pub const TURN_MODES: [TurnMode; 5] = [
+    TurnMode { setting: "volume", label: "Volume", code: MODE_VOLUME },
+    TurnMode { setting: "scroll", label: "Scroll", code: MODE_SCROLL },
+    TurnMode { setting: "zoom", label: "Zoom", code: MODE_ZOOM },
+    TurnMode { setting: "sideways", label: "Horizontal scroll", code: MODE_SIDEWAYS },
+    TurnMode { setting: "surfaceDial", label: "Surface Dial", code: MODE_SURFACE_DIAL },
+];
+
+pub fn turn_mode_index(mode: &str) -> usize {
+    TURN_MODES.iter().position(|choice| choice.setting == mode).unwrap_or(0)
 }
 
 /// The FOCUS message for the program in front. In Auto, common browsers scroll and other unlisted apps use volume.
@@ -119,7 +128,7 @@ pub fn focus_for(exe: &str, rules: &[AppRule]) -> (u8, String) {
     match rules.iter().find(|r| r.exe.eq_ignore_ascii_case(file)) {
         Some(r) => {
             let label = if r.label.is_empty() { display_name(file) } else { r.label.clone() };
-            (mode_code(&r.mode), label)
+            (TURN_MODES[turn_mode_index(&r.mode)].code, label)
         }
         None => {
             const BROWSERS: &[&str] = &[
@@ -155,6 +164,24 @@ pub fn wheel_for(mode: u8, steps: i8) -> Option<Wheel> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_rows_round_trip_saved_modes_and_focus_codes() {
+        let expected = [
+            ("volume", MODE_VOLUME),
+            ("scroll", MODE_SCROLL),
+            ("zoom", MODE_ZOOM),
+            ("sideways", MODE_SIDEWAYS),
+            ("surfaceDial", MODE_SURFACE_DIAL),
+        ];
+        for (index, (setting, code)) in expected.into_iter().enumerate() {
+            assert_eq!(turn_mode_index(setting), index);
+            assert_eq!(TURN_MODES[index].setting, setting);
+            let rule = AppRule { exe: "Paint.exe".into(), mode: setting.into(), label: String::new() };
+            assert_eq!(focus_for("Paint.exe", &[rule]).0, code);
+        }
+        assert_eq!(turn_mode_index("unknown"), 0);
+    }
 
     #[test]
     fn edits_follow_identity_after_recovery_reorders_or_removes_rules() {
