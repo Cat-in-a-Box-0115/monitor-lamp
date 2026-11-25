@@ -41,24 +41,77 @@ if ($Uninstall) {
 # Check the build before touching anything that works today
 if (-not (Test-Path $src)) { throw "Build first: cargo build --release (nothing was changed)" }
 
-Get-Process 'Detent', 'detent', 'Monitor Lamp', 'monitor-lamp' -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 500
-
-# Clear out any earlier install of Detent, then copy the new exe; stop here (Monitor Lamp untouched) if it fails
-if (Test-Path $dest) { Remove-Item (Join-Path $dest '*') -Recurse -Force }
 New-Item -ItemType Directory -Force $dest | Out-Null
-Copy-Item $src $exe -Force
-if (-not (Test-Path $exe)) { throw "Couldn't copy to $exe; Monitor Lamp was left in place" }
+$id = [Guid]::NewGuid().ToString('N')
+$staged = Join-Path $dest "Detent-$id.stage"
+$backup = Join-Path $dest "Detent-$id.backup"
+$installed = $false
+$previousProcess = $null
+$previousPath = $null
+$started = $null
+
+try {
+    $hash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
+    Copy-Item -LiteralPath $src -Destination $staged
+    if ((Get-Item -LiteralPath $staged).Length -eq 0 -or
+        (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash -ne $hash) {
+        throw "Staged Detent executable failed verification"
+    }
+
+    $running = @(Get-Process 'Detent', 'Monitor Lamp', 'monitor-lamp' -ErrorAction SilentlyContinue)
+    $previousProcess = $running | Select-Object -First 1
+    if ($null -ne $previousProcess) { $previousPath = $previousProcess.Path }
+    $running | Stop-Process -Force
+    foreach ($process in $running) {
+        if (-not $process.WaitForExit(5000)) { throw "Detent did not exit" }
+    }
+
+    if (Test-Path -LiteralPath $exe) {
+        [IO.File]::Replace($staged, $exe, $backup)
+    } else {
+        [IO.File]::Move($staged, $exe)
+    }
+    $installed = $true
+    if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $hash) {
+        throw "Installed Detent executable failed verification"
+    }
+
+    $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+    $lnk.TargetPath = $exe
+    $lnk.WorkingDirectory = $dest
+    $lnk.Description = 'Desk lamp and knob companion'
+    $lnk.Save()
+
+    # The app keeps this in sync with its setting afterwards.
+    Set-ItemProperty $runKey 'Detent' "`"$exe`" --hidden"
+    $started = Start-Process $exe -PassThru
+    if ($started.WaitForExit(1000)) {
+        throw "Detent exited during startup (exit code $($started.ExitCode))"
+    }
+} catch {
+    if ($null -ne $started -and -not $started.HasExited) {
+        $started | Stop-Process -Force
+        if (-not $started.WaitForExit(5000)) {
+            throw "Detent did not exit during rollback; previous executable is at $backup if present"
+        }
+    }
+    if (Test-Path -LiteralPath $backup) {
+        if (Test-Path -LiteralPath $exe) {
+            [IO.File]::Replace($backup, $exe, [NullString]::Value)
+        } else {
+            [IO.File]::Move($backup, $exe)
+        }
+    } elseif ($installed) {
+        Remove-Item -LiteralPath $exe -Force
+    }
+    if ($null -ne $previousProcess -and $previousProcess.HasExited -and $previousPath) {
+        Start-Process $previousPath
+    }
+    throw
+} finally {
+    Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+}
+
+Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
 Remove-MonitorLamp
-
-$lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
-$lnk.TargetPath = $exe
-$lnk.WorkingDirectory = $dest
-$lnk.Description = 'Desk lamp and knob companion'
-$lnk.Save()
-
-# Start with Windows straight away (the app keeps this in sync with its setting afterwards)
-Set-ItemProperty $runKey 'Detent' "`"$exe`" --hidden"
-
-Start-Process $exe
 "Installed to $dest and started. Start Menu: Detent"
