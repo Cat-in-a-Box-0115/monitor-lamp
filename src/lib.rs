@@ -12,3 +12,4 @@ pub mod latest;
 pub mod power_request;
 pub mod capture_run;
 pub mod usb_discovery;
+pub mod wake;

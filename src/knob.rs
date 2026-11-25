@@ -4,8 +4,9 @@
 use detent::link::{Background, Cover, FwTimeouts, Session, Snapshot, UsbResumed};
 use detent::protocol::{Msg, BLE_BACKGROUND_EDGE, COVER_CHUNK, MAX_VERSION, MEDIA_BACKGROUND_EDGE, PID, VID};
 use detent::usb_discovery::{Identity as Endpoint, PortBackoff};
+use detent::wake::Wake;
 use std::io::{self, Read, Write};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SendError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,6 +21,20 @@ pub enum Out {
     Media { now: Msg, source: Msg, clear_lyrics: bool, cover: Option<Cover>, background: Option<Background> },
     /// A new knob firmware image and its version; `report` follows the update
     Firmware { image: Vec<u8>, version: String, generation: u64, report: Report },
+}
+
+#[derive(Clone)]
+pub struct Outbox {
+    tx: Sender<Out>,
+    wake: Arc<Wake>,
+}
+
+impl Outbox {
+    pub fn send(&self, out: Out) -> Result<(), SendError<Out>> {
+        self.tx.send(out)?;
+        self.wake.signal();
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,12 +255,13 @@ struct UsbProbe {
     result: Option<Receiver<Option<Wired>>>,
     next: Instant,
     backoff: Arc<Mutex<PortBackoff>>,
+    wake: Arc<Wake>,
 }
 
 #[cfg(feature = "experimental-ble")]
 impl UsbProbe {
-    fn new(backoff: Arc<Mutex<PortBackoff>>) -> Self {
-        Self { result: None, next: Instant::now(), backoff }
+    fn new(backoff: Arc<Mutex<PortBackoff>>, wake: Arc<Wake>) -> Self {
+        Self { result: None, next: Instant::now(), backoff, wake }
     }
 
     fn poll(&mut self) -> Option<Wired> {
@@ -265,8 +281,11 @@ impl UsbProbe {
         if Instant::now() >= self.next {
             let (tx, rx) = mpsc::sync_channel(1);
             let backoff = self.backoff.clone();
-            let worker = thread::Builder::new().name("knob-usb-probe".into())
-                .spawn(move || { let _ = tx.send(connect_wired(None, None, &backoff)); });
+            let wake = self.wake.clone();
+            let worker = thread::Builder::new().name("knob-usb-probe".into()).spawn(move || {
+                let _ = tx.send(connect_wired(None, None, &backoff));
+                wake.signal();
+            });
             match worker {
                 Ok(_) => self.result = Some(rx),
                 Err(error) => {
@@ -384,8 +403,11 @@ fn serve<T: Read + Write>(
     pending: &mut Option<Confirmation>,
     promote: &mut impl FnMut() -> Option<Wired>,
     mut artwork: Artwork,
+    wake: &Wake,
 ) -> io::Result<Option<Wired>> {
-    let poll_interval = if transport == Transport::Bluetooth { 8 } else { 40 };
+    // The synchronous serial backend still needs bounded polling. BLE notifications
+    // wake us immediately; its fallback covers silent disconnect and USB discovery.
+    let poll_interval = if transport == Transport::Bluetooth { 250 } else { 40 };
     if transport == Transport::Usb { s.watch_usb_resume(); }
     let allow_art = transport == Transport::Usb || s.supports_ble_art();
     loop {
@@ -394,18 +416,7 @@ fn serve<T: Read + Write>(
         for m in s.poll()? {
             if transport.receives_live_message(&m) { on_msg(m); }
         }
-        let outbound = if let Some((image, background)) = artwork.pending() {
-            match rx.try_recv() {
-                Err(TryRecvError::Empty) => {
-                    image.send_chunk(s, background, transport)?;
-                    continue;
-                }
-                result => result.map_err(|_| RecvTimeoutError::Disconnected),
-            }
-        } else {
-            rx.recv_timeout(Duration::from_millis(poll_interval))
-        };
-        match outbound {
+        match rx.try_recv() {
             Ok(Out::Msg(m)) if transport.sends_live_message(&m) => s.send(&m)?,
             Ok(Out::Wired { msg, generation: target }) if transport == Transport::Usb && target == generation => s.send(&msg)?,
             Ok(Out::Media { now, source, clear_lyrics, cover, background }) => {
@@ -456,8 +467,15 @@ fn serve<T: Read + Write>(
                 }
                 return Ok(None);
             }
-            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            Ok(_) => {}
+            Err(TryRecvError::Disconnected) => return Ok(None),
+            Err(TryRecvError::Empty) => {
+                if let Some((image, background)) = artwork.pending() {
+                    image.send_chunk(s, background, transport)?;
+                } else {
+                    wake.wait(Duration::from_millis(poll_interval));
+                }
+            }
         }
     }
 }
@@ -472,6 +490,7 @@ fn run_connection<T: Read + Write>(
     generation: &mut u64,
     pending: &mut Option<Confirmation>,
     promote: &mut impl FnMut() -> Option<Wired>,
+    wake: &Wake,
 ) -> io::Result<Option<Wired>> {
     let Msg::Hello { version, .. } = &link.hello else { unreachable!() };
     expire_confirmation(pending);
@@ -495,7 +514,7 @@ fn run_connection<T: Read + Write>(
             transport);
     }
     let result = serve(&mut link.session, rx, on_msg, version, *generation,
-                       transport, on_conn, pending, promote, artwork);
+                       transport, on_conn, pending, promote, artwork, wake);
     crate::winutil::log(&format!("knob: disconnected from {}", transport.label()));
     on_conn(None, *generation);
     result
@@ -506,8 +525,10 @@ pub fn start(
     snap: Arc<Mutex<Snapshot>>,
     on_msg: impl Fn(Msg) + Send + 'static,
     on_conn: impl Fn(Option<Transport>, u64) + Send + 'static,
-) -> Sender<Out> {
+) -> Outbox {
     let (tx, rx) = mpsc::channel();
+    let wake = Arc::new(Wake::default());
+    let out = Outbox { tx, wake: wake.clone() };
     thread::spawn(move || {
         let mut pending: Option<Confirmation> = None;
         let mut target = None;
@@ -521,7 +542,7 @@ pub fn start(
         #[cfg(feature = "experimental-ble")]
         let bluetooth_id = std::env::var("DETENT_KNOB_BLE_ID").ok();
         #[cfg(feature = "experimental-ble")]
-        let mut probe = UsbProbe::new(backoff.clone());
+        let mut probe = UsbProbe::new(backoff.clone(), wake.clone());
         #[cfg(feature = "experimental-ble")]
         let mut try_bluetooth_first = false;
         loop {
@@ -540,7 +561,7 @@ pub fn start(
             });
             if let Some(Wired { endpoint, link }) = wired {
                 let result = run_connection(link, Transport::Usb, &snap, &rx, &on_msg, &on_conn,
-                                            &mut generation, &mut pending, &mut || None);
+                                            &mut generation, &mut pending, &mut || None, &wake);
                 reopen_wired = result.as_ref().is_err_and(|error| {
                     error.get_ref().is_some_and(|inner| inner.is::<UsbResumed>())
                 });
@@ -552,14 +573,14 @@ pub fn start(
                 #[cfg(feature = "experimental-ble")]
                 if bluetooth && pending.is_none() {
                     try_bluetooth_first = true;
-                    probe = UsbProbe::new(backoff.clone());
+                    probe = UsbProbe::new(backoff.clone(), wake.clone());
                     continue;
                 }
             } else {
                 #[cfg(feature = "experimental-ble")]
                 if probe.result.is_some() {
                     // A verified USB session may complete as the BLE session closes.
-                    thread::sleep(Duration::from_millis(25));
+                    wake.wait(Duration::from_millis(250));
                     continue;
                 }
                 #[cfg(feature = "experimental-ble")]
@@ -569,11 +590,11 @@ pub fn start(
                         if replacement.is_none() { replacement = probe.promote(); }
                         replacement.is_some()
                     };
-                    let result = crate::knob_ble::GattPort::open(bluetooth_id.as_deref(), &mut promote)
+                    let result = crate::knob_ble::GattPort::open(bluetooth_id.as_deref(), &mut promote, wake.clone())
                         .and_then(|io| {
                             let mut session = Session::new(io)?;
                             let hello = session.await_hello_until(Instant::now() + HELLO_TIMEOUT, &mut promote,
-                                || thread::sleep(Duration::from_millis(2)))?;
+                                || { wake.wait(Duration::from_millis(100)); })?;
                             Ok(Verified { session, hello })
                         });
                     if replacement.is_some() { continue; }
@@ -582,7 +603,7 @@ pub fn start(
                             crate::winutil::log(&format!("knob: Bluetooth HELLO after {} ms", started.elapsed().as_millis()));
                             match run_connection(link, Transport::Bluetooth, &snap, &rx, &on_msg,
                                                  &on_conn, &mut generation, &mut pending,
-                                                 &mut || probe.promote()) {
+                                                 &mut || probe.promote(), &wake) {
                                 Ok(wired) => replacement = wired,
                                 Err(error) => crate::winutil::log(&format!("knob: Bluetooth: {error}")),
                             }
@@ -597,7 +618,7 @@ pub fn start(
             thread::sleep(delay);
         }
     });
-    tx
+    out
 }
 
 #[cfg(test)]
@@ -687,7 +708,7 @@ mod tests {
         tx.send(Out::Firmware { image: vec![], version: "new".into(), generation: 1,
             report: Box::new(move |event| *reported.lock().unwrap() = Some(event)) }).unwrap();
         drop(tx);
-        serve(&mut session, &rx, &|_| {}, "old", 2, Transport::Usb, &|_, _| {}, &mut None, &mut || None, Artwork::default()).unwrap();
+        serve(&mut session, &rx, &|_| {}, "old", 2, Transport::Usb, &|_, _| {}, &mut None, &mut || None, Artwork::default(), &Wake::default()).unwrap();
         assert!(bytes.lock().unwrap().is_empty());
         assert!(matches!(&*result.lock().unwrap(), Some(FwEvent::Failed(reason)) if reason.contains("connection changed")));
     }
@@ -771,7 +792,7 @@ mod tests {
                 _ => {}
             }
             None
-        }).unwrap();
+        }, &Wake::default()).unwrap();
         let mut messages = decode();
         if transport == Transport::Usb {
             assert!(matches!(messages.remove(1), Msg::Time { .. }));
@@ -805,7 +826,7 @@ mod tests {
         let mut link = Verified::open(io, Instant::now() + Duration::from_secs(1)).unwrap();
         let (_tx, rx) = mpsc::channel();
         let error = serve(&mut link.session, &rx, &|_| {}, "test", 1, Transport::Usb,
-                          &|_, _| {}, &mut None, &mut || None, Artwork::default())
+                          &|_, _| {}, &mut None, &mut || None, Artwork::default(), &Wake::default())
             .err().expect("the resumed wired session must reopen");
         assert!(error.get_ref().is_some_and(|inner| inner.is::<UsbResumed>()));
     }
@@ -824,7 +845,7 @@ mod tests {
         drop(tx);
         let seen = Mutex::new(Vec::new());
         serve(&mut link.session, &rx, &|msg| seen.lock().unwrap().push(msg), "test", 1,
-              Transport::Bluetooth, &|_, _| {}, &mut None, &mut || None, Artwork::default()).unwrap();
+              Transport::Bluetooth, &|_, _| {}, &mut None, &mut || None, Artwork::default(), &Wake::default()).unwrap();
         assert_eq!(*seen.lock().unwrap(), [live_turn]);
     }
 
@@ -837,7 +858,7 @@ mod tests {
             let link = Verified::open(io, Instant::now() + Duration::from_secs(1)).ok()?;
             Some(Wired { endpoint: Endpoint { name: "mock".into(), serial: None }, link })
         }
-        let mut probe = UsbProbe::new(backoff.clone());
+        let mut probe = UsbProbe::new(backoff.clone(), wake.clone());
         let (tx, rx) = mpsc::channel();
         probe.result = Some(rx);
         assert!(probe.promote().is_none()); // USB response is pending; continue serving Bluetooth.

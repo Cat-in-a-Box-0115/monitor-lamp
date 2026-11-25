@@ -1,5 +1,5 @@
 // Per-app volume and the microphone, from Windows' Core Audio. One thread owns the COM objects: it reads the
-// mixer every 500 ms (cheap) and applies the knob's changes as they arrive.
+// mixer every 500 ms while the knob is connected and applies the knob's changes as they arrive.
 
 use detent::apps::{self, Session};
 use detent::protocol::AudioApp;
@@ -31,11 +31,16 @@ enum Event {
     Command(Cmd),
     EndpointChanged,
     VolumeChanged,
+    KnobChanged,
 }
 
 pub struct Commands(Arc<Sender<Event>>);
 
 impl Commands {
+    pub fn refresh_mixer(&self) {
+        let _ = self.0.send(Event::KnobChanged);
+    }
+
     pub fn send(&self, cmd: Cmd) {
         let _ = self.0.send(Event::Command(cmd));
     }
@@ -227,7 +232,8 @@ unsafe fn apply(en: &IMMDeviceEnumerator, cmd: Cmd) {
 
 /// Starts the audio thread. `on_change` gets the apps and mic state at start and whenever they change.
 pub fn start(
-    on_change: impl Fn(Audio) + Send + 'static,
+    knob_generation: impl Fn() -> Option<u64> + Send + 'static,
+    on_change: impl Fn(u64, Audio) + Send + 'static,
     on_volume: impl Fn(Option<(u8, bool)>) + Send + 'static,
 ) -> Commands {
     let (tx, rx) = mpsc::channel();
@@ -254,6 +260,7 @@ pub fn start(
         let _devices = DeviceNotifications::register(&en, wake.clone());
         let mut output = None;
         let mut last: Option<Audio> = None;
+        let mut last_generation = None;
         let mut last_volume = None;
         let mut next_mixer_read = Instant::now();
         let mut reconcile_at = Instant::now();
@@ -281,18 +288,27 @@ pub fn start(
                     on_volume(volume);
                 }
             }
-            if mixer_dirty || endpoint_changed || Instant::now() >= next_mixer_read {
-                let now = read(&en);
-                if last.as_ref() != Some(&now) {
-                    last = Some(now.clone());
-                    on_change(now);
+            let generation = knob_generation();
+            if generation != last_generation {
+                last = None;
+                mixer_dirty = true;
+                last_generation = generation;
+            }
+            if let Some(generation) = generation {
+                if mixer_dirty || endpoint_changed || Instant::now() >= next_mixer_read {
+                    let now = read(&en);
+                    if last.as_ref() != Some(&now) {
+                        last = Some(now.clone());
+                        on_change(generation, now);
+                    }
+                    next_mixer_read = Instant::now() + Duration::from_millis(500);
                 }
-                next_mixer_read = Instant::now() + Duration::from_millis(500);
             }
             endpoint_changed = false;
             volume_changed = false;
             mixer_dirty = false;
-            let wait = next_mixer_read.min(reconcile_at).saturating_duration_since(Instant::now());
+            let next = if generation.is_some() { next_mixer_read.min(reconcile_at) } else { reconcile_at };
+            let wait = next.saturating_duration_since(Instant::now());
             match rx.recv_timeout(wait) {
                 Ok(event) => {
                     // Coalesce the flags and apply queued mixer commands before reading back.
@@ -301,6 +317,7 @@ pub fn start(
                             Event::Command(cmd) => { apply(&en, cmd); mixer_dirty = true; }
                             Event::EndpointChanged => endpoint_changed = true,
                             Event::VolumeChanged => volume_changed = true,
+                            Event::KnobChanged => mixer_dirty = true,
                         }
                     }
                 }

@@ -1,6 +1,7 @@
 //! Paired-knob GATT byte stream. Only the connection worker should open/use it.
 //! Selection, HELLO, and USB/firmware policy live above this transport.
 
+use detent::wake::Wake;
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -145,6 +146,7 @@ pub struct GattPort {
     _service: GattDeviceService,
     device: BluetoothLEDevice,
     incoming: Receiver<Vec<u8>>,
+    wake: Arc<Wake>,
     bad_stream: Arc<AtomicBool>,
     partial: Vec<u8>,
     offset: usize,
@@ -155,7 +157,7 @@ pub struct GattPort {
 impl GattPort {
     /// Open the paired device selected by its exact Windows ID, or the only
     /// paired device named Knob. Never pair or pick among ambiguous matches.
-    pub fn open(selected_id: Option<&str>, cancelled: &mut impl FnMut() -> bool) -> io::Result<Self> {
+    pub fn open(selected_id: Option<&str>, cancelled: &mut impl FnMut() -> bool, wake: Arc<Wake>) -> io::Result<Self> {
         let apartment = Apartment::enter()?;
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let selector = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true).map_err(win_error)?;
@@ -201,6 +203,7 @@ impl GattPort {
         let (queue, incoming) = mpsc::sync_channel(32);
         let bad_stream = Arc::new(AtomicBool::new(false));
         let failed = bad_stream.clone();
+        let notify = wake.clone();
         let token = tx.ValueChanged(&TypedEventHandler::new(
             move |_, args: &Option<GattValueChangedEventArgs>| {
                 let received = (|| {
@@ -217,6 +220,7 @@ impl GattPort {
                     // instead of trusting later chunks after a gap.
                     failed.store(true, Ordering::Relaxed);
                 }
+                notify.signal();
                 Ok(())
             },
         )).map_err(win_error)?;
@@ -226,7 +230,7 @@ impl GattPort {
         notifications.enabled = true; // clean up even if USB wins just as the write completes
         require_success(complete_until(subscribe, deadline, cancelled)?)?;
         Ok(Self { write_timing: WriteTiming::default(), _notifications: notifications, rx, session, _service: service, device, incoming,
-                  bad_stream, partial: Vec::new(), offset: 0, _apartment: apartment })
+                  wake, bad_stream, partial: Vec::new(), offset: 0, _apartment: apartment })
     }
 }
 
@@ -237,7 +241,12 @@ impl Read for GattPort {
             return Err(io::Error::new(ErrorKind::BrokenPipe, "invalid or dropped BLE notification"));
         }
         match copy_notifications(&self.incoming, &mut self.partial, &mut self.offset, out) {
-            Ok(count) => Ok(count),
+            Ok(count) => {
+                if count == out.len() {
+                    self.wake.signal(); // Session may have more than one buffer of input.
+                }
+                Ok(count)
+            }
             Err(TryRecvError::Empty) if self.device.ConnectionStatus().map_err(win_error)?
                 == BluetoothConnectionStatus::Connected =>
                 Err(io::Error::new(ErrorKind::TimedOut, "no BLE bytes waiting")),

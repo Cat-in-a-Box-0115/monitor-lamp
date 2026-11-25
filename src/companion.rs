@@ -3,7 +3,7 @@
 // The snapshot always holds the latest state, so a (re)connected knob gets everything at once.
 
 use crate::audio::{self, Cmd};
-use crate::knob::{self, FwEvent, Out, Transport};
+use crate::knob::{self, FwEvent, Out, Outbox, Transport};
 use crate::media::{self, Media, ART_KNOB};
 use crate::stats::Sampler;
 use crate::winutil::log;
@@ -55,7 +55,7 @@ impl Focus {
 
 struct Companion {
     snap: Arc<Mutex<Snapshot>>,
-    tx: Sender<Out>,
+    tx: Outbox,
     playing: Mutex<Playing>,
     melodia: Mutex<lyrics::MelodiaIndex>,
     lyrics_wake: SyncSender<()>,
@@ -72,6 +72,8 @@ struct Connection {
 }
 
 impl Connection {
+    fn active(&self) -> Option<u64> { self.transport.map(|_| self.generation) }
+
     fn wired(&self) -> bool { self.transport == Some(Transport::Usb) }
 
     fn admit_update(&mut self, generation: u64) -> bool {
@@ -245,48 +247,60 @@ fn follow_lyrics(wake: Receiver<()>) {
 
 /// Every 1 s: the time in the snapshot; every 2 s: PC stats;
 /// every 5 s while playing: NOW_PLAYING again, so the knob's position doesn't drift.
-fn ticker() {
-    thread::spawn(|| {
-        let mut sampler = Sampler::new();
-        let mut tick: u64 = 0;
-        let mut last_np = Instant::now();
+fn ticker(wake: Receiver<()>) {
+    thread::spawn(move || {
+        let co = c();
+        let mut sampler = None;
+        let mut last_generation = None;
+        let mut next_stats = Instant::now();
+        let mut next_lyrics = Instant::now();
+        let mut next_np = Instant::now();
         loop {
-            thread::sleep(Duration::from_millis(200));
-            tick += 1;
-            let co = c();
-            {
-                let p = co.playing.lock().unwrap();
-                if let Some(m) = p.media.as_ref().filter(|m| m.playing && last_np.elapsed() >= Duration::from_secs(5)) {
-                    last_np = Instant::now();
-                    let np = now_playing(m);
-                    co.snap.lock().unwrap().now = Some(np.clone());
-                    send(np);
+            let now = Instant::now();
+            let generation = co.connection.lock().unwrap().active();
+            let reconnected = generation != last_generation;
+            last_generation = generation;
+            if let Some(generation) = generation {
+                refresh_focus(reconnected);
+                if reconnected || now >= next_np {
+                    let p = co.playing.lock().unwrap();
+                    if let Some(m) = p.media.as_ref().filter(|m| m.playing) {
+                        let np = now_playing(m);
+                        co.snap.lock().unwrap().now = Some(np.clone());
+                        send(np);
+                    }
+                    next_np = now + Duration::from_secs(5);
+                }
+                if reconnected || now >= next_stats {
+                    if reconnected { sampler = None; }
+                    let st = sampler.get_or_insert_with(Sampler::new).sample();
+                    let connection = co.connection.lock().unwrap();
+                    if connection.active() == Some(generation) {
+                        co.snap.lock().unwrap().stats = Some(st.clone());
+                        send(st);
+                    }
+                    next_stats = now + Duration::from_secs(2);
                 }
             }
-            check_focus();
-            if tick % 5 == 0 {
+            if now >= next_lyrics {
                 co.snap.lock().unwrap().time = Some(time_msg());
-                // retries a failed lyrics lookup once it's due
                 check_lyrics();
+                next_lyrics = now + Duration::from_secs(1);
             }
-            if tick % 10 == 0 {
-                let st = sampler.sample();
-                co.snap.lock().unwrap().stats = Some(st.clone());
-                if co.connection.lock().unwrap().transport.is_some() {
-                    send(st);
-                }
+            let delay = if generation.is_some() { Duration::from_millis(200) }
+                        else { next_lyrics.saturating_duration_since(Instant::now()) };
+            if matches!(wake.recv_timeout(delay), Err(mpsc::RecvTimeoutError::Disconnected)) {
+                break;
             }
         }
     });
 }
 
 /// Tells the knob when the program in front changes, and what a turn does there
-fn check_focus() {
-    refresh_focus(false);
-}
-
 fn refresh_focus(force: bool) {
     let co = c();
+    let connection = co.connection.lock().unwrap();
+    if connection.active().is_none() { return; }
     let mut f = co.focus.lock().unwrap();
     let foreground = crate::focus::foreground();
     let changed = f.foreground != foreground;
@@ -415,18 +429,38 @@ pub fn start(
     let snap = Arc::new(Mutex::new(Snapshot { time: Some(time_msg()), ui_accent: crate::settings().knob_accent(), ..Default::default() }));
     let connection = Arc::new(Mutex::new(Connection::default()));
     let link_connection = connection.clone();
+    let link_snap = snap.clone();
+    let (ticker_wake, ticker_rx) = mpsc::sync_channel(1);
     let tx = knob::start(
         snap.clone(),
         move |m| from_knob(m, &on_knob),
         move |transport, generation| {
-            *link_connection.lock().unwrap() = Connection { transport, generation };
+            {
+                let mut state = link_connection.lock().unwrap();
+                *state = Connection { transport, generation };
+                if transport.is_none() {
+                    let mut s = link_snap.lock().unwrap();
+                    s.apps = None;
+                    s.mic = None;
+                    s.focus = None;
+                    s.dial_mode = None;
+                    s.stats = None;
+                }
+            }
+            if let Some(co) = C.get() { co.audio.refresh_mixer(); }
+            let _ = ticker_wake.try_send(());
             on_conn(transport);
         },
     );
     // These report from their own threads, possibly before C is set, so they use their own handles
     let audio = audio::start({
-        let (snap, tx) = (snap.clone(), tx.clone());
-        move |a| {
+        let connection = connection.clone();
+        move || connection.lock().unwrap().active()
+    }, {
+        let (snap, tx, connection) = (snap.clone(), tx.clone(), connection.clone());
+        move |generation, a| {
+            let state = connection.lock().unwrap();
+            if state.active() != Some(generation) { return; }
             let (apps, mic) = (Msg::AudioApps(a.apps), Msg::Mic { muted: a.mic });
             {
                 let mut s = snap.lock().unwrap();
@@ -468,9 +502,10 @@ pub fn start(
         display,
         focus: Mutex::new(Focus::default()),
     });
+    c().audio.refresh_mixer();
     media::start(move |m| on_media(m, &show_media));
     follow_lyrics(lyric_rx);
-    ticker();
+    ticker(ticker_rx);
 }
 
 /// Identifies the verified session when the picker opens; a reconnect invalidates it.
