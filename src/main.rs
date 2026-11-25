@@ -627,19 +627,20 @@ fn wire_popup(p: &Popup, ui: &AppWindow) {
     ui.on_provision(|ssid, pass| {
         let ui = app().ui.unwrap();
         let st = settings();
-        let ssid = ssid.trim();
         let msg = if ui.get_fw_busy() {
             "Wait for the firmware update to finish."
-        } else if ssid.is_empty() {
-            "Enter the Wi-Fi name."
-        } else if st.ip.is_empty() || st.token.is_empty() {
-            "Add the lamp’s IP address and token on the Lamp page first."
-        } else if companion::provision(ssid.into(), pass.into(), st.ip, st.token) {
-            ui.set_wifi_summary(format!("{ssid} · Join requested").into());
-            ui.set_provision_result("Setup sent. Check the knob for its Wi-Fi connection.".into());
-            return true;
         } else {
-            "Connect the knob over USB first."
+            match detent::setup::provision(ssid.to_string(), pass.to_string(), &st.ip, &st.token) {
+                Err(message) => message,
+                Ok(details) => {
+                    if companion::provision(details) {
+                        ui.set_wifi_summary(format!("{ssid} · Join requested").into());
+                        ui.set_provision_result("Setup sent. Check the knob for its Wi-Fi connection.".into());
+                        return true;
+                    }
+                    "Connect the knob over USB first."
+                }
+            }
         };
         ui.set_provision_result(msg.into());
         false
@@ -1015,6 +1016,58 @@ fn quit() {
 
 // --- setup -------------------------------------------------------------------
 
+fn test_lamp_settings(ip: String, token: String) {
+    let a = app();
+    let (miio, state) = match Lamp::test_connection(&ip, &token) {
+        Ok(tested) => tested,
+        Err(e) => {
+            log(&format!("lamp setup test: {e}"));
+            return ui_do(|ui| {
+                ui.set_lamp_testing(false);
+                ui.set_lamp_test("Couldn’t connect to the lamp. Check the IP address and token.".into());
+            });
+        }
+    };
+
+    // Commit the candidate only after its authenticated read. The settings
+    // lock prevents any newer snapshot from being queued until this save ends.
+    let saved = {
+        let mut live = a.settings.lock().unwrap();
+        let mut next = live.clone();
+        next.ip.clone_from(&ip);
+        next.token.clone_from(&token);
+        next.user_brightness.get_or_insert(state.bright);
+        a.settings_writer.flush();
+        settings::save(&next).map(|()| {
+            a.recover_settings.store(false, Ordering::Relaxed);
+            *live = next;
+        })
+    };
+    match saved {
+        Ok(()) => ui_do(move |ui| {
+            a.power_requests.next();
+            a.lamp.use_tested_connection(&ip, &token, miio);
+            *a.main_power.lock().unwrap() = Some(state.power);
+            *a.circ_last.lock().unwrap() = (None, None);
+            ui.set_lamp_testing(false);
+            ui.set_lamp_editing(false);
+            ui.set_lamp_draft_token("".into());
+            ui.set_settings_save_error("".into());
+            ui.set_lamp_test("Connected.".into());
+            show_settings(ui);
+            show_status(ui);
+            apply_state(ui, &state);
+        }),
+        Err(e) => {
+            log(&format!("couldn't save lamp settings: {e}"));
+            ui_do(move |ui| {
+                ui.set_lamp_testing(false);
+                ui.set_lamp_test(format!("Connected, but couldn’t save the lamp settings. {e}").into());
+            });
+        }
+    }
+}
+
 fn wire_callbacks(ui: &AppWindow) {
     let w = ui.as_weak();
 
@@ -1218,24 +1271,17 @@ fn wire_callbacks(ui: &AppWindow) {
     let u = w.clone();
     ui.on_save_lamp(move |ip, token| {
         let ui = u.unwrap();
-        let (ip, token) = (ip.trim().to_string(), token.trim().to_lowercase());
-        update_settings(true, |s| {
-            s.ip = ip.clone();
-            s.token = token.clone();
-        });
-        app().lamp.configure(&ip, &token);
-        show_settings(&ui);
-        show_status(&ui);
-        ui.set_lamp_test("Connecting…".into());
-        thread::spawn(|| {
-            let s = refresh_state(app().power_requests.current());
-            ui_do(move |ui| {
-                ui.set_lamp_test(if s.is_some() { "Connected." } else { "The lamp didn't answer. Check the IP address and token." }.into());
-                if let Some(s) = s {
-                    apply_state(ui, &s);
-                }
-            });
-        });
+        if ui.get_lamp_testing() {
+            return;
+        }
+        match detent::setup::lamp_credentials(&ip, &token) {
+            Ok((ip, token)) => {
+                ui.set_lamp_testing(true);
+                ui.set_lamp_test("Connecting…".into());
+                thread::spawn(move || test_lamp_settings(ip, token));
+            }
+            Err(message) => ui.set_lamp_test(message.into()),
+        }
     });
 
     ui.on_open_log(|| winutil::open_path(&winutil::log_file()));

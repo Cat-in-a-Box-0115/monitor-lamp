@@ -515,15 +515,14 @@ pub fn update_target() -> Option<u64> {
 }
 
 /// Sends Wi-Fi and lamp details to the knob ("Set up knob"). The password isn't kept anywhere.
-pub fn provision(ssid: String, pass: String, lamp_ip: String, lamp_token: String) -> bool {
+pub fn provision(msg: Msg) -> bool {
     let Some(co) = C.get() else { return false };
     let state = co.connection.lock().unwrap();
     if !state.wired() {
         return false;
     }
     log("knob: sending set-up details");
-    co.tx.send(Out::Wired { msg: Msg::Provision { ssid, pass, lamp_ip, lamp_token },
-        generation: state.generation }).is_ok()
+    co.tx.send(Out::Wired { msg, generation: state.generation }).is_ok()
 }
 
 pub fn set_weather_location(lat: f64, lon: f64) -> bool {

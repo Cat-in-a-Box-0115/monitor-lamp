@@ -694,6 +694,7 @@ component SettingsField inherits VerticalLayout {
     in property <string> label;
     in property <string> placeholder;
     in property <bool> password;
+    in property <bool> enabled: true;
     in-out property <string> text <=> input.text;
     callback edited(string);
     public function focus-field() { input.focus(); }
@@ -702,6 +703,7 @@ component SettingsField inherits VerticalLayout {
     Secondary { text: root.label; }
     input := LineEdit {
         accessible-label: root.label;
+        enabled: root.enabled;
         placeholder-text: root.placeholder;
         input-type: root.password ? InputType.password : InputType.text;
         edited(t) => { root.edited(t); }
@@ -785,7 +787,11 @@ export component AppWindow inherits Window {
     in property <[color]> curve-colors;
     in property <string> curve-path;
     in property <float> now-frac;
-    in property <string> lamp-test;
+    in-out property <string> lamp-test;
+    in-out property <bool> lamp-editing;
+    in property <bool> lamp-testing;
+    in-out property <string> lamp-draft-ip;
+    in-out property <string> lamp-draft-token;
     in property <string> settings-save-error;
     in property <string> lamp-status: "Not configured";
     in property <[AppMode]> app-modes;
@@ -1190,7 +1196,6 @@ export component AppWindow inherits Window {
                                             enabled: root.knob-wired && !root.fw-busy;
                                             activate => {
                                                 if (root.provision(ssid.text, password.text)) { wifi.editing = false; }
-                                                password.text = "";
                                             }
                                         }
                                     }
@@ -1248,39 +1253,55 @@ export component AppWindow inherits Window {
                     if root.settings-page == 1: VerticalLayout {
                         spacing: 14px;
 
-                        screen-bar := Section {
+                        Section {
                             title: "Screen bar";
-                            property <bool> editing;
                             Card {
                                 SettingsRow {
                                     SettingsText { text: "Connection"; }
                                     Value { text: root.lamp-status; }
-                                    if !screen-bar.editing: SettingsButton {
+                                    if !root.lamp-editing: SettingsButton {
                                         label: "Change";
-                                        activate => { screen-bar.editing = true; }
+                                        activate => {
+                                            root.lamp-draft-ip = root.prefs.ip;
+                                            root.lamp-draft-token = root.prefs.token;
+                                            root.lamp-test = "";
+                                            root.lamp-editing = true;
+                                        }
                                     }
                                 }
-                                if screen-bar.editing: Form {
+                                if root.lamp-editing: Form {
                                     init => { ip.focus-field(); }
                                     HorizontalLayout {
                                         spacing: 12px;
-                                        ip := SettingsField { label: "IP address"; text: root.prefs.ip; }
-                                        token := SettingsField { label: "Token"; text: root.prefs.token; password: true; }
+                                        ip := SettingsField {
+                                            label: "IP address";
+                                            text <=> root.lamp-draft-ip;
+                                            enabled: !root.lamp-testing;
+                                        }
+                                        SettingsField {
+                                            label: "Token";
+                                            text <=> root.lamp-draft-token;
+                                            password: true;
+                                            enabled: !root.lamp-testing;
+                                        }
                                     }
                                     HorizontalLayout {
                                         alignment: end;
                                         spacing: 8px;
                                         SettingsButton {
                                             label: "Cancel";
-                                            activate => { screen-bar.editing = false; }
+                                            enabled: !root.lamp-testing;
+                                            activate => {
+                                                root.lamp-editing = false;
+                                                root.lamp-draft-token = "";
+                                                root.lamp-test = "";
+                                            }
                                         }
                                         SettingsButton {
                                             label: "Save and connect";
                                             primary: true;
-                                            activate => {
-                                                root.save-lamp(ip.text, token.text);
-                                                screen-bar.editing = false;
-                                            }
+                                            enabled: !root.lamp-testing;
+                                            activate => { root.save-lamp(root.lamp-draft-ip, root.lamp-draft-token); }
                                         }
                                     }
                                 }

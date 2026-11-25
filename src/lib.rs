@@ -14,3 +14,4 @@ pub mod capture_run;
 pub mod usb_discovery;
 pub mod wake;
 pub mod miio;
+pub mod setup;

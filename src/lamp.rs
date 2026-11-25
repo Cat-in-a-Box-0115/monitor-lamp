@@ -5,8 +5,7 @@ use detent::capture_run::Run;
 use detent::latest::Latest;
 use detent::power_request::Request;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,11 +26,16 @@ pub struct State {
 type StatusFn = Box<dyn Fn(Option<bool>, Option<String>) + Send + Sync>;
 type LogFn = Box<dyn Fn(String) + Send + Sync>;
 
+#[derive(Default)]
+struct Connection {
+    miio: Option<Arc<Miio>>,
+    creds: (String, String),
+    online: Option<bool>,
+    failures: u32,
+}
+
 pub struct Lamp {
-    miio: RwLock<Option<Arc<Miio>>>,
-    creds: Mutex<(String, String)>,
-    online: Mutex<Option<bool>>,
-    failures: AtomicU32,
+    connection: Mutex<Connection>,
     on_status: StatusFn,
     log: LogFn,
     stream: Arc<Latest<(u32, u32, Option<Run>)>>,
@@ -51,10 +55,7 @@ impl Lamp {
                 }
             });
             Lamp {
-                miio: RwLock::new(None),
-                creds: Mutex::new(Default::default()),
-                online: Mutex::new(None),
-                failures: AtomicU32::new(0),
+                connection: Mutex::new(Connection::default()),
                 on_status,
                 log,
                 stream,
@@ -63,37 +64,41 @@ impl Lamp {
     }
 
     pub fn configure(&self, ip: &str, token: &str) {
-        *self.creds.lock().unwrap() = (ip.to_string(), token.to_string());
-        let valid = ip.parse::<std::net::Ipv4Addr>().is_ok();
-        *self.miio.write().unwrap() = if valid { Miio::new(ip, token).map(Arc::new) } else { None };
-        *self.online.lock().unwrap() = None;
-        (self.on_status)(None, None);
+        self.set_connection(ip, token, Miio::new(ip, token), None);
+    }
+
+    pub fn test_connection(ip: &str, token: &str) -> Result<(Miio, State), Error> {
+        let miio = Miio::new(ip, token).ok_or(Error::NotSetUp)?;
+        let value = miio.call("get_prop", json!(PROPS), Duration::from_millis(800), 2, None)?;
+        let state = parse_state(&value).ok_or_else(|| Error::Lamp("The lamp returned an invalid state.".into()))?;
+        Ok((miio, state))
+    }
+
+    pub fn use_tested_connection(&self, ip: &str, token: &str, miio: Miio) {
+        self.set_connection(ip, token, Some(miio), Some(true));
+    }
+
+    fn set_connection(&self, ip: &str, token: &str, miio: Option<Miio>, online: Option<bool>) {
+        let mut connection = self.connection.lock().unwrap();
+        *connection = Connection {
+            miio: miio.map(Arc::new),
+            creds: (ip.to_string(), token.to_string()),
+            online,
+            failures: 0,
+        };
+        (self.on_status)(online, None);
     }
 
     pub fn configured(&self) -> bool {
-        self.miio.read().unwrap().is_some()
+        self.connection.lock().unwrap().miio.is_some()
     }
 
     pub fn online(&self) -> Option<bool> {
-        *self.online.lock().unwrap()
+        self.connection.lock().unwrap().online
     }
 
     pub fn streaming(&self) -> bool {
         self.stream.busy()
-    }
-
-    fn set_online(&self, online: bool, error: Option<String>) {
-        let mut cur = self.online.lock().unwrap();
-        if *cur == Some(online) && error.is_none() {
-            return;
-        }
-        // Only report repeated errors once
-        if *cur == Some(false) && !online {
-            return;
-        }
-        *cur = Some(online);
-        drop(cur);
-        (self.on_status)(Some(online), error);
     }
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value, Error> {
@@ -107,46 +112,43 @@ impl Lamp {
     fn call_guarded(
         &self, method: &str, params: Value, timeout_ms: u64, retries: u32, request: Option<Guard<'_>>,
     ) -> Result<Value, Error> {
-        let miio = self.miio.read().unwrap().clone().ok_or(Error::NotSetUp)?;
-        match miio.call(method, params, Duration::from_millis(timeout_ms), retries, request) {
-            Ok(v) => {
-                self.failures.store(0, Ordering::Relaxed);
-                self.set_online(true, None);
-                Ok(v)
-            }
-            Err(e @ (Error::Lamp(_) | Error::Superseded)) => Err(e),
-            Err(e) => {
-                self.set_online(false, Some(e.to_string()));
-                // A socket created before the network came up (e.g. at sign-in) can stay
-                // broken; start over with a fresh one after a few misses.
-                let n = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
-                if n % 3 == 0 {
-                    (self.log)(format!("{n} failed attempts, recreating socket"));
-                    let (ip, token) = self.creds.lock().unwrap().clone();
-                    *self.miio.write().unwrap() = Miio::new(&ip, &token).map(Arc::new);
+        let miio = self.connection.lock().unwrap().miio.clone().ok_or(Error::NotSetUp)?;
+        let result = miio.call(method, params, Duration::from_millis(timeout_ms), retries, request);
+        let mut connection = self.connection.lock().unwrap();
+        if connection.miio.as_ref().is_none_or(|active| !Arc::ptr_eq(active, &miio)) {
+            return Err(Error::Superseded);
+        }
+        match &result {
+            Ok(_) => {
+                connection.failures = 0;
+                if connection.online != Some(true) {
+                    connection.online = Some(true);
+                    (self.on_status)(Some(true), None);
                 }
-                Err(e)
+            }
+            Err(Error::Lamp(_) | Error::Superseded) => {}
+            Err(e) => {
+                if connection.online != Some(false) {
+                    connection.online = Some(false);
+                    (self.on_status)(Some(false), Some(e.to_string()));
+                }
+                // A socket created before the network came up can stay broken.
+                connection.failures = connection.failures.wrapping_add(1);
+                if connection.failures % 3 == 0 {
+                    (self.log)(format!("{} failed attempts, recreating socket", connection.failures));
+                    let (ip, token) = &connection.creds;
+                    if let Some(socket) = Miio::new(ip, token) {
+                        connection.miio = Some(Arc::new(socket));
+                    }
+                }
             }
         }
+        result
     }
 
     pub fn state(&self, request: Request<'_>) -> Result<State, Error> {
-        let v = self.call_guarded("get_prop", json!(PROPS), 800, 2, Some(Guard::Power(request)))?;
-        let s = |i: usize| match &v[i] {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        let n = |i: usize| s(i).parse::<u32>().unwrap_or(0);
-        let main = s(7);
-        Ok(State {
-            power: if main.is_empty() { s(0) == "on" } else { main == "on" },
-            bright: n(1),
-            ct: n(2),
-            bg_power: s(3) == "on",
-            bg_bright: n(4),
-            bg_rgb: n(5),
-            bg_flowing: s(6) == "1",
-        })
+        let value = self.call_guarded("get_prop", json!(PROPS), 800, 2, Some(Guard::Power(request)))?;
+        parse_state(&value).ok_or_else(|| Error::Lamp("The lamp returned an invalid state.".into()))
     }
 
     /// Keeps trying for a while — used right after sign-in/wake when Wi-Fi may still be connecting.
@@ -169,7 +171,7 @@ impl Lamp {
     /// sent before this returns, and the lamp then fades out on its own.
     /// Sent twice since there's no time to wait for replies.
     pub fn off_now(&self, include_backlight: bool, fade_ms: u32) -> bool {
-        let Some(miio) = self.miio.read().unwrap().clone() else { return false };
+        let Some(miio) = self.connection.lock().unwrap().miio.clone() else { return false };
         let mode = |cmd: &str| if fade_ms >= 30 { json!([cmd, "smooth", fade_ms]) } else { json!([cmd, "sudden", 0]) };
         let mut sent = false;
         for _ in 0..2 {
@@ -188,4 +190,24 @@ impl Lamp {
     pub fn stream_screen(&self, run: &Run, rgb: u32, transition_ms: u32) {
         run.run(|| self.stream.push((rgb, transition_ms, Some(run.clone()))));
     }
+}
+
+/// The Yeelight reports properties as strings. Some versions omit main_power.
+fn parse_state(value: &Value) -> Option<State> {
+    let power = |i: usize| match value[i].as_str()? {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    };
+    let number = |i: usize| value[i].as_u64().and_then(|n| u32::try_from(n).ok())
+        .or_else(|| value[i].as_str()?.parse().ok());
+    Some(State {
+        power: power(7).or_else(|| power(0))?,
+        bright: number(1)?,
+        ct: number(2).unwrap_or(0),
+        bg_power: power(3).unwrap_or(false),
+        bg_bright: number(4).unwrap_or(0),
+        bg_rgb: number(5).unwrap_or(0),
+        bg_flowing: number(6) == Some(1),
+    })
 }
