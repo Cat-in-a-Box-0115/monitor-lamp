@@ -78,6 +78,18 @@ pub struct AppRule {
     pub label: String,
 }
 
+/// Change the same executable rule that focus selection would use.
+pub fn set_rule_mode(rules: &mut [AppRule], exe: &str, mode: &str) -> bool {
+    let Some(rule) = rules.iter_mut().find(|r| r.exe.eq_ignore_ascii_case(exe)) else {
+        return false;
+    };
+    if rule.mode == mode {
+        return false;
+    }
+    rule.mode = mode.into();
+    true
+}
+
 pub fn default_rules() -> Vec<AppRule> {
     let r = |exe: &str, mode: &str, label: &str| AppRule { exe: exe.into(), mode: mode.into(), label: label.into() };
     vec![
@@ -143,6 +155,19 @@ pub fn wheel_for(mode: u8, steps: i8) -> Option<Wheel> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_follow_identity_after_recovery_reorders_or_removes_rules() {
+        let mut rules = default_rules();
+        rules.remove(0);
+        rules.reverse();
+
+        assert!(!set_rule_mode(&mut rules, "Fusion360.exe", "zoom"));
+        assert!(set_rule_mode(&mut rules, "KICAD.EXE", "zoom"));
+        assert_eq!(focus_for(r"C:\KiCad\kicad.exe", &rules).0, MODE_ZOOM);
+        assert!(!set_rule_mode(&mut rules, "kicad.exe", "zoom"));
+        assert_eq!(focus_for("pcbnew.exe", &rules).0, MODE_SCROLL);
+    }
 
     #[test]
     fn names_are_friendly() {

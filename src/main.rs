@@ -57,6 +57,7 @@ const SYNC_IDLE: &str = "";
 struct App {
     settings: Mutex<Settings>,
     settings_writer: settings::Writer,
+    recover_settings: AtomicBool,
     lamp: Arc<Lamp>,
     flow: Arc<FlowPlayer>,
     sync: Arc<ScreenSync>,
@@ -145,9 +146,15 @@ fn change_settings(delay: Option<Duration>, f: impl FnOnce(&mut Settings)) -> Se
     let mut s = a.settings.lock().unwrap();
     f(&mut s);
     if let Some(delay) = delay {
-        a.settings_writer.schedule(s.clone(), delay);
+        persist_settings(&s, delay);
     }
     s.clone()
+}
+
+fn persist_settings(st: &Settings, delay: Duration) {
+    let a = app();
+    a.recover_settings.store(false, Ordering::Relaxed);
+    a.settings_writer.schedule(st.clone(), delay);
 }
 
 fn touched() -> u64 {
@@ -546,9 +553,15 @@ fn app_mode_rows(rules: &[detent::apps::AppRule]) -> ModelRc<AppMode> {
         };
         AppMode {
             app: name.into(),
+            exe: rule.exe.clone().into(),
             mode: APP_RULE_MODES.iter().position(|&mode| mode == rule.mode).unwrap_or(0) as i32,
         }
     })))
+}
+
+fn publish_rules(ui: &AppWindow, rules: Vec<detent::apps::AppRule>) {
+    ui.set_app_modes(app_mode_rows(&rules));
+    companion::set_rules(rules);
 }
 
 fn wire_popup(p: &Popup, ui: &AppWindow) {
@@ -789,6 +802,57 @@ fn show_settings(ui: &AppWindow) {
             item.set_checked(c.enabled);
         }
     });
+}
+
+fn apply_loaded_settings(ui: &AppWindow) {
+    let a = app();
+    let st = settings();
+    a.power_requests.next();
+    *a.main_power.lock().unwrap() = None;
+    *a.circ_last.lock().unwrap() = (None, None);
+    a.lamp.configure(&st.ip, &st.token);
+    a.flow.set_speed(st.flow_speed);
+    a.sync.smoothing.store(st.sync_smoothing, Ordering::Relaxed);
+    if is_installed() {
+        winutil::set_autostart(st.open_at_login);
+    }
+    companion::set_knob_accent(st.knob_accent());
+    publish_rules(ui, st.app_modes);
+    show_settings(ui);
+    show_status(ui);
+    if let Some(f) = &st.flow {
+        ui.set_active_flow(f.name.clone().into());
+        ui.set_bg_sub(format!("{} flow", f.name).into());
+        ui.set_mode(1);
+    }
+}
+
+fn recover_settings(ui: &AppWindow, recovered: Settings) {
+    let a = app();
+    {
+        let mut live = a.settings.lock().unwrap();
+        if !a.recover_settings.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        log(&format!("settings reloaded, lamp {}", recovered.ip));
+        *live = recovered;
+    }
+    apply_loaded_settings(ui);
+    let request = a.power_requests.current();
+    let flow = settings().flow;
+    thread::spawn(move || {
+        let state = read_initial_state(request, flow.as_ref());
+        show_lamp_state(request, state);
+        apply_circadian_for(request);
+    });
+}
+
+fn read_initial_state(request: Request<'_>, flow: Option<&settings::Flow>) -> Option<State> {
+    let state = refresh_state(request)?;
+    if let Some(f) = flow.filter(|_| state.bg_power) {
+        request.run(|| app().flow.start(&f.colors, settings().flow_speed));
+    }
+    Some(state)
 }
 
 fn show_bg_color(ui: &AppWindow, rgb: u32) {
@@ -1188,24 +1252,37 @@ fn wire_callbacks(ui: &AppWindow) {
     });
 
     let u = w.clone();
-    ui.on_set_app_mode(move |index, mode| {
-        let index = index as usize;
+    ui.on_set_app_mode(move |exe, mode| {
+        let Some(&setting) = APP_RULE_MODES.get(mode as usize) else { return };
+        let rules = {
+            let mut st = app().settings.lock().unwrap();
+            if detent::apps::set_rule_mode(&mut st.app_modes, &exe, setting) {
+                persist_settings(&st, Duration::ZERO);
+                st.app_modes.clone()
+            } else {
+                return;
+            }
+        };
         let model = u.unwrap().get_app_modes();
-        let (Some(&setting), Some(mut row)) = (APP_RULE_MODES.get(mode as usize), model.row_data(index)) else { return };
-        if row.mode == mode { return; }
-        let st = update_settings(true, |st| st.app_modes[index].mode = setting.into());
-        row.mode = mode;
-        model.set_row_data(index, row);
-        companion::set_rules(st.app_modes);
+        if let Some((i, mut row)) = model.iter().enumerate().find(|(_, row)| row.exe.eq_ignore_ascii_case(&exe)) {
+            row.mode = mode;
+            model.set_row_data(i, row);
+        }
+        companion::set_rules(rules);
     });
 
     ui.on_open_settings_file(|| {
         let path = settings::file();
-        if !path.exists() {
-            update_settings(true, |_| {});
-        }
         if path.is_file() {
             winutil::open_path(&path);
+        } else {
+            update_settings(true, |_| {});
+            thread::spawn(move || {
+                app().settings_writer.flush();
+                if path.is_file() {
+                    ui_do(move |_| winutil::open_path(&path));
+                }
+            });
         }
     });
 
@@ -1315,14 +1392,10 @@ fn scheduler() {
                 continue;
             }
             if tick % 30 == 0 {
-                // Started without usable settings (e.g. the file couldn't be read at boot): try again
-                if !a.lamp.configured() {
-                    let (s, err) = settings::load();
-                    if err.is_none() && !s.ip.is_empty() {
-                        log(&format!("settings reloaded, lamp {}", s.ip));
-                        a.lamp.configure(&s.ip, &s.token);
-                        *a.settings.lock().unwrap() = s;
-                        ui_do(show_settings);
+                if a.recover_settings.load(Ordering::Relaxed) {
+                    let (recovered, error) = settings::load();
+                    if error.is_none() {
+                        ui_do(move |ui| recover_settings(ui, recovered));
                     }
                 }
                 if !a.lamp.streaming() && !a.visible.load(Ordering::Relaxed) {
@@ -1398,7 +1471,6 @@ fn main() {
         }),
         Box::new(|m| log(&m)),
     );
-    lamp.configure(&st.ip, &st.token);
 
     let l = lamp.clone();
     let send_bright = Latest::new(move |v: u32| {
@@ -1424,9 +1496,10 @@ fn main() {
     let sync = ScreenSync::new(st.sync_smoothing);
     let flow = FlowPlayer::new(lamp.clone());
     let resume_flow = st.flow.clone();
-    let (on_at_login, start_hidden, open_at_login) = (st.on_at_login, st.start_hidden, st.open_at_login);
+    let (on_at_login, start_hidden) = (st.on_at_login, st.start_hidden);
     let _ = APP.set(App {
         settings: Mutex::new(st),
+        recover_settings: AtomicBool::new(err.is_some()),
         settings_writer: settings::Writer::start(|result| {
             let message = result.err().map_or_else(String::new, |e| {
                 log(&format!("couldn't save settings: {e}"));
@@ -1458,16 +1531,7 @@ fn main() {
     wire_callbacks(&ui);
     wire_popup(&pop, &ui);
     let tray = create_tray();
-    show_settings(&ui);
-    show_status(&ui);
-    if let Some(f) = &resume_flow {
-        ui.set_active_flow(f.name.clone().into());
-        ui.set_bg_sub(format!("{} flow", f.name).into());
-        ui.set_mode(1);
-    }
-    if is_installed() {
-        winutil::set_autostart(open_at_login);
-    }
+    apply_loaded_settings(&ui);
     let startup_request = if at_login && on_at_login {
         begin_power(true)
     } else {
@@ -1475,9 +1539,6 @@ fn main() {
     };
     hooks::start(on_hook);
     scheduler();
-    let rules = settings().app_modes;
-    ui.set_app_modes(app_mode_rows(&rules));
-    companion::set_rules(rules);
     companion::start(|m| ui_do(move |ui| show_media(ui, m)), |up| ui_do(move |ui| show_knob(ui, up)), on_knob, show_monitor);
     log(&format!(
         "window and tray created{}; lamp {}",
@@ -1486,17 +1547,10 @@ fn main() {
     ));
 
     thread::spawn(move || {
-        let a = app();
         let s = if at_login && on_at_login {
             set_power(startup_request, true, None, true, FADE_ON_MS)
         } else {
-            let s = refresh_state(startup_request);
-            if let (Some(s), Some(f)) = (&s, &resume_flow) {
-                if s.bg_power {
-                    startup_request.run(|| a.flow.start(&f.colors, settings().flow_speed));
-                }
-            }
-            s
+            read_initial_state(startup_request, resume_flow.as_ref())
         };
         if let Some(s) = s {
             ui_do(move |ui| { startup_request.run(|| apply_state(ui, &s)); });

@@ -15,7 +15,7 @@ export struct FlowItem {
 }
 
 export struct KnobColour { name: string, fill: color }
-export struct AppMode { app: string, mode: int }
+export struct AppMode { app: string, exe: string, mode: int }
 
 export struct Prefs {
     knob-colour: int,
@@ -789,7 +789,7 @@ export component AppWindow inherits Window {
     in property <string> settings-save-error;
     in property <string> lamp-status: "Not configured";
     in property <[AppMode]> app-modes;
-    callback set-app-mode(int, int);
+    callback set-app-mode(string, int);
     callback open-settings-file();
     in-out property <int> settings-page;
     private property <[string]> page-names: ["Knob", "Lamp", "Media", "Apps", "General"];
@@ -1482,7 +1482,7 @@ export component AppWindow inherits Window {
                     if root.settings-page == 3: Section {
                         title: "Turn modes";
                         Card {
-                            for rule[i] in root.app-modes: SettingsRow {
+                            for rule in root.app-modes: SettingsRow {
                                 divider: true;
                                 SettingsText { text: rule.app; horizontal-stretch: 1; overflow: elide; }
                                 ComboBox {
@@ -1492,7 +1492,7 @@ export component AppWindow inherits Window {
                                     model: root.mode-names;
                                     current-index: rule.mode;
                                     accessible-label: rule.app + " turn mode";
-                                    selected => { root.set-app-mode(i, self.current-index); }
+                                    selected => { root.set-app-mode(rule.exe, self.current-index); }
                                 }
                             }
                             if root.app-modes.length == 0: SettingsRow {
