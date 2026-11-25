@@ -38,7 +38,7 @@ pub struct Lamp {
     connection: Mutex<Connection>,
     on_status: StatusFn,
     log: LogFn,
-    stream: Arc<Latest<(u32, u32, Option<Run>)>>,
+    stream: Arc<Latest<(u32, u32, Run)>>,
 }
 
 impl Lamp {
@@ -46,10 +46,10 @@ impl Lamp {
         Arc::new_cyclic(|weak: &std::sync::Weak<Lamp>| {
             let w = weak.clone();
             // Real-time colour stream (screen sync, flows): one command in flight, newest colour wins.
-            let stream = Latest::new(move |(rgb, ms, run): (u32, u32, Option<Run>)| {
+            let stream = Latest::new(move |(rgb, ms, run): (u32, u32, Run)| {
                 let Some(lamp) = w.upgrade() else { return };
                 let params = if ms >= 30 { json!([rgb, "smooth", ms]) } else { json!([rgb, "sudden", 0]) };
-                match lamp.call_guarded("bg_set_rgb", params, 400, 0, run.as_ref().map(Guard::Screen)) {
+                match lamp.call_guarded("bg_set_rgb", params, 400, 0, Some(Guard::Stream(&run))) {
                     Ok(_) | Err(Error::Superseded) => {}
                     Err(_) => thread::sleep(Duration::from_millis(200)),
                 }
@@ -183,12 +183,8 @@ impl Lamp {
         sent
     }
 
-    pub fn stream(&self, rgb: u32, transition_ms: u32) {
-        self.stream.push((rgb, transition_ms, None));
-    }
-
-    pub fn stream_screen(&self, run: &Run, rgb: u32, transition_ms: u32) {
-        run.run(|| self.stream.push((rgb, transition_ms, Some(run.clone()))));
+    pub fn stream_for(&self, run: &Run, rgb: u32, transition_ms: u32) {
+        run.run(|| self.stream.push((rgb, transition_ms, run.clone())));
     }
 }
 

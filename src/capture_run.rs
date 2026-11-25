@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 pub struct Run(Arc<Mutex<bool>>);
 
 impl Run {
+    pub(crate) fn new() -> Self { Self(Arc::new(Mutex::new(true))) }
+
     pub fn active(&self) -> bool {
         *self.0.lock().unwrap()
     }
@@ -28,7 +30,7 @@ impl CaptureRuns {
         if current.as_ref().is_some_and(Run::active) {
             return None;
         }
-        let run = Run(Arc::new(Mutex::new(true)));
+        let run = Run::new();
         *current = Some(run.clone());
         Some(run)
     }

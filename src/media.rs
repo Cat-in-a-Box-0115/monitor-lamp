@@ -38,6 +38,8 @@ pub struct Media {
     pub at: Instant,
     /// Changes whenever the track or its cover changes (0 = no cover)
     pub art_id: u32,
+    /// Cover identity independent of the track using it.
+    pub art_key: Option<u64>,
     pub art_rgba: Option<Arc<[u8]>>,
     pub art_rgb565: Option<std::sync::Arc<[u8]>>,
 }
@@ -142,7 +144,7 @@ fn fnv(h: u32, bytes: &[u8]) -> u32 {
 }
 
 /// The cover, center-cropped square: (RGBA at ART_POPUP, RGB565 LE at ART_KNOB)
-struct CoverArt { small: Arc<[u8]>, sharp: Arc<[u8]>, background: Arc<[u8]>, accent: u32 }
+struct CoverArt { small: Arc<[u8]>, sharp: Arc<[u8]>, background: Arc<[u8]>, accent: u32, key: u64 }
 
 fn rgb565(pixels: &image::RgbImage) -> Vec<u8> {
     let mut out = Vec::with_capacity(pixels.as_raw().len() / 3 * 2);
@@ -170,7 +172,11 @@ fn decode_art(bytes: &[u8]) -> Option<CoverArt> {
     let softened = image::imageops::blur(&low, 0.85);
     let mut background = image::imageops::resize(&softened, edge, edge, image::imageops::FilterType::Triangle);
     for p in background.as_mut() { *p = (u16::from(*p) * 35 / 100) as u8; }
-    Some(CoverArt { small: small.into(), sharp: rgb565(&big).into(), background: rgb565(&background).into(), accent })
+    let sharp = rgb565(&big);
+    let mut hash = DefaultHasher::new();
+    sharp.hash(&mut hash);
+    accent.hash(&mut hash);
+    Some(CoverArt { small: small.into(), sharp: sharp.into(), background: rgb565(&background).into(), accent, key: hash.finish() })
 }
 
 #[derive(Default)]
@@ -436,18 +442,18 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     let changed_art = new_art.filter(|a| {
                         !cached_art.and_then(|m| m.art_rgb565.as_ref()).is_some_and(|old| Arc::ptr_eq(old, &a.sharp))
                     });
-                    let (art_id, art_rgba, art_rgb565, background, accent) = if let Some(a) = changed_art {
+                    let (art_id, art_key, art_rgba, art_rgb565, background, accent) = if let Some(a) = changed_art {
                         let id = fnv(fnv(2_166_136_261, title.as_bytes()), artist.as_bytes());
                         let popup = last.as_ref().and_then(|m| m.art_rgba.as_ref())
                             .filter(|old| old.as_ref() == a.small.as_ref())
                             .cloned().unwrap_or_else(|| a.small.clone());
-                        (fnv(id, &a.sharp).max(1), Some(popup), Some(a.sharp.clone()), Some(a.background.clone()), a.accent)
+                        (fnv(id, &a.sharp).max(1), Some(a.key), Some(popup), Some(a.sharp.clone()), Some(a.background.clone()), a.accent)
                     } else if let Some(l) = cached_art {
-                        (l.art_id, l.art_rgba.clone(), l.art_rgb565.clone(), l.background.clone(), l.accent)
+                        (l.art_id, l.art_key, l.art_rgba.clone(), l.art_rgb565.clone(), l.background.clone(), l.accent)
                     } else {
-                        (0, None, None, None, 0xe0a126)
+                        (0, None, None, None, None, 0xe0a126)
                     };
-                    let m = Media { playing, title, artist, source, can_seek, track_id, accent, background, pos_ms, dur_ms, at: Instant::now(), art_id, art_rgba, art_rgb565 };
+                    let m = Media { playing, title, artist, source, can_seek, track_id, accent, background, pos_ms, dur_ms, at: Instant::now(), art_id, art_key, art_rgba, art_rgb565 };
                     // Report real changes only: state, track, cover, or the position jumping (a seek).
                     // Compared with what was last *reported*, so small seeks add up and get reported too.
                     let changed = match &delivered {
@@ -456,6 +462,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                             l.playing != m.playing
                                 || !same_track
                                 || l.art_id != m.art_id
+                                || l.art_key != m.art_key
                                 || !same_popup_art(&l.art_rgba, &m.art_rgba)
                                 || l.can_seek != m.can_seek
                                 || l.dur_ms != m.dur_ms

@@ -1,8 +1,9 @@
 use crate::{
     app, apply_circadian, apply_state, begin_power, change_settings, circadian, companion,
     hue_to_rgb, is_installed, kelvin_color, media, persist_settings, poll_state, popup, publish_rules, quit,
-    rgb_of, set_bg_color, set_circadian_enabled, set_power, settings, show_bright_label, show_circadian,
-    show_curve, show_mixer_pins, show_settings, show_turn_overrides, show_window, start_flow, start_sync, stop_flow, stop_sync,
+    refresh_album_power, rgb_of, set_bg_color, set_circadian_enabled, set_power, settings, show_bright_label, show_circadian,
+    show_curve, show_mixer_pins, show_settings, show_turn_overrides, show_window, start_album, start_flow, start_sync,
+    stop_album, stop_flow, stop_sync,
     test_lamp_settings, toggle_circadian_pause, touched, ui_do, unix_now, update_firmware, update_settings, winutil, AppWindow,
     KnobColour, Popup, SMOOTH_LABELS,
 };
@@ -123,13 +124,16 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
         let ui = u.unwrap();
         ui.set_bg_on(on);
         if !on {
+            refresh_album_power(&ui);
             stop_sync(&ui);
             if app().flow.running() {
                 stop_flow(&ui);
             }
         }
         thread::spawn(move || {
-            let _ = app().lamp.call("bg_set_power", json!([if on { "on" } else { "off" }, "smooth", 300]));
+            if app().lamp.call("bg_set_power", json!([if on { "on" } else { "off" }, "smooth", 300])).is_ok() && on {
+                ui_do(refresh_album_power);
+            }
         });
     });
 
@@ -162,6 +166,11 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
     let u = w.clone();
     ui.on_mode_selected(move |i| {
         let ui = u.unwrap();
+        if i == 3 {
+            start_album(&ui);
+            return;
+        }
+        stop_album(&ui);
         if i != 2 {
             stop_sync(&ui);
         }

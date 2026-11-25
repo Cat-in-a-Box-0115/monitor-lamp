@@ -24,6 +24,7 @@ slint::include_modules!();
 use capture::ScreenSync;
 use flow::FlowPlayer;
 use lamp::{Lamp, State};
+use detent::album_colour::AlbumColour;
 use detent::latest::Latest;
 use detent::power_request::{PowerRequests, Request};
 use serde_json::json;
@@ -62,6 +63,7 @@ struct App {
     lamp: Arc<Lamp>,
     flow: Arc<FlowPlayer>,
     sync: Arc<ScreenSync>,
+    album: Mutex<AlbumColour>,
     ui: slint::Weak<AppWindow>,
     popup: slint::Weak<Popup>,
     power_requests: PowerRequests,
@@ -229,7 +231,10 @@ fn set_power(request: Request<'_>, on: bool, backlight: Option<bool>, persist: b
     let with_bg = backlight.unwrap_or(st.backlight_with_main);
     let word = if on { "on" } else { "off" };
     if !on && with_bg {
-        request.run(|| a.flow.stop())?;
+        request.run(|| {
+            a.flow.stop();
+            a.album.lock().unwrap().stop();
+        })?;
     }
     let call = |method| a.lamp.power_call(request, method, json!([word, "smooth", fade_ms]), persist);
     let mut results = vec![call("set_power").is_ok()];
@@ -318,6 +323,7 @@ fn off_now(reason: &str) {
     }
     a.flow.stop();
     a.sync.stop();
+    a.album.lock().unwrap().stop();
     let sent = a.lamp.off_now(true, FADE_OFF_MS); // whole lamp, backlight included
     log(&format!("{reason}: off {}", if sent { "sent" } else { "NOT sent (no recent contact with lamp)" }));
     a.settings_writer.flush();
@@ -336,6 +342,7 @@ fn on_hook(e: hooks::Event) {
             }
             *a.main_power.lock().unwrap() = Some(false);
             a.flow.stop();
+            a.album.lock().unwrap().stop();
             ui_do(stop_sync);
             let sent = a.lamp.off_now(true, FADE_OFF_MS);
             log(&format!("suspend: off {}", if sent { "sent" } else { "NOT sent" }));
@@ -430,6 +437,7 @@ fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
         set_circadian_enabled(ui, false);
     }
     if bg_changed {
+        stop_album(ui);
         stop_sync(ui);
         if a.flow.running() {
             stop_flow(ui);
@@ -455,7 +463,15 @@ fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
 
 // --- UI updates (UI thread) -----------------------------------------------------
 
-fn show_media(_ui: &AppWindow, m: Option<media::Media>) {
+fn show_media(ui: &AppWindow, m: Option<media::Media>) {
+    let update = {
+        let mut album = app().album.lock().unwrap();
+        match &m {
+            Some(media) => album.update(media.playing, media.art_key, media.accent),
+            None => album.update(false, None, 0),
+        }
+    };
+    show_album_colour(ui, update);
     let Some(p) = app().popup.upgrade() else { return };
     thread_local! {
         static POPUP_ART: std::cell::RefCell<Option<std::sync::Arc<[u8]>>> = const { std::cell::RefCell::new(None) };
@@ -608,7 +624,7 @@ fn apply_state(ui: &AppWindow, s: &State) {
     show_bright_label(ui);
     ui.set_bg_on(s.bg_power);
     ui.set_bg_bright(s.bg_bright as f32);
-    if !a.sync.running() && !a.flow.running() {
+    if !a.sync.running() && !a.flow.running() && !a.album.lock().unwrap().running() {
         show_bg_color(ui, s.bg_rgb);
         if let Some(h) = rgb_to_hue(s.bg_rgb) {
             ui.set_hue(h as f32);
@@ -617,6 +633,7 @@ fn apply_state(ui: &AppWindow, s: &State) {
             ui.set_bg_sub("Colour flow running".into());
         }
     }
+    refresh_album_power(ui);
 }
 
 fn show_status(ui: &AppWindow) {
@@ -806,6 +823,7 @@ fn ensure_bg_on(ui: &AppWindow) {
 }
 
 fn set_bg_color(ui: &AppWindow, rgb: u32, move_hue: bool) {
+    stop_album(ui);
     stop_sync(ui);
     if app().flow.running() {
         stop_flow(ui);
@@ -833,7 +851,9 @@ fn flow_item(name: &str, colors: &[u32]) -> FlowItem {
 
 fn start_flow(ui: &AppWindow, name: &str) {
     let Some((name, colors)) = FLOWS.iter().find(|(n, _)| *n == name) else { return };
+    stop_album(ui);
     stop_sync(ui);
+    ui.set_mode(1);
     ui.set_active_flow((*name).into());
     ui.set_bg_sub(format!("{name} flow").into());
     let mid = flow::mix(colors[0], colors[colors.len() / 2], 0.5);
@@ -855,6 +875,7 @@ fn stop_flow(ui: &AppWindow) {
 
 fn start_sync(ui: &AppWindow) {
     let a = app();
+    stop_album(ui);
     if a.sync.running() {
         return;
     }
@@ -889,6 +910,42 @@ fn stop_sync(ui: &AppWindow) {
     ui.set_sync_rate(SYNC_IDLE.into());
     ui.set_bg_sub("Behind the monitor".into());
     show_bg_color(ui, a.bg_rgb.load(Ordering::Relaxed));
+}
+
+fn start_album(ui: &AppWindow) {
+    stop_sync(ui);
+    stop_flow(ui);
+    ui.set_mode(3);
+    ui.set_bg_sub("Album colour".into());
+    refresh_album_power(ui);
+}
+
+fn stop_album(ui: &AppWindow) {
+    app().album.lock().unwrap().stop();
+    if ui.get_mode() == 3 {
+        ui.set_mode(0);
+        ui.set_bg_sub("Behind the monitor".into());
+    }
+}
+
+fn refresh_album_power(ui: &AppWindow) {
+    if ui.get_mode() != 3 { return; }
+    let mut album = app().album.lock().unwrap();
+    if !ui.get_bg_on() {
+        album.stop();
+        return;
+    }
+    if album.running() { return; }
+    let update = album.start();
+    drop(album);
+    show_album_colour(ui, update);
+}
+
+fn show_album_colour(ui: &AppWindow, update: Option<(detent::capture_run::Run, u32)>) {
+    if let Some((run, rgb)) = update {
+        show_bg_color(ui, rgb);
+        app().lamp.stream_for(&run, rgb, 600);
+    }
 }
 
 fn set_circadian_enabled(ui: &AppWindow, enabled: bool) {
@@ -1167,6 +1224,7 @@ fn main() {
         lamp,
         flow,
         sync,
+        album: Mutex::new(AlbumColour::default()),
         ui: ui.as_weak(),
         popup: pop.as_weak(),
         power_requests: PowerRequests::default(),

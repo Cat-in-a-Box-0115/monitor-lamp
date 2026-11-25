@@ -57,6 +57,8 @@ pub fn mirror(p: &Popup, ui: &AppWindow) {
         "sync"
     } else if ui.get_mode() == 1 && !ui.get_active_flow().is_empty() {
         "flow"
+    } else if ui.get_mode() == 3 {
+        "album"
     } else {
         "on"
     };

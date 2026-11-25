@@ -389,7 +389,7 @@ impl ScreenSync {
                     });
                     if diff >= 4 {
                         if !dry_run {
-                            lamp.stream_screen(&run, rgb, if s == 0 { 0 } else { 30 + s * 20 });
+                            lamp.stream_for(&run, rgb, if s == 0 { 0 } else { 30 + s * 20 });
                         }
                         last = Some(rgb);
                         sent += 1;

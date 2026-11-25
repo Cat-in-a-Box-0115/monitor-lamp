@@ -681,7 +681,7 @@ export component AppWindow inherits Window {
                 bg-on: root.bg-on;
                 auto-on: root.auto-active;
                 auto-resume: root.auto-resume;
-                bg-state: root.mode == 2 && root.sync-running ? "sync" : root.mode == 1 && root.active-flow != "" ? "flow" : "on";
+                bg-state: root.mode == 3 ? "album" : root.mode == 2 && root.sync-running ? "sync" : root.mode == 1 && root.active-flow != "" ? "flow" : "on";
                 desk-dot: root.main-tint;
                 bg-dot: root.bg-color;
                 bright <=> root.main-bright;
@@ -707,6 +707,7 @@ export component AppWindow inherits Window {
                     Word { text: "colour"; font-size: 12px; active: root.mode == 0; clicked => { root.mode-selected(0); } }
                     Word { text: "flow"; font-size: 12px; active: root.mode == 1; clicked => { root.mode-selected(1); } }
                     Word { text: "screen"; font-size: 12px; active: root.mode == 2; clicked => { root.mode-selected(2); } }
+                    Word { text: "album"; font-size: 12px; active: root.mode == 3; clicked => { root.mode-selected(3); } }
                 }
             }
             Rectangle { height: 12px; }
@@ -826,6 +827,10 @@ export component AppWindow inherits Window {
                         released(v) => { root.set-number("syncSmoothing", v, true); }
                     }
                 }
+            }
+            if root.mode == 3: Muted {
+                text: root.bg-on ? "Holds the last colour while paused or without artwork." : "Turn on the backlight to follow album art.";
+                wrap: word-wrap;
             }
         }
     }

@@ -33,7 +33,7 @@ pub enum Error {
 pub enum Guard<'a> {
     Power(Request<'a>),
     Schedule(Request<'a>, Request<'a>),
-    Screen(&'a Run),
+    Stream(&'a Run),
 }
 
 impl Guard<'_> {
@@ -41,7 +41,7 @@ impl Guard<'_> {
         match self {
             Guard::Power(request) => request.run(f),
             Guard::Schedule(power, schedule) => power.run(|| schedule.run(f)).flatten(),
-            Guard::Screen(run) => run.run(f),
+            Guard::Stream(run) => run.run(f),
         }
     }
 }

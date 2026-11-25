@@ -3,7 +3,7 @@
 // along the hue wheel with easing and streamed ~20 times a second.
 
 use crate::lamp::Lamp;
-use std::sync::atomic::{AtomicU64, Ordering};
+use detent::capture_run::{CaptureRuns, Run};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -54,7 +54,7 @@ struct Inner {
 pub struct FlowPlayer {
     lamp: Arc<Lamp>,
     inner: Mutex<Inner>,
-    run: AtomicU64, // id of the running loop; 0 = stopped
+    runs: CaptureRuns,
 }
 
 impl FlowPlayer {
@@ -62,12 +62,12 @@ impl FlowPlayer {
         Arc::new(FlowPlayer {
             lamp,
             inner: Mutex::new(Inner { colors: vec![], step_ms: 2000.0, phase: 0.0 }),
-            run: AtomicU64::new(0),
+            runs: CaptureRuns::default(),
         })
     }
 
     pub fn running(&self) -> bool {
-        self.run.load(Ordering::Relaxed) != 0
+        self.runs.active()
     }
 
     pub fn start(self: &Arc<Self>, colors: &[u32], speed: u32) {
@@ -80,18 +80,13 @@ impl FlowPlayer {
             i.phase %= colors.len() as f64;
         }
         self.set_speed(speed);
-        if self.running() {
-            return;
-        }
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        self.run.store(id, Ordering::Relaxed);
+        let Some(run) = self.runs.start() else { return };
         let me = self.clone();
         thread::spawn(move || {
             let mut last = Instant::now();
-            while me.run.load(Ordering::Relaxed) == id {
+            while run.active() {
                 let now = Instant::now();
-                me.tick(now.duration_since(last).as_secs_f64() * 1000.0);
+                me.tick(&run, now.duration_since(last).as_secs_f64() * 1000.0);
                 last = now;
                 thread::sleep(TICK);
             }
@@ -104,11 +99,11 @@ impl FlowPlayer {
     }
 
     pub fn stop(&self) {
-        self.run.store(0, Ordering::Relaxed);
+        self.runs.stop();
     }
 
-    fn tick(&self, elapsed_ms: f64) {
-        let rgb = {
+    fn tick(&self, run: &Run, elapsed_ms: f64) {
+        let rgb = run.run(|| {
             let mut i = self.inner.lock().unwrap();
             let n = i.colors.len() as f64;
             i.phase = (i.phase + elapsed_ms / i.step_ms) % n;
@@ -116,8 +111,10 @@ impl FlowPlayer {
             let t = i.phase - k as f64;
             let eased = (1.0 - (std::f64::consts::PI * t).cos()) / 2.0;
             mix(i.colors[k], i.colors[(k + 1) % i.colors.len()], eased)
-        };
+        });
         // Transition a little longer than the tick so consecutive steps overlap into one glide
-        self.lamp.stream(rgb, TICK.as_millis() as u32 * 2);
+        if let Some(rgb) = rgb {
+            self.lamp.stream_for(run, rgb, TICK.as_millis() as u32 * 2);
+        }
     }
 }

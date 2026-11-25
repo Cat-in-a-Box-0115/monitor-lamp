@@ -20,6 +20,7 @@ pub mod popup_position;
 pub mod knob_session;
 pub mod knob_transport;
 pub mod microphone;
+pub mod album_colour;
 
 #[cfg(test)]
 mod popup_keyboard_tests;
