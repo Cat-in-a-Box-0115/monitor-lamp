@@ -33,7 +33,7 @@ use slint::{Color, ComponentHandle, ModelRc, VecModel};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use winutil::log;
 
 // Fade lengths for the automatic on/off; the lamp fades by itself, so the PC
@@ -65,6 +65,8 @@ struct App {
     ui: slint::Weak<AppWindow>,
     popup: slint::Weak<Popup>,
     power_requests: PowerRequests,
+    circadian_requests: PowerRequests,
+    circadian_worker: Mutex<()>,
     main_power: Mutex<Option<bool>>,           // so time-of-day updates don't wake an off lamp
     circ_last: Mutex<(Option<u32>, Option<u32>)>, // last ct / brightness sent by time-of-day
     status_error: Mutex<Option<String>>,
@@ -262,27 +264,42 @@ fn circadian_target(st: &Settings) -> (circadian::Target, u32) {
     (t, bright)
 }
 
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
 fn apply_circadian() {
     apply_circadian_for(app().power_requests.current());
 }
 
 fn apply_circadian_for(request: Request<'_>) {
     let a = app();
-    let st = settings();
+    let _worker = a.circadian_worker.lock().unwrap();
+    let schedule = a.circadian_requests.current();
+    let now = unix_now();
+    let Some(st) = schedule.run(|| {
+        let mut st = a.settings.lock().unwrap();
+        if st.circadian.expire_pause(now) {
+            persist_settings(&st, Duration::ZERO);
+        }
+        st.clone()
+    }) else { return };
     ui_do(show_circadian);
-    if !st.circadian.enabled || *a.main_power.lock().unwrap() == Some(false) || !a.lamp.configured() {
+    if !st.circadian.active(now) || *a.main_power.lock().unwrap() == Some(false) || !a.lamp.configured() {
         return;
     }
     let (t, bright) = circadian_target(&st);
     let (last_ct, last_bright) = *a.circ_last.lock().unwrap();
+    let guard = Some(detent::miio::Guard::Schedule(request, schedule));
     if last_ct.map_or(true, |ct| ct.abs_diff(t.ct) >= 50) {
-        if a.lamp.power_call(request, "set_ct_abx", json!([t.ct, "smooth", 4000]), false).is_err() {
+        if a.lamp.call_guarded("set_ct_abx", json!([t.ct, "smooth", 4000]), 800, 2, guard).is_err() {
             return; // lamp offline; retried next minute
         }
-        request.run(|| a.circ_last.lock().unwrap().0 = Some(t.ct));
+        request.run(|| schedule.run(|| a.circ_last.lock().unwrap().0 = Some(t.ct)));
     }
-    if st.circadian.dim && last_bright != Some(bright) && a.lamp.power_call(request, "set_bright", json!([bright, "smooth", 4000]), false).is_ok() {
-        request.run(|| a.circ_last.lock().unwrap().1 = Some(bright));
+    if st.circadian.dim && last_bright != Some(bright)
+        && a.lamp.call_guarded("set_bright", json!([bright, "smooth", 4000]), 800, 2, guard).is_ok() {
+        request.run(|| schedule.run(|| a.circ_last.lock().unwrap().1 = Some(bright)));
     }
 }
 
@@ -328,6 +345,8 @@ fn on_hook(e: hooks::Event) {
             a.session_ending.store(false, Ordering::SeqCst);
             if st.sleep_wake {
                 request_power(true, None, true, FADE_ON_MS);
+            } else {
+                thread::spawn(apply_circadian);
             }
         }
         hooks::Event::Lock if st.lock_unlock => {
@@ -407,7 +426,7 @@ fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
     if r.changed & CHANGED_BRIGHT != 0 {
         change_settings(Some(settings::SLIDER_SAVE_DELAY), |s| s.user_brightness = Some(r.bright as u32));
     }
-    if main_changed && settings().circadian.enabled {
+    if main_changed && settings().circadian.active(unix_now()) {
         set_circadian_enabled(ui, false);
     }
     if bg_changed {
@@ -419,7 +438,7 @@ fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
 
     ui.set_main_on(r.power);
     ui.set_main_bright(settings().user_brightness.unwrap_or(r.bright as u32) as f32);
-    if !settings().circadian.enabled && r.ct > 0 {
+    if !settings().circadian.active(unix_now()) && r.ct > 0 {
         ui.set_main_temp(r.ct as f32);
         ui.set_main_tint(kelvin_color(r.ct as u32));
     }
@@ -556,7 +575,7 @@ fn apply_state(ui: &AppWindow, s: &State) {
     let st = settings();
     ui.set_main_on(s.power);
     ui.set_main_bright(st.user_brightness.unwrap_or(s.bright) as f32);
-    if !st.circadian.enabled && s.ct > 0 {
+    if !st.circadian.active(unix_now()) && s.ct > 0 {
         ui.set_main_temp(s.ct as f32);
         ui.set_main_tint(kelvin_color(s.ct));
     }
@@ -614,7 +633,7 @@ fn show_status(ui: &AppWindow) {
 fn show_bright_label(ui: &AppWindow) {
     let st = settings();
     let v = ui.get_main_bright().round() as u32;
-    let label = if st.circadian.enabled && st.circadian.dim {
+    let label = if st.circadian.active(unix_now()) && st.circadian.dim {
         let (_, b) = circadian_target(&st);
         if b != v { format!("{v}% → {b}%") } else { format!("{v}%") }
     } else {
@@ -625,8 +644,10 @@ fn show_bright_label(ui: &AppWindow) {
 
 fn show_circadian(ui: &AppWindow) {
     let st = settings();
+    let now = unix_now();
     ui.set_auto_active(st.circadian.enabled);
-    if st.circadian.enabled {
+    ui.set_auto_resume(st.circadian.paused_until(now).map(winutil::local_time_label).unwrap_or_default().into());
+    if st.circadian.active(now) {
         let (t, _) = circadian_target(&st);
         ui.set_main_temp(t.ct as f32);
         ui.set_main_tint(kelvin_color(t.ct));
@@ -843,19 +864,51 @@ fn stop_sync(ui: &AppWindow) {
 }
 
 fn set_circadian_enabled(ui: &AppWindow, enabled: bool) {
-    let before = settings();
-    let st = update_settings(true, |s| s.circadian.enabled = enabled);
-    *app().circ_last.lock().unwrap() = (None, None);
+    let a = app();
+    let (schedule, (was_enabled, st)) = a.circadian_requests.next_with(|| {
+        let mut was_enabled = false;
+        let st = update_settings(true, |s| {
+            was_enabled = s.circadian.enabled;
+            s.circadian.set_enabled(enabled);
+        });
+        *a.circ_last.lock().unwrap() = (None, None);
+        (was_enabled, st)
+    });
     show_settings(ui);
     thread::spawn(move || {
-        apply_circadian();
         // Turning time-of-day off: put the brightness back to what the user picked
-        if before.circadian.enabled && !enabled {
+        if was_enabled && !enabled {
+            let power = a.power_requests.current();
             if let Some(b) = st.user_brightness {
-                let _ = app().lamp.call("set_bright", json!([b, "smooth", 1500]));
+                let guard = Some(detent::miio::Guard::Schedule(power, schedule));
+                if *a.main_power.lock().unwrap() != Some(false) {
+                    let _ = a.lamp.call_guarded("set_bright", json!([b, "smooth", 1500]), 800, 2, guard);
+                }
             }
+        } else if enabled {
+            apply_circadian();
         }
     });
+}
+
+fn toggle_circadian_pause(ui: &AppWindow) {
+    let a = app();
+    let now = unix_now();
+    let (_, resume) = a.circadian_requests.next_with(|| {
+        let mut st = a.settings.lock().unwrap();
+        if !st.circadian.enabled { return false; }
+        let resume = st.circadian.paused_until(now).is_some();
+        if resume {
+            st.circadian.pause_until = None;
+        } else {
+            st.circadian.pause(now, Duration::from_secs(3600));
+        }
+        persist_settings(&st, Duration::ZERO);
+        *a.circ_last.lock().unwrap() = (None, None);
+        resume
+    });
+    show_circadian(ui);
+    if resume { thread::spawn(apply_circadian); }
 }
 
 fn show_window(ui: &AppWindow) {
@@ -979,7 +1032,8 @@ fn scheduler() {
                     show_lamp_state(request, refresh_state(request));
                 }
             }
-            if tick % 60 == 0 {
+            if tick % 60 == 0
+                || a.settings.lock().unwrap().circadian.pause_until.is_some_and(|until| unix_now() >= until) {
                 apply_circadian();
             }
             if tick % 10 == 0 && a.visible.load(Ordering::Relaxed) && !a.sync.running() && !a.lamp.streaming() {
@@ -1050,7 +1104,7 @@ fn main() {
     let l = lamp.clone();
     let send_bright = Latest::new(move |v: u32| {
         let st = settings();
-        let bright = if st.circadian.enabled && st.circadian.dim { circadian_target(&st).1 } else { v };
+        let bright = if st.circadian.active(unix_now()) && st.circadian.dim { circadian_target(&st).1 } else { v };
         app().circ_last.lock().unwrap().1 = Some(bright);
         let _ = l.call("set_bright", json!([bright, "smooth", 200]));
         ui_do(show_bright_label);
@@ -1088,6 +1142,8 @@ fn main() {
         ui: ui.as_weak(),
         popup: pop.as_weak(),
         power_requests: PowerRequests::default(),
+        circadian_requests: PowerRequests::default(),
+        circadian_worker: Mutex::new(()),
         main_power: Mutex::new(None),
         circ_last: Mutex::new((None, None)),
         status_error: Mutex::new(None),

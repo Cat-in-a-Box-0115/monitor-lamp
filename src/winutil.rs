@@ -34,6 +34,25 @@ pub fn local_hms() -> (u16, u16, u16) {
     (st.wHour, st.wMinute, st.wSecond)
 }
 
+pub fn local_time_label(unix: u64) -> String {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTimeEx};
+
+    let ticks = unix.saturating_add(11_644_473_600).saturating_mul(10_000_000);
+    let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    unsafe {
+        let mut utc = std::mem::zeroed();
+        let mut local = std::mem::zeroed();
+        if FileTimeToSystemTime(&file, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut local) != 0 {
+            format!("{:02}:{:02}", local.wHour, local.wMinute)
+        } else {
+            let minute = ((unix / 60) as i64 + i64::from(utc_offset_minutes())).rem_euclid(1440);
+            format!("{:02}:{:02}", minute / 60, minute % 60)
+        }
+    }
+}
+
 fn timestamp() -> String {
     let st = unsafe {
         let mut st = std::mem::zeroed();

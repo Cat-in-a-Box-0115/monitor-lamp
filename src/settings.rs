@@ -49,6 +49,8 @@ pub struct Flow {
 #[serde(rename_all = "camelCase", default)]
 pub struct Circadian {
     pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pause_until: Option<u64>,
     pub wake: String,
     pub bed: String,
     pub wind_down: u32,
@@ -109,6 +111,7 @@ impl Default for Circadian {
     fn default() -> Self {
         Circadian {
             enabled: false,
+            pause_until: None,
             wake: "07:30".into(),
             bed: "23:00".into(),
             wind_down: 180,
@@ -117,6 +120,33 @@ impl Default for Circadian {
             dim: true,
             night_level: 40,
         }
+    }
+}
+
+impl Circadian {
+    pub fn paused_until(&self, now: u64) -> Option<u64> {
+        self.pause_until.filter(|&until| self.enabled && until > now)
+    }
+
+    pub fn active(&self, now: u64) -> bool {
+        self.enabled && self.paused_until(now).is_none()
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        self.pause_until = None;
+    }
+
+    pub fn pause(&mut self, now: u64, duration: Duration) {
+        self.pause_until = self.enabled.then(|| now.saturating_add(duration.as_secs()));
+    }
+
+    pub fn expire_pause(&mut self, now: u64) -> bool {
+        if self.pause_until.is_some_and(|until| now >= until) {
+            self.pause_until = None;
+            return true;
+        }
+        false
     }
 }
 
@@ -260,6 +290,26 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_pause_persists_expires_once_and_respects_off() {
+        let mut schedule: Circadian = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert!(schedule.active(100));
+        schedule.pause(100, Duration::from_secs(3600));
+        let mut schedule: Circadian = serde_json::from_str(&serde_json::to_string(&schedule).unwrap()).unwrap();
+        assert_eq!(schedule.paused_until(3699), Some(3700));
+        assert!(!schedule.active(3699));
+        assert!(schedule.active(3700));
+        assert!(schedule.expire_pause(3800));
+        assert!(!schedule.expire_pause(3801));
+
+        schedule.pause(4000, Duration::from_secs(3600));
+        schedule.set_enabled(false);
+        assert!(!schedule.active(8000));
+        assert!(!schedule.expire_pause(8000));
+        schedule.set_enabled(true);
+        assert!(schedule.active(4001));
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("detent-test-{name}-{}", std::process::id()));

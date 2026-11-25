@@ -11,9 +11,13 @@ pub struct Request<'a> {
 
 impl PowerRequests {
     pub fn next(&self) -> Request<'_> {
+        self.next_with(|| ()).0
+    }
+
+    pub fn next_with<T>(&self, change: impl FnOnce() -> T) -> (Request<'_>, T) {
         let mut generation = self.0.lock().unwrap();
         *generation = generation.wrapping_add(1);
-        Request { requests: self, generation: *generation }
+        (Request { requests: self, generation: *generation }, change())
     }
 
     pub fn current(&self) -> Request<'_> {

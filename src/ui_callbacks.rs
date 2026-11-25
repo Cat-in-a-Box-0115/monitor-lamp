@@ -3,7 +3,7 @@ use crate::{
     hue_to_rgb, is_installed, kelvin_color, media, persist_settings, poll_state, popup, quit,
     rgb_of, set_bg_color, set_circadian_enabled, set_power, settings, show_bright_label, show_circadian,
     show_curve, show_settings, show_window, start_flow, start_sync, stop_flow, stop_sync,
-    test_lamp_settings, touched, ui_do, update_firmware, update_settings, winutil, AppWindow,
+    test_lamp_settings, toggle_circadian_pause, touched, ui_do, unix_now, update_firmware, update_settings, winutil, AppWindow,
     KnobColour, Popup, SMOOTH_LABELS,
 };
 use detent::apps::TURN_MODES;
@@ -92,8 +92,8 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
         let k = v.round() as u32;
         ui.set_main_tint(kelvin_color(k));
         // Picking a temperature by hand takes over from time-of-day lighting
-        if settings().circadian.enabled {
-            update_settings(true, |s| s.circadian.enabled = false);
+        if settings().circadian.active(unix_now()) {
+            app().circadian_requests.next_with(|| update_settings(true, |s| s.circadian.set_enabled(false)));
             show_settings(&ui);
         }
         app().send_temp.push(k);
@@ -104,6 +104,7 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
         let ui = u.unwrap();
         set_circadian_enabled(&ui, !settings().circadian.enabled);
     });
+    ui.on_auto_pause(|| toggle_circadian_pause(&app().ui.unwrap()));
 
     let u = w.clone();
     ui.on_bg_toggled(move |on| {
@@ -344,6 +345,7 @@ pub(super) fn wire_popup(p: &Popup, ui: &AppWindow) {
         let w = w.clone();
         move || w.unwrap().invoke_auto_clicked()
     });
+    p.on_auto_pause(|| toggle_circadian_pause(&app().ui.unwrap()));
     p.on_bright_moved({
         let w = w.clone();
         move |v| {

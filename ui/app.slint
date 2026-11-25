@@ -241,6 +241,7 @@ component LampControls inherits VerticalLayout {
     in property <bool> main-on;
     in property <bool> bg-on;
     in property <bool> auto-on;
+    in property <string> auto-resume;
     in property <string> bg-state;
     in property <color> desk-dot;
     in property <color> bg-dot;
@@ -250,6 +251,7 @@ component LampControls inherits VerticalLayout {
     callback bg-toggled(bool);
     callback bg-options();
     callback auto-clicked();
+    callback auto-pause();
     callback bright-moved(float);
     callback temp-moved(float);
     forward-focus: desk;
@@ -276,9 +278,19 @@ component LampControls inherits VerticalLayout {
         Tile {
             keyboard: root.keyboard;
             name: "auto";
-            state: root.auto-on ? "on" : "off";
-            on: root.auto-on;
+            state: root.auto-resume != "" ? "at " + root.auto-resume : root.auto-on ? "on" : "off";
+            on: root.auto-on && root.auto-resume == "";
             clicked => { root.auto-clicked(); }
+            right-clicked => { if (root.auto-on) { root.auto-pause(); } }
+        }
+    }
+    if root.auto-on: HorizontalLayout {
+        alignment: end;
+        Word {
+            text: root.auto-resume == "" ? "Pause Auto for 1h" : "Resume Auto now";
+            font-size: 11px;
+            keyboard: root.keyboard;
+            clicked => { root.auto-pause(); }
         }
     }
     Fader {
@@ -318,6 +330,7 @@ export component Popup inherits Window {
     in property <bool> main-on;
     in property <bool> bg-on;
     in property <bool> auto-on;
+    in property <string> auto-resume;
     in property <string> bg-state: "on";
     in property <color> desk-dot: #ffd9a8;
     in property <color> bg-dot: #ffb340;
@@ -338,6 +351,7 @@ export component Popup inherits Window {
     callback bg-options();
     callback screen-moved(float);
     callback auto-clicked();
+    callback auto-pause();
     callback bright-moved(float);
     callback temp-moved(float);
     callback media(int); // 0 previous, 1 play/pause, 2 next
@@ -370,6 +384,7 @@ export component Popup inherits Window {
                 main-on: root.main-on;
                 bg-on: root.bg-on;
                 auto-on: root.auto-on;
+                auto-resume: root.auto-resume;
                 bg-state: root.bg-state;
                 desk-dot: root.desk-dot;
                 bg-dot: root.bg-dot;
@@ -379,6 +394,7 @@ export component Popup inherits Window {
                 bg-toggled(v) => { root.bg-toggled(v); }
                 bg-options => { root.bg-options(); }
                 auto-clicked => { root.auto-clicked(); }
+                auto-pause => { root.auto-pause(); }
                 bright-moved(v) => { root.bright-moved(v); }
                 temp-moved(v) => { root.temp-moved(v); }
             }
@@ -514,6 +530,7 @@ export component AppWindow inherits Window {
     in-out property <float> main-temp: 4000;
     in property <string> bright-label: "60%";
     in property <bool> auto-active;
+    in property <string> auto-resume;
 
     // backlight
     in property <bool> bg-on;
@@ -582,6 +599,7 @@ export component AppWindow inherits Window {
     callback main-bright-moved(float);
     callback main-temp-moved(float);
     callback auto-clicked();
+    callback auto-pause();
     callback bg-toggled(bool);
     callback bg-bright-moved(float);
     callback hue-moved(float);
@@ -643,6 +661,7 @@ export component AppWindow inherits Window {
                 main-on: root.main-on;
                 bg-on: root.bg-on;
                 auto-on: root.auto-active;
+                auto-resume: root.auto-resume;
                 bg-state: root.mode == 2 && root.sync-running ? "sync" : root.mode == 1 && root.active-flow != "" ? "flow" : "on";
                 desk-dot: root.main-tint;
                 bg-dot: root.bg-color;
@@ -651,6 +670,7 @@ export component AppWindow inherits Window {
                 main-toggled(v) => { root.main-toggled(v); }
                 bg-toggled(v) => { root.bg-toggled(v); }
                 auto-clicked => { root.auto-clicked(); }
+                auto-pause => { root.auto-pause(); }
                 bright-moved(v) => { root.main-bright-moved(v); }
                 temp-moved(v) => { root.main-temp-moved(v); }
             }

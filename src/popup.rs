@@ -50,6 +50,7 @@ pub fn mirror(p: &Popup, ui: &AppWindow) {
     p.set_main_on(ui.get_main_on());
     p.set_bg_on(ui.get_bg_on());
     p.set_auto_on(ui.get_auto_active());
+    p.set_auto_resume(ui.get_auto_resume());
     p.set_desk_dot(ui.get_main_tint());
     p.set_bg_dot(ui.get_bg_color());
     let state = if ui.get_mode() == 2 && ui.get_sync_running() {

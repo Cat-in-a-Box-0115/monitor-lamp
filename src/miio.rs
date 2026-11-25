@@ -32,6 +32,7 @@ pub enum Error {
 #[derive(Clone, Copy)]
 pub enum Guard<'a> {
     Power(Request<'a>),
+    Schedule(Request<'a>, Request<'a>),
     Screen(&'a Run),
 }
 
@@ -39,6 +40,7 @@ impl Guard<'_> {
     fn run<T>(self, f: impl FnOnce() -> T) -> Option<T> {
         match self {
             Guard::Power(request) => request.run(f),
+            Guard::Schedule(power, schedule) => power.run(|| schedule.run(f)).flatten(),
             Guard::Screen(run) => run.run(f),
         }
     }
@@ -267,6 +269,19 @@ impl Miio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduled_send_requires_current_power_and_auto_state() {
+        let power = crate::power_request::PowerRequests::default();
+        let schedule = crate::power_request::PowerRequests::default();
+        let resume = Guard::Schedule(power.current(), schedule.current());
+        assert_eq!(resume.run(|| "apply"), Some("apply"));
+        schedule.next(); // Auto Off
+        assert_eq!(resume.run(|| "apply"), None);
+        let resume = Guard::Schedule(power.current(), schedule.current());
+        power.next(); // Desk Off
+        assert_eq!(resume.run(|| "apply"), None);
+    }
 
     const TOKEN: &str = "00112233445566778899aabbccddeeff";
     const ID: [u8; 4] = [0x12, 0x34, 0x56, 0x78];

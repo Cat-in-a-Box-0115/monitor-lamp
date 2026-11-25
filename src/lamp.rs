@@ -109,7 +109,7 @@ impl Lamp {
         self.call_guarded(method, params, timeout_ms, retries, None)
     }
 
-    fn call_guarded(
+    pub(crate) fn call_guarded(
         &self, method: &str, params: Value, timeout_ms: u64, retries: u32, request: Option<Guard<'_>>,
     ) -> Result<Value, Error> {
         let miio = self.connection.lock().unwrap().miio.clone().ok_or(Error::NotSetUp)?;
