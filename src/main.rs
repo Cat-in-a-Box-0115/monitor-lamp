@@ -1239,10 +1239,11 @@ fn create_tray() -> Option<tray_icon::TrayIcon> {
         });
     }));
     TrayIconEvent::set_event_handler(Some(|e: TrayIconEvent| {
-        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-            let _ = slint::invoke_from_event_loop(|| {
+        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, position, .. } = e {
+            let click = (position.x as i32, position.y as i32);
+            let _ = slint::invoke_from_event_loop(move || {
                 if let (Some(ui), Some(p)) = (app().ui.upgrade(), app().popup.upgrade()) {
-                    popup::toggle(&p, &ui);
+                    popup::toggle(&p, &ui, click);
                 }
             });
         }

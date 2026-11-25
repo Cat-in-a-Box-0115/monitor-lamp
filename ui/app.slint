@@ -368,8 +368,10 @@ export component Popup inherits Window {
     title: "Detent popup";
     no-frame: true;
     always-on-top: true;
-    width: 300px;
-    height: layout.preferred-height;
+    out property <length> popup-width: 300px;
+    out property <length> popup-height: layout.preferred-height;
+    width: popup-width;
+    height: popup-height;
     background: Theme.ground;
     default-font-family: Theme.face;
 
