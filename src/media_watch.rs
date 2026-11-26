@@ -29,20 +29,29 @@ impl SeekReadback {
     }
 
     pub fn observe(&mut self, stamp: Option<i64>, position: Option<i64>, now: Instant) -> SeekUpdate {
-        if position == Some(self.target) { return SeekUpdate::Readback; }
+        let fits_superseded = |position: i64| {
+            let whole_second = position % TICKS_PER_SECOND == 0;
+            let distance = |target: i64| {
+                if whole_second {
+                    let second = position / TICKS_PER_SECOND;
+                    let truncated = target.div_euclid(TICKS_PER_SECOND);
+                    let rounded = truncated + i64::from(target.rem_euclid(TICKS_PER_SECOND) >= TICKS_PER_SECOND / 2);
+                    second.abs_diff(truncated).min(second.abs_diff(rounded))
+                } else {
+                    position.abs_diff(target)
+                }
+            };
+            self.superseded.iter().any(|&old| {
+                old != self.target && (distance(old) == 0 || distance(old) < distance(self.target))
+            })
+        };
+        if position == Some(self.target) && !fits_superseded(self.target) { return SeekUpdate::Readback; }
         // A timeout releases the preview, but a late position still bypasses the drift filter.
         let mut update = SeekUpdate::Waiting;
         if let Some(position) = position.filter(|&p| Some(p) != self.previous_position) {
             if self.deadline.is_none() || stamp > self.previous_stamp {
-                // A player that truncates to whole seconds can report closer to a different seek.
-                let distance = |target: i64| {
-                    if position % TICKS_PER_SECOND == 0 {
-                        (position / TICKS_PER_SECOND).abs_diff(target.div_euclid(TICKS_PER_SECOND))
-                    } else {
-                        position.abs_diff(target)
-                    }
-                };
-                if !self.superseded.iter().any(|&old| distance(old) < distance(self.target)) {
+                // A whole-second report may still be a rounded or truncated echo of an earlier seek.
+                if !fits_superseded(position) {
                     return SeekUpdate::Readback;
                 }
                 // Publish the intermediate position without retiring the latest request.
@@ -196,6 +205,37 @@ mod tests {
         assert_eq!(delayed.observe(Some(100), Some(ms(10_000)), timeout), SeekUpdate::TimedOut);
         assert_eq!(delayed.observe(Some(100), Some(ms(12_000)), timeout), SeekUpdate::Intermediate);
         assert_eq!(delayed.observe(Some(100), Some(ms(11_000)), timeout), SeekUpdate::Readback);
+    }
+
+    #[test]
+    fn whole_second_readbacks_keep_ambiguous_seeks_pending() {
+        let now = Instant::now();
+        let timeout = now + Duration::from_secs(2);
+        let ms = |ms: i64| ms * 10_000;
+        for (old, target, first, last, last_update) in [
+            (12_000, 12_900, 12_000, 12_900, SeekUpdate::Readback),
+            (11_800, 11_200, 12_000, 11_000, SeekUpdate::Intermediate),
+            (11_800, 11_000, 11_000, 11_010, SeekUpdate::Readback),
+        ] {
+            for delayed in [false, true] {
+                let mut pending = SeekReadback::new(7, Some(2), Some(100), Some(ms(10_000)), ms(target), now)
+                    .after(Some(SeekReadback::new(7, Some(1), Some(100), Some(ms(10_000)), ms(old), now)));
+                let (observed_at, first_stamp, last_stamp) = if delayed {
+                    assert_eq!(pending.observe(Some(100), Some(ms(10_000)), timeout), SeekUpdate::TimedOut);
+                    (timeout, 100, 100)
+                } else {
+                    (now, 101, 102)
+                };
+                assert_eq!(pending.observe(Some(first_stamp), Some(ms(first)), observed_at), SeekUpdate::Intermediate,
+                    "first report for {old} -> {target}, delayed={delayed}");
+                assert_eq!(pending.observe(Some(last_stamp), Some(ms(last)), observed_at), last_update,
+                    "last report for {old} -> {target}, delayed={delayed}");
+                if !delayed && last_update == SeekUpdate::Intermediate {
+                    assert!(pending.awaiting_preview());
+                    assert_eq!(pending.observe(Some(last_stamp), Some(ms(last)), timeout), SeekUpdate::TimedOut);
+                }
+            }
+        }
     }
 
     #[test]
