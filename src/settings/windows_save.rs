@@ -4,8 +4,9 @@ use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{LocalFree, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION_1,
@@ -28,6 +29,41 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 const PRIVATE_DACL: windows_sys::core::PCWSTR = windows_sys::w!("D:P(A;;FA;;;OW)");
+
+struct EfsStage {
+    path: PathBuf,
+    rename: Option<File>,
+}
+
+// Keep a failed stage for the next retry if Windows is still blocking deletion.
+static PENDING_EFS_STAGE: Mutex<Option<EfsStage>> = Mutex::new(None);
+
+impl EfsStage {
+    fn read_guard(&self) -> io::Result<File> {
+        fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&self.path)
+    }
+
+    fn discard(&self, private_dacl: *const ACL) -> io::Result<()> {
+        if let Some(rename) = &self.rename {
+            return delete_by_handle(rename);
+        }
+        // Before acquiring the rename handle we have only the path returned by
+        // EFS. Check the empty private file on the same handle used to delete it.
+        let file = match fs::OpenOptions::new().access_mode(DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&self.path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if empty_encrypted_file(&file)? && verify_security(&file, private_dacl, None).is_ok() {
+            delete_by_handle(&file)?;
+        }
+        Ok(())
+    }
+}
 
 struct Descriptor(PSECURITY_DESCRIPTOR);
 
@@ -202,37 +238,37 @@ impl Destination {
             lpSecurityDescriptor: private.0,
             bInheritHandle: 0,
         };
-        let stage = loop {
+        let mut pending = PENDING_EFS_STAGE.lock().map_err(|_| io::Error::other("EFS staging lock is poisoned"))?;
+        if let Some(previous) = pending.as_ref() {
+            previous.discard(private_dacl)?;
+            *pending = None;
+        }
+        let stage = pending.insert(loop {
             let stage = super::next_stage_path(dir);
             let wide = wide_path(&stage)?;
             let created = status(unsafe {
                 DuplicateEncryptionInfoFile(source.as_ptr(), wide.as_ptr(), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, &security)
             });
             match created {
-                Ok(()) => break stage,
+                Ok(()) => break EfsStage { path: stage, rename: None },
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
-        };
+        });
 
-        // The path-based EFS query needs a readable file. Keep this handle open without
-        // delete sharing until the writer has reopened the same object by handle.
-        let guard = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&stage)?;
-        let metadata = guard.metadata()?;
-        if !metadata.is_file() || metadata.len() != 0
-            || metadata.file_attributes() & (FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_REPARSE_POINT) != FILE_ATTRIBUTE_ENCRYPTED
-        {
-            return Err(io::Error::other("Invalid encrypted settings stage"));
-        }
-        verify_security(&guard, private_dacl, None)?;
-        let actual_readers = final_path(&guard).and_then(|path| reader_certificates(&path));
-
-        let (mut file, rename) = open_migration_handles(guard)?;
         let result = (|| {
-            if actual_readers? != expected_readers {
+            // The path-based EFS query needs a readable file. Keep the read guard
+            // open without delete sharing until the writer pins the same object.
+            let guard = stage.read_guard()?;
+            if !empty_encrypted_file(&guard)? {
+                return Err(io::Error::other("Invalid encrypted settings stage"));
+            }
+            verify_security(&guard, private_dacl, None)?;
+            if reader_certificates(&final_path(&guard)?)? != expected_readers {
                 return Err(io::Error::other("Staged settings have different EFS readers"));
             }
+            let (mut file, rename) = open_migration_handles(guard)?;
+            let rename = stage.rename.insert(rename);
             // Acquire the write and rename rights while the stage is private. The
             // legacy DACL may allow the importing user to read but forbid writes.
             set_dacl(&file, legacy_dacl)?;
@@ -240,14 +276,10 @@ impl Destination {
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
-            publish_by_handle(&rename, path)
+            publish_by_handle(rename, path)
         })();
-        if result.is_err() {
-            let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-            unsafe {
-                SetFileInformationByHandle(rename.as_raw_handle(), FileDispositionInfo,
-                    (&disposition as *const FILE_DISPOSITION_INFO).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32);
-            }
+        if result.is_ok() || stage.discard(private_dacl).is_ok() {
+            *pending = None;
         }
         result
     }
@@ -276,6 +308,20 @@ impl Destination {
         }
         result
     }
+}
+
+fn empty_encrypted_file(file: &File) -> io::Result<bool> {
+    let metadata = file.metadata()?;
+    Ok(metadata.is_file() && metadata.len() == 0
+        && metadata.file_attributes() & (FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_REPARSE_POINT) == FILE_ATTRIBUTE_ENCRYPTED)
+}
+
+fn delete_by_handle(file: &File) -> io::Result<()> {
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    check(unsafe {
+        SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32)
+    })
 }
 
 fn acl_entries(dacl: *const ACL) -> io::Result<Vec<u8>> {
@@ -431,7 +477,8 @@ fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{save_to, tests::tmp, Settings};
+    use crate::settings::{next_stage_path, save_to, tests::tmp, Settings};
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
     use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
 
     fn dacl(path: &Path) -> Vec<u16> {
@@ -493,6 +540,34 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"{}");
         assert_eq!(fs::OpenOptions::new().write(true).open(&target).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert!(!stage.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires an EFS-enabled NTFS temp directory"]
+    fn discards_efs_stage_even_when_the_read_guard_cannot_open() {
+        let dir = tmp("windows-efs-stage-cleanup");
+        let private = Descriptor::from_sddl(PRIVATE_DACL).unwrap();
+        let acl = private.dacl().unwrap();
+        let encrypted = Destination { existing: None, encrypted: true, legacy_efs_path: None };
+
+        for share in [FILE_SHARE_DELETE, 0] {
+            let stage = EfsStage { path: next_stage_path(&dir), rename: None };
+            drop(encrypted.stage(&stage.path).unwrap());
+            let blocker = fs::OpenOptions::new().read(true).share_mode(share).open(&stage.path).unwrap();
+            assert_eq!(stage.read_guard().unwrap_err().raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+            assert_eq!(stage.discard(acl).is_ok(), share == FILE_SHARE_DELETE);
+            drop(blocker);
+            stage.discard(acl).unwrap();
+            assert!(!stage.path.exists());
+        }
+
+        let stage = EfsStage { path: next_stage_path(&dir), rename: None };
+        let mut file = encrypted.stage(&stage.path).unwrap();
+        file.write_all(b"sentinel").unwrap();
+        drop(file);
+        stage.discard(acl).unwrap();
+        assert_eq!(fs::read(&stage.path).unwrap(), b"sentinel");
         fs::remove_dir_all(dir).unwrap();
     }
 
