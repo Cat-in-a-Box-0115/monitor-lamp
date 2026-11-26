@@ -8,6 +8,12 @@ export component KnobSettings inherits VerticalLayout {
     in property <bool> setup-busy;
     in property <bool> wifi-retry;
     in property <bool> weather-retry;
+    in-out property <bool> wifi-editing;
+    in-out property <string> wifi-ssid;
+    in-out property <string> wifi-password;
+    in-out property <bool> weather-editing;
+    in-out property <string> weather-latitude;
+    in-out property <string> weather-longitude;
     in property <string> fw-result;
     in property <[KnobColour]> knob-colours;
     in property <Prefs> prefs;
@@ -23,8 +29,10 @@ export component KnobSettings inherits VerticalLayout {
     in property <[BleDeviceRow]> ble-devices;
     callback update-firmware();
     callback set-knob-colour(int);
-    callback provision(string, string) -> bool;
-    callback weather-location(string, string) -> bool;
+    callback provision(string, string);
+    callback weather-location(string, string);
+    callback cancel-wifi();
+    callback cancel-weather();
     callback ble-scan();
     callback ble-remember(string);
 
@@ -110,87 +118,98 @@ export component KnobSettings inherits VerticalLayout {
         }
     }
 
-    wifi := Section {
+    Section {
         title: "Wi-Fi";
-        property <bool> editing;
         Card {
             SettingsRow {
                 SettingsText { text: "Network"; }
                 Value { text: root.wifi-summary; }
-                if !wifi.editing: SettingsButton {
+                if !root.wifi-editing: SettingsButton {
                     label: root.wifi-retry ? "Retry" : "Set up";
                     enabled: !root.setup-busy;
-                    activate => { wifi.editing = true; }
+                    activate => { root.wifi-editing = true; }
                 }
             }
-            if wifi.editing: Form {
+            if root.wifi-editing: Form {
                 init => { ssid.focus-field(); }
                 HorizontalLayout {
                     spacing: 12px;
-                    ssid := SettingsField { label: "Network name"; }
-                    password := SettingsField { label: "Password"; password: true; }
+                    ssid := SettingsField {
+                        label: "Network name";
+                        text <=> root.wifi-ssid;
+                        enabled: !root.setup-busy;
+                    }
+                    SettingsField {
+                        label: "Password";
+                        password: true;
+                        text <=> root.wifi-password;
+                        enabled: !root.setup-busy;
+                    }
                 }
                 HorizontalLayout {
                     alignment: end;
                     spacing: 8px;
                     SettingsButton {
                         label: "Cancel";
-                        activate => { wifi.editing = false; }
+                        activate => { root.cancel-wifi(); }
                     }
                     SettingsButton {
-                        label: "Save";
+                        label: root.wifi-retry ? "Retry" : "Save";
                         enabled: root.knob-wired && !root.fw-busy && !root.setup-busy;
-                        activate => {
-                            if (root.provision(ssid.text, password.text)) { wifi.editing = false; }
-                        }
+                        activate => { root.provision(root.wifi-ssid, root.wifi-password); }
                     }
                 }
             }
             if root.provision-result != "": CardNote { text: root.provision-result; }
-            if root.provision-result == "" && wifi.editing && !root.knob-wired: CardNote {
+            if root.provision-result == "" && root.wifi-editing && !root.knob-wired: CardNote {
                 text: "Connect the knob over USB to save Wi-Fi settings.";
             }
         }
     }
 
-    weather := Section {
+    Section {
         title: "Weather location";
-        property <bool> editing;
         Card {
             SettingsRow {
                 SettingsText { text: "Location"; }
                 Value { text: root.weather-summary; }
-                if !weather.editing: SettingsButton {
+                if !root.weather-editing: SettingsButton {
                     label: root.weather-retry ? "Retry" : "Change";
                     enabled: !root.setup-busy;
-                    activate => { weather.editing = true; }
+                    activate => { root.weather-editing = true; }
                 }
             }
-            if weather.editing: Form {
+            if root.weather-editing: Form {
                 init => { latitude.focus-field(); }
                 HorizontalLayout {
                     spacing: 12px;
-                    latitude := SettingsField { label: "Latitude"; placeholder: "43.65"; }
-                    longitude := SettingsField { label: "Longitude"; placeholder: "-79.38"; }
+                    latitude := SettingsField {
+                        label: "Latitude"; placeholder: "43.65";
+                        text <=> root.weather-latitude;
+                        enabled: !root.setup-busy;
+                    }
+                    SettingsField {
+                        label: "Longitude"; placeholder: "-79.38";
+                        text <=> root.weather-longitude;
+                        enabled: !root.setup-busy;
+                    }
                 }
                 HorizontalLayout {
                     alignment: end;
                     spacing: 8px;
                     SettingsButton {
                         label: "Cancel";
-                        activate => { weather.editing = false; }
+                        activate => { root.cancel-weather(); }
                     }
                     SettingsButton {
-                        label: "Save";
+                        label: root.weather-retry ? "Retry" : "Save";
                         enabled: root.knob-wired && !root.fw-busy && !root.setup-busy;
-                        activate => {
-                            if (root.weather-location(latitude.text, longitude.text)) { weather.editing = false; }
-                        }
+                        activate => { root.weather-location(root.weather-latitude, root.weather-longitude); }
                     }
                 }
             }
             if root.weather-result != "": CardNote { text: root.weather-result; }
-            if root.weather-result == "" && weather.editing && !root.knob-wired: CardNote {
+            if root.weather-result == "" && root.weather-editing && !root.knob-wired: CardNote {
                 text: "Connect the knob over USB to save the location.";
             }
         }

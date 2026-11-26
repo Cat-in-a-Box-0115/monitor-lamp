@@ -15,6 +15,51 @@ impl Platform for TestPlatform {
 }
 
 #[test]
+fn usb_setup_drafts_survive_submission_failure_and_page_changes() {
+    let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(TestPlatform(adapter))).unwrap();
+    let ui = AppWindow::new().unwrap();
+    ui.set_view(1);
+    ui.set_settings_page(0);
+    ui.set_wifi_editing(true);
+    ui.set_wifi_ssid(" office ".into());
+    ui.set_wifi_password("test-password".into());
+    ui.set_weather_editing(true);
+    ui.set_weather_latitude("43.65".into());
+    ui.set_weather_longitude("-79.38".into());
+    ui.set_setup_busy(true);
+    assert!(ui.get_wifi_editing());
+    assert_eq!(ui.get_wifi_password(), "test-password");
+
+    ui.set_settings_page(1);
+    ui.set_setup_busy(false);
+    ui.invoke_finish_wifi_setup(false);
+    ui.invoke_finish_weather_setup(false);
+    ui.set_settings_page(0);
+    assert!(ui.get_wifi_editing());
+    assert_eq!(ui.get_wifi_ssid(), " office ");
+    assert_eq!(ui.get_wifi_password(), "test-password");
+    assert!(ui.get_weather_editing());
+    assert_eq!(ui.get_weather_latitude(), "43.65");
+    assert_eq!(ui.get_weather_longitude(), "-79.38");
+
+    ui.invoke_finish_wifi_setup(true);
+    ui.invoke_clear_weather_draft();
+    assert!(!ui.get_wifi_editing());
+    assert!(ui.get_wifi_ssid().is_empty());
+    assert!(ui.get_wifi_password().is_empty());
+    assert!(!ui.get_weather_editing());
+    assert!(ui.get_weather_latitude().is_empty());
+    assert!(ui.get_weather_longitude().is_empty());
+
+    ui.set_wifi_editing(true);
+    ui.set_wifi_password("second-password".into());
+    ui.invoke_clear_wifi_draft();
+    assert!(!ui.get_wifi_editing());
+    assert!(ui.get_wifi_password().is_empty());
+}
+
+#[test]
 fn popup_focus_routes_keys_to_actions_and_faders() {
     let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(TestPlatform(adapter.clone()))).unwrap();

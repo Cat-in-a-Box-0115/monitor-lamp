@@ -33,12 +33,12 @@ fn send_setup(ui: &AppWindow, msg: Msg, kind: SetupKind, summary: String) -> Res
         match kind {
             SetupKind::Wifi => {
                 ui.set_provision_result(text.into());
-                ui.set_wifi_retry(!saved);
+                ui.invoke_finish_wifi_setup(saved);
                 if saved { ui.set_wifi_summary(summary.into()); }
             }
             SetupKind::Weather => {
                 ui.set_weather_result(text.into());
-                ui.set_weather_retry(!saved);
+                ui.invoke_finish_weather_setup(saved);
                 if saved { ui.set_weather_summary(summary.into()); }
             }
         }
@@ -544,13 +544,9 @@ pub(super) fn wire_popup(p: &Popup, ui: &AppWindow) {
     ui.on_provision(|ssid, pass| {
         let ui = app().ui.unwrap();
         let st = settings();
-        match detent::setup::provision(ssid.to_string(), pass.to_string(), &st.ip, &st.token)
+        if let Err(message) = detent::setup::provision(ssid.to_string(), pass.to_string(), &st.ip, &st.token)
             .and_then(|msg| send_setup(&ui, msg, SetupKind::Wifi, ssid.to_string())) {
-            Ok(()) => true,
-            Err(message) => {
-                ui.set_provision_result(message.into());
-                false
-            }
+            ui.set_provision_result(message.into());
         }
     });
     ui.on_weather_location(|lat, lon| {
@@ -560,13 +556,12 @@ pub(super) fn wire_popup(p: &Popup, ui: &AppWindow) {
             Some((lat, lon)) if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) => {
                 let msg = Msg::WeatherLocation { lat: format!("{lat:.6}"), lon: format!("{lon:.6}") };
                 match send_setup(&ui, msg, SetupKind::Weather, format!("{lat:.6}, {lon:.6}")) {
-                    Ok(()) => return true,
+                    Ok(()) => return,
                     Err(message) => message,
                 }
             }
             _ => "Enter latitude and longitude in decimal degrees.",
         };
         ui.set_weather_result(msg.into());
-        false
     });
 }

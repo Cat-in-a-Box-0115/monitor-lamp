@@ -629,12 +629,18 @@ export component AppWindow inherits Window {
     in property <bool> knob-up;
     in property <bool> knob-wired;
     in-out property <string> provision-result;
-    in property <string> weather-result;
+    in-out property <string> weather-result;
     in property <string> fw-result;
     in property <bool> fw-busy;
     in property <bool> setup-busy;
-    in property <bool> wifi-retry;
-    in property <bool> weather-retry;
+    property <bool> wifi-retry;
+    property <bool> weather-retry;
+    in-out property <bool> wifi-editing;
+    in-out property <string> wifi-ssid;
+    in-out property <string> wifi-password;
+    in-out property <bool> weather-editing;
+    in-out property <string> weather-latitude;
+    in-out property <string> weather-longitude;
     in property <string> wifi-summary: "Network unavailable";
     in property <string> weather-summary: "Location unavailable";
     in property <bool> ble-supported;
@@ -664,11 +670,33 @@ export component AppWindow inherits Window {
     callback save-lamp(string, string);
     callback open-log();
     callback settings-opened();
-    callback provision(string, string) -> bool; // Wi-Fi name, password
-    callback weather-location(string, string) -> bool;
+    callback provision(string, string); // Wi-Fi name, password
+    callback weather-location(string, string);
     callback ble-scan();
     callback ble-remember(string);
     callback update-firmware();
+
+    public function finish-wifi-setup(saved: bool) {
+        root.wifi-retry = !saved;
+        if saved { root.clear-wifi-draft(); }
+    }
+
+    public function finish-weather-setup(saved: bool) {
+        root.weather-retry = !saved;
+        if saved { root.clear-weather-draft(); }
+    }
+
+    public function clear-wifi-draft() {
+        root.wifi-ssid = "";
+        root.wifi-password = "";
+        root.wifi-editing = false;
+    }
+
+    public function clear-weather-draft() {
+        root.weather-latitude = "";
+        root.weather-longitude = "";
+        root.weather-editing = false;
+    }
 
     if root.view == 0: main-scroll := ScrollView {
         VerticalLayout {
@@ -963,6 +991,12 @@ export component AppWindow inherits Window {
                         setup-busy: root.setup-busy;
                         wifi-retry: root.wifi-retry;
                         weather-retry: root.weather-retry;
+                        wifi-editing <=> root.wifi-editing;
+                        wifi-ssid <=> root.wifi-ssid;
+                        wifi-password <=> root.wifi-password;
+                        weather-editing <=> root.weather-editing;
+                        weather-latitude <=> root.weather-latitude;
+                        weather-longitude <=> root.weather-longitude;
                         fw-result: root.fw-result;
                         knob-colours: root.knob-colours;
                         prefs: root.prefs;
@@ -978,8 +1012,18 @@ export component AppWindow inherits Window {
                         ble-devices: root.ble-devices;
                         update-firmware => { root.update-firmware(); }
                         set-knob-colour(index) => { root.set-knob-colour(index); }
-                        provision(ssid, password) => { return root.provision(ssid, password); }
-                        weather-location(latitude, longitude) => { return root.weather-location(latitude, longitude); }
+                        provision(ssid, password) => { root.provision(ssid, password); }
+                        weather-location(latitude, longitude) => { root.weather-location(latitude, longitude); }
+                        cancel-wifi => {
+                            root.clear-wifi-draft();
+                            root.wifi-retry = false;
+                            if !root.setup-busy { root.provision-result = ""; }
+                        }
+                        cancel-weather => {
+                            root.clear-weather-draft();
+                            root.weather-retry = false;
+                            if !root.setup-busy { root.weather-result = ""; }
+                        }
                         ble-scan => { root.ble-scan(); }
                         ble-remember(id) => { root.ble-remember(id); }
                     }
