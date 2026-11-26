@@ -227,12 +227,15 @@ impl Destination {
         let Some(source) = &self.legacy_efs_path else {
             return super::write_staged(dir, self, bytes, |temp| publish_new(temp, path));
         };
-        let expected_readers = reader_certificates(source)?;
         let (legacy, legacy_dacl) = self.existing.as_ref()
             .ok_or_else(|| io::Error::other("Missing legacy settings security descriptor"))?;
+        let legacy_dacl = *legacy_dacl;
+        if legacy_dacl.is_null() {
+            return Err(io::Error::other("Legacy encrypted settings have a null DACL"));
+        }
+        let expected_readers = reader_certificates(source)?;
         let private = Descriptor::from_sddl(PRIVATE_DACL)?;
         let private_dacl = private.dacl()?;
-        let legacy_dacl = if legacy_dacl.is_null() { private_dacl } else { *legacy_dacl };
         let security = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: private.0,
@@ -587,8 +590,17 @@ mod tests {
             let dir = tmp("windows-migration-efs");
             (dir.join("settings.json"), Some(dir))
         };
+        let null_dacl = std::env::var_os("DETENT_EFS_TEST_NULL_DACL").is_some();
+        if null_dacl {
+            let (_, acl) = Descriptor::read(&legacy).unwrap();
+            assert!(acl.is_null(), "Use a legacy EFS fixture with a null DACL");
+        }
         let migration = crate::settings::migrate_from(&legacy, &target);
-        if std::env::var_os("DETENT_EFS_TEST_OWNER_MISMATCH").is_some() {
+        if null_dacl {
+            assert!(migration.unwrap_err().to_string().contains("null DACL"));
+            assert!(!target.exists());
+            assert_eq!(reader_certificates(&wide_path(&legacy).unwrap()).unwrap(), readers);
+        } else if std::env::var_os("DETENT_EFS_TEST_OWNER_MISMATCH").is_some() {
             assert!(migration.unwrap_err().to_string().contains("different owner"));
             assert!(!target.exists());
         } else {
