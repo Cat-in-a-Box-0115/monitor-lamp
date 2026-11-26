@@ -19,12 +19,36 @@ $exe = Join-Path $dest 'Detent.exe'
 $programs = [Environment]::GetFolderPath('Programs')
 $shortcut = Join-Path $programs 'Detent.lnk'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$rollbackMarker = 'restart-succeeded'
 
 # Monitor Lamp, the earlier name: removed only once Detent is in place
 function Remove-MonitorLamp {
     Remove-Item (Join-Path $env:LOCALAPPDATA 'Programs\Monitor Lamp') -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item (Join-Path $programs 'Monitor Lamp.lnk') -Force -ErrorAction SilentlyContinue
     Remove-ItemProperty $runKey 'Monitor Lamp' -ErrorAction SilentlyContinue
+}
+
+function Remove-FinishedRollbacks {
+    foreach ($dir in Get-ChildItem -LiteralPath $dest -Directory -Filter 'rollback-*' -ErrorAction SilentlyContinue) {
+        if ($dir.Name -cnotmatch '^rollback-[0-9a-f]{32}$' -or
+            ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        $marker = Join-Path $dir.FullName $rollbackMarker
+        if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { continue }
+
+        $target = Get-Item -LiteralPath (Join-Path $dir.FullName 'target') -Force -ErrorAction SilentlyContinue
+        if ($null -ne $target -and (-not $target.PSIsContainer -or
+            ($target.Attributes -band [IO.FileAttributes]::ReparsePoint))) { continue }
+        try {
+            if ($null -ne $target) {
+                [IO.File]::Delete((Join-Path $target.FullName 'Detent.exe'))
+                [IO.Directory]::Delete($target.FullName)
+            }
+            [IO.File]::Delete($marker)
+            [IO.Directory]::Delete($dir.FullName)
+        } catch {
+            Write-Verbose "Couldn't finish cleaning up $($dir.FullName). $_"
+        }
+    }
 }
 
 if ($Uninstall) {
@@ -210,11 +234,21 @@ try {
     if (-not $keepShortcutBackup) {
         Remove-Item -LiteralPath $shortcutBackup -Force -ErrorAction SilentlyContinue
     }
-    if ($rollbackDirCreated -and -not $keepRollbackCopy -and ($null -eq $restarted -or $restarted.HasExited)) {
-        Remove-Item -LiteralPath $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($rollbackDirCreated -and -not $keepRollbackCopy) {
+        if ($null -eq $restarted -or $restarted.HasExited) {
+            Remove-Item -LiteralPath $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue
+        } else {
+            # The running copy stays in place until a later install starts successfully.
+            try {
+                [IO.File]::WriteAllText((Join-Path $rollbackDir $rollbackMarker), '')
+            } catch {
+                Write-Warning "Couldn't mark the running rollback copy for future cleanup. $_"
+            }
+        }
     }
 }
 
 Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+Remove-FinishedRollbacks
 Remove-MonitorLamp
 "Installed to $dest and started. Start Menu: Detent"
