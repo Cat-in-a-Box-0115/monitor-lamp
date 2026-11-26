@@ -1,7 +1,8 @@
 // Now playing from Windows' media controls (SMTC): Melodia, browsers (YouTube), Spotify and anything else that
 // publishes a media session. Event-driven, with a 1 s resync while playing.
 
-use detent::media_watch::{rescan_delay, Subscriptions, INITIAL_ART_WAIT};
+use detent::media_watch::{rescan_delay, SeekReadback, Subscriptions, INITIAL_ART_WAIT};
+use detent::popup_seek::Seek;
 use detent::wake::Wake;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +31,7 @@ pub struct Media {
     pub source: String,
     pub can_seek: bool,
     pub track_id: u32,
+    pub seek_readback: Option<u64>,
     pub accent: u32,
     pub background: Option<std::sync::Arc<[u8]>>,
     pub pos_ms: u32,
@@ -73,9 +75,10 @@ struct SelectedTrack {
 
 static SELECTED: Mutex<Option<SelectedTrack>> = Mutex::new(None);
 
+#[derive(Clone, Copy)]
 enum MediaCommand {
     Key(MediaKey, Option<u32>),
-    Seek(u32, u32),
+    Seek { position_ms: u32, track_id: u32, request_id: Option<u64> },
 }
 
 static COMMANDS: OnceLock<mpsc::SyncSender<MediaCommand>> = OnceLock::new();
@@ -230,6 +233,8 @@ struct Reading {
     pos_ms: u32,
     dur_ms: u32,
     can_seek: bool,
+    position_ticks: Option<i64>,
+    timeline_stamp: Option<i64>,
     props: Properties,
 }
 
@@ -248,15 +253,18 @@ fn read_basic(s: &Session, prefs: &detent::settings::Settings,
     let video = props.PlaybackType().and_then(|p| p.Value()).ok() == Some(MediaPlaybackType::Video)
         || playback.as_ref().and_then(|p| p.PlaybackType().and_then(|p| p.Value()).ok()) == Some(MediaPlaybackType::Video);
     let (mut pos_ms, mut dur_ms) = (0u32, 0u32);
+    let (mut position_ticks, mut timeline_stamp) = (None, None);
     if let Ok(t) = s.GetTimelineProperties() {
-        let pos = t.Position().map(|d| d.Duration).unwrap_or(0);
+        position_ticks = t.Position().ok().map(|d| d.Duration);
+        timeline_stamp = t.LastUpdatedTime().ok().map(|t| t.UniversalTime);
+        let pos = position_ticks.unwrap_or(0);
         let end = t.EndTime().map(|d| d.Duration).unwrap_or(0);
         let start = t.StartTime().map(|d| d.Duration).unwrap_or(0);
         let mut pos = pos - start;
         // The session reports the position as of LastUpdatedTime; move it on to now while playing
         if playing {
-            if let Ok(u) = t.LastUpdatedTime() {
-                let since = now_ticks() - u.UniversalTime;
+            if let Some(stamp) = timeline_stamp {
+                let since = now_ticks() - stamp;
                 if since > 0 && since < 6 * 3600 * 10_000_000 {
                     pos += since;
                 }
@@ -277,13 +285,14 @@ fn read_basic(s: &Session, prefs: &detent::settings::Settings,
         source_info(&id)
     };
     allow_media(kind, video, prefs)
-        .then_some(Reading { playing, title, artist, source, pos_ms, dur_ms, can_seek, props })
+        .then_some(Reading { playing, title, artist, source, pos_ms, dur_ms, can_seek, position_ticks, timeline_stamp, props })
 }
 
 #[derive(Default)]
 struct MediaEvents {
     wake: Wake,
     properties_changed: AtomicBool,
+    seek_readback: Mutex<Option<SeekReadback>>,
 }
 
 impl MediaEvents {
@@ -291,6 +300,12 @@ impl MediaEvents {
         if properties_changed {
             self.properties_changed.store(true, Ordering::Release);
         }
+        self.wake.signal();
+    }
+
+    fn seek_accepted(&self, readback: SeekReadback) {
+        let mut pending = self.seek_readback.lock().unwrap();
+        *pending = Some(readback.after(*pending));
         self.wake.signal();
     }
 }
@@ -325,8 +340,8 @@ fn subscribe(session: Session, events: &Arc<MediaEvents>) -> Subscriptions<Sessi
 
 /// Watches the current media session on its own thread; `on_change` gets every change (None = nothing playing).
 pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
-    start_commands();
     let events = EVENTS.get_or_init(|| Arc::new(MediaEvents::default())).clone();
+    start_commands(events.clone());
     thread::spawn(move || {
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -363,7 +378,11 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
         let mut art_pending_until = None;
         let mut thumbnail = ThumbnailCache::default();
         let mut opaque_sources = std::collections::HashMap::new();
+        let mut readback = None;
         loop {
+            if let Some(accepted) = events.seek_readback.lock().unwrap().take() {
+                readback = Some(accepted.after(readback));
+            }
             let properties_changed = events.properties_changed.swap(false, Ordering::AcqRel);
             let prefs = crate::settings();
             let current = mgr.GetCurrentSession().ok();
@@ -391,6 +410,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
 
             match basic {
                 None => {
+                    readback = None;
                     retry_art_at = None;
                     art_pending_until = None;
                     if !sent_none {
@@ -401,7 +421,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         on_change(None);
                     }
                 }
-                Some(Reading { playing, title, artist, source, pos_ms, dur_ms, can_seek, props }) => {
+                Some(Reading { playing, title, artist, source, pos_ms, dur_ms, can_seek, position_ticks, timeline_stamp, props }) => {
                     let same_track = !source_changed && last.as_ref().is_some_and(|l| {
                         l.title == title && l.artist == artist
                             && (l.dur_ms == 0 || dur_ms == 0 || l.dur_ms.abs_diff(dur_ms) <= 3_000)
@@ -418,6 +438,12 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                             track.duration_ms = dur_ms;
                         }
                     }
+                    readback = readback.filter(|seek: &SeekReadback| seek.track_id == track_id);
+                    let confirmed = if readback.is_some_and(|seek| seek.ready(timeline_stamp, position_ticks, Instant::now())) {
+                        readback.take()
+                    } else {
+                        None
+                    };
                     // A player can replace a placeholder thumbnail without changing tracks.
                     let cached_art = last.as_ref().filter(|l| same_track && l.art_id != 0);
                     if properties_changed && cached_art.is_none() {
@@ -453,10 +479,11 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     } else {
                         (0, None, None, None, None, 0xe0a126)
                     };
-                    let m = Media { playing, title, artist, source, can_seek, track_id, accent, background, pos_ms, dur_ms, at: Instant::now(), art_id, art_key, art_rgba, art_rgb565 };
+                    let m = Media { playing, title, artist, source, can_seek, track_id, seek_readback: confirmed.and_then(|seek| seek.request_id),
+                        accent, background, pos_ms, dur_ms, at: Instant::now(), art_id, art_key, art_rgba, art_rgb565 };
                     // Report real changes only: state, track, cover, or the position jumping (a seek).
                     // Compared with what was last *reported*, so small seeks add up and get reported too.
-                    let changed = match &delivered {
+                    let changed = confirmed.is_some() || match &delivered {
                         None => true,
                         Some(l) => {
                             l.playing != m.playing
@@ -479,7 +506,9 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
             }
 
             let playing = last.as_ref().is_some_and(|m| m.playing);
-            events.wake.wait(rescan_delay(Instant::now(), playing, art_pending_until, retry_art_at));
+            let mut delay = rescan_delay(Instant::now(), playing, art_pending_until, retry_art_at);
+            if readback.is_some() { delay = delay.min(Duration::from_millis(100)); }
+            events.wake.wait(delay);
         }
     });
 }
@@ -502,77 +531,89 @@ pub fn key_for(k: MediaKey, expected_track: Option<u32>) {
 }
 
 pub fn seek(position_ms: u32, expected_track: u32) {
-    queue_command(MediaCommand::Seek(position_ms, expected_track));
+    queue_command(MediaCommand::Seek { position_ms, track_id: expected_track, request_id: None });
 }
 
-fn queue_command(command: MediaCommand) {
-    if let Some(tx) = COMMANDS.get() {
-        let _ = tx.try_send(command);
-    }
+pub fn seek_popup(seek: Seek) -> bool {
+    queue_command(MediaCommand::Seek { position_ms: seek.position_ms, track_id: seek.track_id, request_id: Some(seek.request_id) })
 }
 
-fn start_commands() {
+fn queue_command(command: MediaCommand) -> bool {
+    COMMANDS.get().is_some_and(|tx| tx.try_send(command).is_ok())
+}
+
+fn start_commands(events: Arc<MediaEvents>) {
     COMMANDS.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel(16);
         thread::spawn(move || {
             unsafe { let _ = RoInitialize(RO_INIT_MULTITHREADED); }
             while let Ok(command) = rx.recv() {
-                dispatch_command(command);
+                let result = dispatch_command(command);
+                if let Some(readback) = result {
+                    events.seek_accepted(readback);
+                } else {
+                    if let MediaCommand::Seek { request_id: Some(id), .. } = command {
+                        crate::ui_do(move |_| crate::popup::reject_seek(id));
+                    }
+                    events.signal(false);
+                }
             }
         });
         tx
     });
 }
 
-fn dispatch_command(command: MediaCommand) {
+fn dispatch_command(command: MediaCommand) -> Option<SeekReadback> {
     let expected = match command {
         MediaCommand::Key(_, expected) => expected,
-        MediaCommand::Seek(_, id) => Some(id),
+        MediaCommand::Seek { track_id, .. } => Some(track_id),
     };
-    let Some(track) = SELECTED.lock().unwrap().clone() else { return };
-    if expected.is_some_and(|id| id != track.id) { return; }
+    let track = SELECTED.lock().unwrap().clone()?;
+    if expected.is_some_and(|id| id != track.id) { return None; }
     let s = &track.session;
     if expected.is_some() {
-        let Ok(props) = s.TryGetMediaPropertiesAsync().and_then(|op| op.get()) else { return };
+        let props = s.TryGetMediaPropertiesAsync().and_then(|op| op.get()).ok()?;
         if props.Title().map(|t| t.to_string()).as_deref() != Ok(&track.title)
             || props.Artist().map(|a| a.to_string()).unwrap_or_default() != track.artist
         {
-            return;
+            return None;
         }
     }
-    let mut target = None;
-    if let MediaCommand::Seek(position_ms, _) = command {
+    let seek = if let MediaCommand::Seek { position_ms, request_id, .. } = command {
         if s.GetPlaybackInfo().and_then(|info| info.Controls())
             .and_then(|controls| controls.IsPlaybackPositionEnabled()) != Ok(true) {
-            return;
+            return None;
         }
-        let Ok(t) = s.GetTimelineProperties() else { return };
-        let (Ok(start), Ok(end)) = (t.StartTime(), t.EndTime()) else { return };
+        let t = s.GetTimelineProperties().ok()?;
+        let (start, end) = (t.StartTime().ok()?, t.EndTime().ok()?);
         let span = end.Duration.saturating_sub(start.Duration);
         if span <= 0 || (track.duration_ms != 0 &&
             u64::from(track.duration_ms).abs_diff(span as u64 / 10_000) > 3_000)
         {
-            return;
+            return None;
         }
-        target = Some(start.Duration.saturating_add(i64::from(position_ms) * 10_000).min(end.Duration));
-    }
+        let target = start.Duration.saturating_add(i64::from(position_ms) * 10_000).min(end.Duration);
+        Some((target, request_id, t.LastUpdatedTime().ok().map(|t| t.UniversalTime)))
+    } else {
+        None
+    };
     let selected = SELECTED.lock().unwrap();
-    if !selected.as_ref().is_some_and(|current| current.id == track.id) { return; }
+    if !selected.as_ref().is_some_and(|current| current.id == track.id) { return None; }
     let operation = match command {
         MediaCommand::Key(MediaKey::PlayPause, _) => s.TryTogglePlayPauseAsync(),
         MediaCommand::Key(MediaKey::Next, _) => s.TrySkipNextAsync(),
         MediaCommand::Key(MediaKey::Prev, _) => s.TrySkipPreviousAsync(),
-        MediaCommand::Seek(_, _) => s.TryChangePlaybackPositionAsync(target.unwrap()),
+        MediaCommand::Seek { .. } => s.TryChangePlaybackPositionAsync(seek.unwrap().0),
     };
     drop(selected);
-    if matches!(command, MediaCommand::Seek(_, _)) {
-        if !matches!(operation.and_then(|op| op.get()), Ok(true)) {
-            crate::winutil::log("media: selected player rejected seek");
+    let accepted = operation.and_then(|op| op.get()) == Ok(true);
+    if let Some((target, request_id, stamp)) = seek {
+        if accepted {
+            return Some(SeekReadback::new(track.id, request_id, stamp, target, Instant::now()));
         }
-    } else {
-        let _ = operation.and_then(|op| op.get());
+        crate::winutil::log("media: selected player rejected seek");
     }
-    refresh();
+    None
 }
 
 #[cfg(test)]

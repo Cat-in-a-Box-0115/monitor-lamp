@@ -72,10 +72,10 @@ pub fn mirror(p: &Popup, ui: &AppWindow) {
     }
 }
 
-pub fn set_seek_timeline(p: &Popup, timeline: Option<Timeline>) {
+pub fn set_seek_timeline(p: &Popup, timeline: Option<Timeline>, confirmed: Option<u64>) {
     let visible = SEEK.with(|seek| {
         let mut seek = seek.borrow_mut();
-        seek.update(timeline);
+        seek.update(timeline, confirmed);
         seek.visible()
     });
     refresh_seek(p);
@@ -97,10 +97,19 @@ pub fn cancel_seek(p: &Popup) {
 }
 
 pub fn finish_seek(p: &Popup, position: f32) {
-    if let Some((position, track)) = SEEK.with(|seek| seek.borrow_mut().release(position.round() as u32)) {
-        crate::media::seek(position, track);
+    if let Some(target) = SEEK.with(|seek| seek.borrow_mut().release(position.round() as u32, Instant::now())) {
+        if !crate::media::seek_popup(target) {
+            SEEK.with(|seek| seek.borrow_mut().reject(target.request_id));
+        }
     }
     refresh_seek(p);
+}
+
+pub fn reject_seek(request_id: u64) {
+    SEEK.with(|seek| seek.borrow_mut().reject(request_id));
+    if let Some(p) = app().popup.upgrade() {
+        refresh_seek(&p);
+    }
 }
 
 pub fn hide(p: &Popup) {

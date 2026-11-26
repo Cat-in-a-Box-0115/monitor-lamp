@@ -4,6 +4,33 @@ const ACTIVE_RESCAN: Duration = Duration::from_secs(1);
 const IDLE_RESCAN: Duration = Duration::from_secs(5);
 pub const INITIAL_ART_WAIT: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy)]
+pub struct SeekReadback {
+    pub track_id: u32,
+    pub request_id: Option<u64>,
+    previous_stamp: Option<i64>,
+    target: i64,
+    deadline: Instant,
+}
+
+impl SeekReadback {
+    pub fn new(track_id: u32, request_id: Option<u64>, previous_stamp: Option<i64>, target: i64, now: Instant) -> Self {
+        Self { track_id, request_id, previous_stamp, target, deadline: now + Duration::from_secs(2) }
+    }
+
+    pub fn ready(&self, stamp: Option<i64>, position: Option<i64>, now: Instant) -> bool {
+        stamp > self.previous_stamp || position == Some(self.target) || now >= self.deadline
+    }
+
+    /// A seek from the knob can advance the timeline while a popup seek is awaiting readback.
+    pub fn after(mut self, previous: Option<Self>) -> Self {
+        if self.request_id.is_none() {
+            self.request_id = previous.filter(|p| p.track_id == self.track_id).and_then(|p| p.request_id);
+        }
+        self
+    }
+}
+
 pub fn rescan_delay(
     now: Instant, playing: bool, art_pending_until: Option<Instant>, art_retry: Option<Instant>,
 ) -> Duration {
@@ -73,5 +100,18 @@ mod tests {
         assert_eq!(rescan_delay(initial_art, false, Some(initial_art), None), IDLE_RESCAN);
         let retry = Duration::from_millis(350);
         assert_eq!(rescan_delay(now, false, None, Some(now + retry)), retry);
+    }
+
+    #[test]
+    fn small_confirmed_seek_is_ready_even_below_the_drift_threshold() {
+        let now = Instant::now();
+        let target = 20_000_000;
+        let seek = SeekReadback::new(7, Some(2), Some(100), target, now);
+        assert!(!seek.ready(Some(100), Some(10_000_000), now));
+        assert!(seek.ready(Some(100), Some(target), now));
+        assert!(seek.ready(Some(101), Some(target - 20_000), now));
+        assert!(seek.ready(Some(100), Some(10_000_000), now + Duration::from_secs(2)));
+        let knob_seek = SeekReadback::new(7, None, Some(101), target, now).after(Some(seek));
+        assert_eq!(knob_seek.request_id, Some(2));
     }
 }
