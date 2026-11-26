@@ -25,6 +25,14 @@ pub struct State {
 
 type StatusFn = Box<dyn Fn(Option<bool>, Option<String>) + Send + Sync>;
 type LogFn = Box<dyn Fn(String) + Send + Sync>;
+type StreamResult = Box<dyn FnOnce(bool) + Send>;
+
+struct ColourFrame {
+    rgb: u32,
+    transition_ms: u32,
+    run: Run,
+    report: Option<StreamResult>,
+}
 
 #[derive(Default)]
 struct Connection {
@@ -39,7 +47,7 @@ pub struct Lamp {
     connection: Mutex<Connection>,
     on_status: StatusFn,
     log: LogFn,
-    stream: Arc<Latest<(u32, u32, Run)>>,
+    stream: Arc<Latest<ColourFrame>>,
 }
 
 impl Lamp {
@@ -47,10 +55,12 @@ impl Lamp {
         Arc::new_cyclic(|weak: &std::sync::Weak<Lamp>| {
             let w = weak.clone();
             // Real-time colour stream (screen sync, flows): one command in flight, newest colour wins.
-            let stream = Latest::new(move |(rgb, ms, run): (u32, u32, Run)| {
+            let stream = Latest::new(move |ColourFrame { rgb, transition_ms: ms, run, report }| {
                 let Some(lamp) = w.upgrade() else { return };
                 let params = if ms >= 30 { json!([rgb, "smooth", ms]) } else { json!([rgb, "sudden", 0]) };
-                match lamp.call_guarded("bg_set_rgb", params, 400, 0, Some(Guard::Stream(&run))) {
+                let result = lamp.call_guarded("bg_set_rgb", params, 400, 0, Some(Guard::Stream(&run)));
+                if let Some(report) = report { report(result.is_ok()); }
+                match result {
                     Ok(_) | Err(Error::Superseded) => {}
                     Err(_) => thread::sleep(Duration::from_millis(200)),
                 }
@@ -213,7 +223,15 @@ impl Lamp {
     }
 
     pub fn stream_for(&self, run: &Run, rgb: u32, transition_ms: u32) {
-        run.run(|| self.stream.push((rgb, transition_ms, run.clone())));
+        self.queue_colour(run, rgb, transition_ms, None);
+    }
+
+    pub fn send_album_colour(&self, run: &Run, rgb: u32, report: impl FnOnce(bool) + Send + 'static) {
+        self.queue_colour(run, rgb, 600, Some(Box::new(report)));
+    }
+
+    fn queue_colour(&self, run: &Run, rgb: u32, transition_ms: u32, report: Option<StreamResult>) {
+        run.run(|| self.stream.push(ColourFrame { rgb, transition_ms, run: run.clone(), report }));
     }
 }
 

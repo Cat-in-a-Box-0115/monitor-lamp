@@ -14,6 +14,10 @@ impl Run {
         *self.0.lock().unwrap() = false;
     }
 
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Delivers a frame only if this particular run is still active.
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
         let active = self.0.lock().unwrap();

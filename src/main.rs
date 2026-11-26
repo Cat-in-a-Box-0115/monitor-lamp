@@ -953,7 +953,6 @@ fn refresh_album_power(ui: &AppWindow) {
         album.stop();
         return;
     }
-    if album.running() { return; }
     let update = album.start();
     drop(album);
     show_album_colour(ui, update);
@@ -962,7 +961,10 @@ fn refresh_album_power(ui: &AppWindow) {
 fn show_album_colour(ui: &AppWindow, update: Option<(detent::capture_run::Run, u32)>) {
     if let Some((run, rgb)) = update {
         show_bg_color(ui, rgb);
-        app().lamp.stream_for(&run, rgb, 600);
+        let sent = run.clone();
+        app().lamp.send_album_colour(&run, rgb, move |success| {
+            app().album.lock().unwrap().sent(&sent, success);
+        });
     }
 }
 
@@ -1203,7 +1205,12 @@ fn main() {
                     *a.status_error.lock().unwrap() = error;
                 }
             }
-            ui_do(show_status);
+            ui_do(move |ui| {
+                show_status(ui);
+                if online == Some(true) {
+                    refresh_album_power(ui);
+                }
+            });
         }),
         Box::new(|m| log(&m)),
     );
