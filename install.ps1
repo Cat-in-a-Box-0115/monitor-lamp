@@ -27,6 +27,18 @@ function Remove-MonitorLamp {
     Remove-ItemProperty $runKey 'Monitor Lamp' -ErrorAction SilentlyContinue
 }
 
+function Wait-RestartWindow($process) {
+    # The previous app starts in the foreground and synchronizes autostart before showing its window.
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    while ($elapsed.ElapsedMilliseconds -lt 15000) {
+        $process.Refresh()
+        if ($process.HasExited) { throw "Previous app exited during startup (exit code $($process.ExitCode))" }
+        if ($process.MainWindowHandle -ne [IntPtr]::Zero) { return }
+        Start-Sleep -Milliseconds 100
+    }
+    throw 'Previous app did not show its window during rollback'
+}
+
 if ($Uninstall) {
     Get-Process 'Detent', 'detent', 'Monitor Lamp', 'monitor-lamp' -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Milliseconds 500
@@ -50,6 +62,8 @@ $installed = $false
 $registrationTouched = $false
 $keepShortcutBackup = $false
 $run = $null
+$runCaptured = $false
+$rawValue = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
 $previousProcess = $null
 $previousPath = $null
 $started = $null
@@ -62,6 +76,19 @@ try {
         throw "Staged Detent executable failed verification"
     }
 
+    $hadShortcut = Test-Path -LiteralPath $shortcut
+    if ($hadShortcut) { [IO.File]::Copy($shortcut, $shortcutBackup) }
+    $run = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(
+        'Software\Microsoft\Windows\CurrentVersion\Run', $true)
+    if ($null -eq $run) { throw "Couldn't open the Windows Run key" }
+    $hadRun = $run.GetValueNames() -contains 'Detent'
+    if ($hadRun) {
+        $previousRun = $run.GetValue('Detent', $null, $rawValue)
+        if ($null -eq $previousRun) { throw "Couldn't capture the Detent Run value" }
+        $previousRunKind = $run.GetValueKind('Detent')
+    }
+    $runCaptured = $true
+
     $running = @(Get-Process 'Detent', 'Monitor Lamp', 'monitor-lamp' -ErrorAction SilentlyContinue)
     $previousProcess = $running | Select-Object -First 1
     if ($null -ne $previousProcess) { $previousPath = $previousProcess.Path }
@@ -69,14 +96,6 @@ try {
     foreach ($process in $running) {
         if (-not $process.WaitForExit(5000)) { throw "Detent did not exit" }
     }
-
-    $hadShortcut = Test-Path -LiteralPath $shortcut
-    if ($hadShortcut) { [IO.File]::Copy($shortcut, $shortcutBackup) }
-    $run = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(
-        'Software\Microsoft\Windows\CurrentVersion\Run', $true)
-    if ($null -eq $run) { throw "Couldn't open the Windows Run key" }
-    $previousRun = $run.GetValue('Detent', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    if ($null -ne $previousRun) { $previousRunKind = $run.GetValueKind('Detent') }
 
     if (Test-Path -LiteralPath $exe) {
         [IO.File]::Replace($staged, $exe, $backup)
@@ -132,19 +151,43 @@ try {
             $keepShortcutBackup = $hadShortcut
             Write-Warning "Couldn't roll back the Start Menu shortcut. Its backup is at $shortcutBackup if present. $_"
         }
+    }
+    $restartAttempted = $false
+    if ($executableRestored -and $null -ne $previousProcess -and $previousProcess.HasExited -and $previousPath) {
+        $restartAttempted = $true
+        $restarted = $null
         try {
-            if ($null -eq $previousRun) {
-                $run.DeleteValue('Detent', $false)
-            } else {
+            $restarted = Start-Process $previousPath -PassThru
+            Wait-RestartWindow $restarted
+        } catch {
+            Write-Warning "Couldn't restart $previousPath. $_"
+            if ($null -ne $restarted -and -not $restarted.HasExited) {
+                try {
+                    # Prevent a late startup write after the Run value is restored.
+                    $restarted | Stop-Process -Force
+                    if (-not $restarted.WaitForExit(5000)) { throw 'Previous app did not exit' }
+                } catch {
+                    Write-Warning "Couldn't stop the incomplete restart. It may still change the Run value. $_"
+                }
+            }
+        }
+    }
+    if ($runCaptured -and ($registrationTouched -or $restartAttempted)) {
+        try {
+            if ($hadRun) {
                 $run.SetValue('Detent', $previousRun, $previousRunKind)
+                $restored = $run.GetValue('Detent', $null, $rawValue)
+                if ($run.GetValueKind('Detent') -ne $previousRunKind -or
+                    -not [Collections.StructuralComparisons]::StructuralEqualityComparer.Equals($previousRun, $restored)) {
+                    throw 'Restored Detent Run value does not match its snapshot'
+                }
+            } else {
+                $run.DeleteValue('Detent', $false)
+                if ($run.GetValueNames() -contains 'Detent') { throw 'Detent Run value still exists' }
             }
         } catch {
             Write-Warning "Couldn't roll back the Detent Run value. $_"
         }
-    }
-    if ($executableRestored -and $null -ne $previousProcess -and $previousProcess.HasExited -and $previousPath) {
-        try { Start-Process $previousPath }
-        catch { Write-Warning "Couldn't restart $previousPath. $_" }
     }
     throw
 } finally {
