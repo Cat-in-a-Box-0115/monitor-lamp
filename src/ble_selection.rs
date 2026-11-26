@@ -1,3 +1,7 @@
+use std::io::{self, ErrorKind};
+use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
+use std::time::{Duration, Instant};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairedDevice {
     pub id: String,
@@ -34,6 +38,42 @@ pub fn select_device<'a>(devices: &'a [PairedDevice], id: Option<&str>) -> Resul
     Ok(first)
 }
 
+/// Launch the consent operation on the UI loop while the connection worker
+/// stays free to notice USB or a new device selection.
+pub fn start_on_ui<T: Send + 'static>(
+    deadline: Instant,
+    cancelled: &mut impl FnMut() -> bool,
+    dispatch: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+    launch: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let waiting = Arc::new(AtomicBool::new(true));
+    let queued = waiting.clone();
+    dispatch(Box::new(move || {
+        if queued.load(Ordering::Acquire) && Instant::now() < deadline {
+            let _ = tx.send(launch());
+        }
+    }))?;
+    let result = loop {
+        if cancelled() {
+            break Err(io::Error::new(ErrorKind::Interrupted, "Bluetooth connection interrupted"));
+        }
+        let time_left = deadline.saturating_duration_since(Instant::now());
+        if time_left.is_zero() {
+            break Err(io::Error::new(ErrorKind::TimedOut, "Windows Bluetooth consent timed out"));
+        }
+        match rx.recv_timeout(time_left.min(Duration::from_millis(10))) {
+            Ok(started) => break started,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                break Err(io::Error::new(ErrorKind::Interrupted, "Bluetooth consent could not start"));
+            }
+        }
+    };
+    waiting.store(false, Ordering::Release);
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,5 +104,32 @@ mod tests {
         assert_eq!(settings.ble_device_id.as_deref(), Some("Id B"));
         let previous: crate::settings::Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(previous.ble_device_id, None);
+    }
+
+    #[test]
+    fn consent_starts_on_the_dispatch_thread_and_skips_abandoned_work() {
+        let ui_thread = std::thread::current().id();
+        let (dispatch, queued) = mpsc::channel();
+        let worker = std::thread::spawn(move || start_on_ui(
+            Instant::now() + Duration::from_secs(5),
+            &mut || false,
+            |job| { dispatch.send(job).unwrap(); Ok(()) },
+            move || {
+                assert_eq!(std::thread::current().id(), ui_thread);
+                Ok(42)
+            },
+        ));
+        queued.recv().unwrap()();
+        assert_eq!(worker.join().unwrap().unwrap(), 42);
+
+        let (dispatch, queued) = mpsc::channel();
+        let cancelled = start_on_ui(
+            Instant::now() + Duration::from_secs(5),
+            &mut || true,
+            |job| { dispatch.send(job).unwrap(); Ok(()) },
+            || -> io::Result<()> { panic!("stale Bluetooth consent must not start") },
+        );
+        assert_eq!(cancelled.unwrap_err().kind(), ErrorKind::Interrupted);
+        queued.recv().unwrap()();
     }
 }

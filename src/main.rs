@@ -1184,6 +1184,8 @@ fn main() {
         None => format!("settings: loaded, lamp {}", if st.ip.is_empty() { "(no ip)" } else { &st.ip }),
     });
 
+    #[cfg(feature = "experimental-ble")]
+    let _ble_ui_apartment = knob_ble::Apartment::ui().map_err(|e| log(&format!("Bluetooth UI initialization: {e}")));
     let ui = AppWindow::new().expect("couldn't create the window");
     let pop = Popup::new().expect("couldn't create the popup");
     ui.set_version(env!("CARGO_PKG_VERSION").into());

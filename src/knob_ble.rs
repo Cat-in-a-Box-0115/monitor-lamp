@@ -1,8 +1,8 @@
-//! Paired-knob GATT byte stream. Only the connection worker should open/use it.
+//! Paired-knob GATT byte stream. The UI starts consent and the connection worker owns the link.
 //! Selection, HELLO, and USB/firmware policy live above this transport.
 
 use detent::wake::Wake;
-use detent::ble_selection::{select_device, PairedDevice};
+use detent::ble_selection::{select_device, start_on_ui, PairedDevice};
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -21,7 +21,9 @@ use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothConnectionStatus,
 use windows::Devices::Enumeration::{DeviceInformation, DeviceInformationKind};
 use windows::Foundation::{AsyncStatus, EventRegistrationToken, IAsyncOperation, TypedEventHandler};
 use windows::Storage::Streams::{DataReader, DataWriter};
-use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::System::WinRT::{
+    RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED, RO_INIT_TYPE,
+};
 
 const SERVICE: GUID = GUID::from_u128(0xedd51a29_b9f2_449c_82e4_b84640dfc3af);
 const RX: GUID = GUID::from_u128(0xedd51a2a_b9f2_449c_82e4_b84640dfc3af);
@@ -114,11 +116,15 @@ fn require_success(status: GattCommunicationStatus) -> io::Result<()> {
     Err(io::Error::new(kind, reason))
 }
 
-struct Apartment;
+pub(crate) struct Apartment;
 impl Apartment {
-    fn enter() -> io::Result<Self> {
-        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(win_error)?;
+    fn enter(mode: RO_INIT_TYPE) -> io::Result<Self> {
+        unsafe { RoInitialize(mode) }.map_err(win_error)?;
         Ok(Self)
+    }
+
+    pub(crate) fn ui() -> io::Result<Self> {
+        Self::enter(RO_INIT_SINGLETHREADED)
     }
 }
 impl Drop for Apartment {
@@ -126,8 +132,28 @@ impl Drop for Apartment {
 }
 
 pub fn list_paired_devices() -> io::Result<Vec<PairedDevice>> {
-    let _apartment = Apartment::enter()?;
+    let _apartment = Apartment::enter(RO_INIT_MULTITHREADED)?;
     paired_devices(Instant::now() + CONNECT_TIMEOUT, &mut || false)
+}
+
+struct DeviceOpen(Option<IAsyncOperation<BluetoothLEDevice>>);
+
+impl Drop for DeviceOpen {
+    fn drop(&mut self) {
+        if let Some(op) = &self.0 {
+            let _ = op.Cancel();
+        }
+    }
+}
+
+fn open_device(id: HSTRING, deadline: Instant, cancelled: &mut impl FnMut() -> bool) -> io::Result<BluetoothLEDevice> {
+    // FromIdAsync can request first-use consent and must originate on the UI thread.
+    let mut pending = start_on_ui(deadline, cancelled, |job| {
+        slint::invoke_from_event_loop(job).map_err(io::Error::other)
+    }, move || {
+        BluetoothLEDevice::FromIdAsync(&id).map(|op| DeviceOpen(Some(op))).map_err(win_error)
+    })?;
+    complete_until(pending.0.take().unwrap(), deadline, cancelled)
 }
 
 fn paired_devices(deadline: Instant, cancelled: &mut impl FnMut() -> bool) -> io::Result<Vec<PairedDevice>> {
@@ -201,12 +227,12 @@ impl GattPort {
     /// Open the paired device selected by its exact Windows ID, or the only
     /// paired device named Knob. Never pair or pick among ambiguous matches.
     pub fn open(selected_id: Option<&str>, cancelled: &mut impl FnMut() -> bool, wake: Arc<Wake>) -> io::Result<Self> {
-        let apartment = Apartment::enter()?;
+        let apartment = Apartment::enter(RO_INIT_MULTITHREADED)?;
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let devices = paired_devices(deadline, cancelled)?;
         let selected = select_device(&devices, selected_id).map_err(|reason| io::Error::new(ErrorKind::NotFound, reason))?;
         let id = HSTRING::from(selected.id.as_str());
-        let device = complete_until(BluetoothLEDevice::FromIdAsync(&id).map_err(win_error)?, deadline, cancelled)?;
+        let device = open_device(id, deadline, cancelled)?;
         // Windows can reject an uncached service lookup on the paired knob.
         // Characteristic discovery and the protocol handshake still use the live link.
         let found = complete_until(
