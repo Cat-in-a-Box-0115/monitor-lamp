@@ -20,8 +20,8 @@ impl TimelineSpan {
     pub fn matches_track(self, other: Self) -> bool {
         self.duration_ms == 0 || other.duration_ms == 0 || self.duration_ms.abs_diff(other.duration_ms) <= 3_000
             || self.bounds.zip(other.bounds).is_some_and(|((start, end), (next_start, next_end))| {
-                // An overlapping window with a moving origin can change duration without changing tracks.
-                start != next_start && start.max(next_start) < end.min(next_end)
+                // A live window can advance its start while keeping or advancing its end.
+                next_start > start && next_start < end && next_end >= end
             })
     }
 }
@@ -246,6 +246,24 @@ mod tests {
 
         assert!(!previous.matches_track(span(10_000, 60_000)));
         assert!(!previous.matches_track(span(50_000, 60_000)));
+    }
+
+    #[test]
+    fn resetting_the_origin_and_expanding_the_window_discards_the_drag() {
+        let now = Instant::now();
+        let ticks = |ms: i64| ms * TICKS_PER_MS;
+        let original = SeekRange::new(ticks(10_000), ticks(50_000), ticks(10_000), ticks(50_000)).unwrap();
+        let reset = SeekRange::new(0, ticks(180_000), 0, ticks(180_000)).unwrap();
+        let previous = TimelineSpan::new(Some(ticks(10_000)), Some(ticks(50_000)));
+        let current = TimelineSpan::new(Some(0), Some(ticks(180_000)));
+        let initial = Timeline { track_id: 1, range: original, position_ms: 4000, playing: false, measured_at: now };
+        let mut scrubber = Scrubber::default();
+        scrubber.update(Some(initial), None);
+        scrubber.start();
+        let track_id = if previous.matches_track(current) { 1 } else { 2 };
+        scrubber.update(Some(Timeline { track_id, range: reset, ..initial }), None);
+        assert_eq!(scrubber.release(25_000, now), None);
+        assert!(!previous.matches_track(current));
     }
 
     #[test]
