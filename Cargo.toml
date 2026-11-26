@@ -77,6 +77,8 @@ features = [
     "Win32_Foundation",
     "Win32_Devices_Display",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_System_LibraryLoader",

@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+mod windows_save;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -309,11 +312,18 @@ fn save_to(path: &Path, s: &Settings) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(s)?;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
+    #[cfg(windows)]
+    let destination = windows_save::Destination::inspect(path, dir)?;
+
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let (temp, mut file) = loop {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let temp = dir.join(format!(".detent-settings-{}-{id}.tmp", std::process::id()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+        #[cfg(windows)]
+        let stage = destination.stage(&temp);
+        #[cfg(not(windows))]
+        let stage = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp);
+        match stage {
             Ok(file) => break (temp, file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -321,6 +331,9 @@ fn save_to(path: &Path, s: &Settings) -> io::Result<()> {
     };
     let written = file.write_all(&bytes).and_then(|()| file.sync_all());
     drop(file);
+    #[cfg(windows)]
+    let result = written.and_then(|()| destination.replace(&temp, path));
+    #[cfg(not(windows))]
     let result = written.and_then(|()| std::fs::rename(&temp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
@@ -425,7 +438,7 @@ mod tests {
         assert!(schedule.active(4001));
     }
 
-    fn tmp(name: &str) -> PathBuf {
+    pub(super) fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("detent-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
