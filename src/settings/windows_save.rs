@@ -137,11 +137,11 @@ impl Destination {
     }
 
     pub(super) fn replace(&self, staged: &Path, path: &Path) -> io::Result<()> {
+        if self.existing.is_none() {
+            return publish_new(staged, path);
+        }
         let target = wide_path(path)?;
         let replacement = wide_path(staged)?;
-        if self.existing.is_none() {
-            return check(unsafe { MoveFileExW(replacement.as_ptr(), target.as_ptr(), 0) });
-        }
 
         // Even with flags set strictly, ReplaceFileW has partial failure modes.
         // A backup keeps the original available if Windows cannot move the replacement.
@@ -160,6 +160,12 @@ impl Destination {
         }
         result
     }
+}
+
+pub(super) fn publish_new(staged: &Path, path: &Path) -> io::Result<()> {
+    let staged = wide_path(staged)?;
+    let path = wide_path(path)?;
+    check(unsafe { MoveFileExW(staged.as_ptr(), path.as_ptr(), 0) })
 }
 
 fn check(result: i32) -> io::Result<()> {

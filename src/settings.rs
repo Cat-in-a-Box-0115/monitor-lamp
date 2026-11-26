@@ -169,10 +169,8 @@ pub fn old_file() -> PathBuf {
 
 /// Copies `old` to `new` once: only when `new` doesn't exist yet and `old` does. Returns whether it copied.
 pub fn migrate_from(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<bool> {
-    match std::fs::symlink_metadata(new) {
-        Ok(_) => return Ok(false),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    if file_present(new)? || replacement_backup(new)?.is_some() {
+        return Ok(false);
     }
     let mut source = match std::fs::File::open(old) {
         Ok(file) => file,
@@ -217,8 +215,74 @@ fn load_from(path: &Path) -> (Settings, Option<String>) {
 }
 
 pub fn read_existing(path: &Path) -> io::Result<Settings> {
+    if !file_present(path)? {
+        if let Some(backup) = replacement_backup(path)? {
+            return restore_backup(&backup, path)
+                .map_err(|e| io::Error::other(format!("Could not restore {}: {e}", backup.display())));
+        }
+    }
+    read_json(path)
+}
+
+fn read_json(path: &Path) -> io::Result<Settings> {
     let text = std::fs::read_to_string(path)?;
     serde_json::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn file_present(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn settings_parent(path: &Path) -> &Path {
+    path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
+}
+
+fn replacement_backup(path: &Path) -> io::Result<Option<PathBuf>> {
+    let entries = match std::fs::read_dir(settings_parent(path)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut backup = None;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let ids = name.to_str()
+            .and_then(|name| name.strip_prefix(".detent-settings-"))
+            .and_then(|name| name.strip_suffix(".bak"))
+            .and_then(|name| name.split_once('-'));
+        if ids.is_some_and(|(pid, id)| pid.parse::<u32>().is_ok() && id.parse::<u64>().is_ok()) {
+            if backup.is_some() {
+                return Err(io::Error::other("Multiple Detent settings backups need recovery"));
+            }
+            backup = Some(entry.path());
+        }
+    }
+    Ok(backup)
+}
+
+fn restore_backup(backup: &Path, path: &Path) -> io::Result<Settings> {
+    if !std::fs::symlink_metadata(backup)?.is_file() {
+        return Err(io::Error::other("Settings backup must be a regular file"));
+    }
+    let settings = read_json(backup)?;
+    publish_new(backup, path)?;
+    Ok(settings)
+}
+
+fn publish_new(staged: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    return windows_save::publish_new(staged, path);
+    #[cfg(not(windows))]
+    {
+        std::fs::hard_link(staged, path)?;
+        let _ = std::fs::remove_file(staged);
+        Ok(())
+    }
 }
 
 type Edit = Box<dyn FnOnce(&mut Settings) + Send>;
@@ -309,8 +373,11 @@ pub fn save(s: &Settings) -> io::Result<()> {
 }
 
 fn save_to(path: &Path, s: &Settings) -> io::Result<()> {
+    if !file_present(path)? && replacement_backup(path)?.is_some() {
+        return Err(io::Error::other("Waiting to restore the Detent settings backup"));
+    }
     let bytes = serde_json::to_vec_pretty(s)?;
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let dir = settings_parent(path);
     std::fs::create_dir_all(dir)?;
     #[cfg(windows)]
     let destination = windows_save::Destination::inspect(path, dir)?;
@@ -516,6 +583,35 @@ mod tests {
         assert_eq!(saved.user_brightness, Some(36));
         assert_eq!(live.recover(restored), None);
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn replacement_backup_blocks_migration_and_saves_until_restored() {
+        let dir = tmp("backup-recovery");
+        let path = dir.join("settings.json");
+        let backup = dir.join(".detent-settings-100-2.bak");
+        let legacy = dir.join("legacy.json");
+        std::fs::write(&legacy, r#"{"token":"legacy"}"#).unwrap();
+        std::fs::write(&backup, "{").unwrap();
+
+        assert!(!migrate_from(&legacy, &path).unwrap());
+        let (settings, error) = load_from(&path);
+        assert!(error.is_some());
+        let mut live = Live::new(settings, true);
+        live.set_brightness(42);
+        assert!(live.writable().is_none());
+        assert!(save_to(&path, &Settings::default()).is_err());
+        assert!(!path.exists());
+
+        std::fs::write(&backup, serde_json::to_vec(&Settings {
+            token: "original".into(), ..Settings::default()
+        }).unwrap()).unwrap();
+        assert_eq!(live.recover(read_existing(&path).unwrap()), Some(true));
+        assert!(!backup.exists());
+        assert_eq!(read_existing(&path).unwrap().token, "original");
+        save_to(&path, live.writable().unwrap()).unwrap();
+        assert_eq!(read_existing(&path).unwrap().user_brightness, Some(42));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
