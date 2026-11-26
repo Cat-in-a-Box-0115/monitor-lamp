@@ -379,7 +379,10 @@ fn serve<T: Read + Write, W>(
                         continue;
                     }
                 };
-                let serial = serial.filter(|_| runtime.usb_identity_current());
+                if serial.is_some() && !runtime.usb_identity_current() {
+                    report(FwEvent::Failed("the USB knob identity changed; reconnect the knob and select the image again".into()));
+                    return Err(io::Error::new(io::ErrorKind::NotConnected, "USB device mapping changed before firmware transfer"));
+                }
                 runtime.log(&format!("knob: updating firmware to {} ({} bytes)", info.version, image.len()));
                 on_conn(None, generation);
                 report(FwEvent::Preparing);
@@ -512,7 +515,7 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> { Ok(()) }
     }
 
-    struct RecordingIo<'a> { input: &'a mut io::Cursor<Vec<u8>>, output: Arc<Mutex<Vec<u8>>> }
+    struct RecordingIo<'a> { input: &'a mut dyn Read, output: Arc<Mutex<Vec<u8>>> }
     impl Read for RecordingIo<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.input.read(buf) }
     }
@@ -651,6 +654,47 @@ mod tests {
             assert!(matches!(events.as_slice(), [FwEvent::BuildConfirmed]));
             assert!(matches!(sent[0], Msg::Hello { caps, .. } if caps & CAP_FW_BUILD_DIGEST != 0));
             assert!(sent.contains(&Msg::FwGetBuildDigest { request_id: 2 }));
+        }
+    }
+
+    #[test]
+    fn ota_checks_known_usb_identity_before_sending_fw_begin() {
+        struct DisconnectAfterPoll(bool);
+        impl Read for DisconnectAfterPoll {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                let kind = if std::mem::replace(&mut self.0, true) {
+                    io::ErrorKind::NotConnected
+                } else {
+                    io::ErrorKind::TimedOut
+                };
+                Err(kind.into())
+            }
+        }
+
+        let serial = Serial::parse("00112233aabb").unwrap();
+        for (identity, checks, begins) in [(Some(&serial), 0, false), (Some(&serial), 1, true), (None, 0, true)] {
+            let runtime = TestRuntime::new();
+            runtime.valid_identity_checks.set(checks);
+            let bytes = Arc::new(Mutex::new(Vec::new()));
+            let mut input = DisconnectAfterPoll(false);
+            let mut session = Session::new(RecordingIo { input: &mut input, output: bytes.clone() }).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let (report, events) = mpsc::channel();
+            tx.send(Out::Firmware {
+                image: crate::fw::fake_image("new", "knob_v0", 1024), generation: 1,
+                report: Box::new(move |event| report.send(event).unwrap()),
+            }).unwrap();
+            let result = serve::<_, ()>(&runtime, &mut session, &rx, &|_| {}, "old", 1, Transport::Usb, identity,
+                &|_, _| {}, &mut None, &mut || None, Artwork::default());
+            let sent = crate::protocol::Decoder::new().push(&bytes.lock().unwrap());
+            assert_eq!(sent.iter().any(|msg| matches!(msg, Msg::FwBegin { .. })), begins);
+            let events: Vec<_> = events.try_iter().collect();
+            if begins {
+                assert!(matches!(events.as_slice(), [FwEvent::Preparing, FwEvent::Failed(_)]));
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotConnected);
+                assert!(matches!(events.as_slice(), [FwEvent::Failed(reason)] if reason.contains("reconnect")));
+            }
         }
     }
 

@@ -153,6 +153,8 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
   - The knob shows `label` while an app mode is active. A long press could hand the turn back to volume
     (knob firmware decides).
 - **Firmware update** (Detent: "update firmware"):
+  - Detent rechecks the COM mapping for a known factory USB serial before sending firmware. If it
+    cannot verify that mapping, it closes the session and asks the user to reconnect before retrying.
   1. The app sends FW_BEGIN. The knob prepares its spare OTA slot (erasing can take a few seconds; the app waits up
      to 90 s in the preparing phase), then answers FW_STATUS ok with offset 0. New firmware may erase
      progressively while writing instead. Detent logs the preparation and transfer phase timings.
