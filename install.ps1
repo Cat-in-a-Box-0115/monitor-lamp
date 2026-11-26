@@ -33,17 +33,18 @@ function Remove-FinishedRollbacks {
         if ($dir.Name -cnotmatch '^rollback-[0-9a-f]{32}$' -or
             ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
         $marker = Join-Path $dir.FullName $rollbackMarker
-        if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { continue }
-
-        $target = Get-Item -LiteralPath (Join-Path $dir.FullName 'target') -Force -ErrorAction SilentlyContinue
-        if ($null -ne $target -and (-not $target.PSIsContainer -or
-            ($target.Attributes -band [IO.FileAttributes]::ReparsePoint))) { continue }
         try {
-            if ($null -ne $target) {
-                [IO.File]::Delete((Join-Path $target.FullName 'Detent.exe'))
-                [IO.Directory]::Delete($target.FullName)
+            if (Test-Path -LiteralPath $marker -PathType Leaf) {
+                $target = Get-Item -LiteralPath (Join-Path $dir.FullName 'target') -Force -ErrorAction SilentlyContinue
+                if ($null -ne $target -and (-not $target.PSIsContainer -or
+                    ($target.Attributes -band [IO.FileAttributes]::ReparsePoint))) { continue }
+                if ($null -ne $target) {
+                    [IO.File]::Delete((Join-Path $target.FullName 'Detent.exe'))
+                    [IO.Directory]::Delete($target.FullName)
+                }
+                [IO.File]::Delete($marker)
             }
-            [IO.File]::Delete($marker)
+            # Retry empty directories left when the marker was removed before deletion failed.
             [IO.Directory]::Delete($dir.FullName)
         } catch {
             Write-Verbose "Couldn't finish cleaning up $($dir.FullName). $_"
