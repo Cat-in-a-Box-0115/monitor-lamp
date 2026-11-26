@@ -415,8 +415,11 @@ pub fn save(s: &Settings) -> io::Result<()> {
 }
 
 fn save_to(path: &Path, s: &Settings) -> io::Result<()> {
-    if !file_present(path)? && replacement_backup(path)?.is_some() {
-        return Err(io::Error::other("Waiting to restore the Detent settings backup"));
+    if !file_present(path)? {
+        if let Some(backup) = replacement_backup(path)? {
+            restore_backup(&backup, path)
+                .map_err(|e| io::Error::other(format!("Could not restore {}: {e}", backup.display())))?;
+        }
     }
     let bytes = serde_json::to_vec_pretty(s)?;
     let dir = settings_parent(path);
@@ -459,20 +462,23 @@ fn write_staged(
 }
 
 pub const SLIDER_SAVE_DELAY: Duration = Duration::from_millis(350);
+const SAVE_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Saves {
     pending: Option<(Instant, Settings)>,
     writing: bool,
+    retrying: bool,
 }
 
 impl Saves {
     fn schedule(&mut self, snapshot: Settings, now: Instant, delay: Duration) {
         let due = match &self.pending {
-            Some((due, _)) if *due <= now => *due,
+            Some((due, _)) if !self.retrying && *due <= now => *due,
             _ => now + delay,
         };
         self.pending = Some((due, snapshot));
+        self.retrying = false;
     }
 
     fn take_ready(&mut self, now: Instant) -> Option<Settings> {
@@ -480,6 +486,16 @@ impl Saves {
             self.pending.take().map(|(_, snapshot)| snapshot)
         } else {
             None
+        }
+    }
+
+    fn finish(&mut self, snapshot: Settings, retry: bool, now: Instant) {
+        self.writing = false;
+        if self.pending.is_none() {
+            self.retrying = retry;
+            if retry {
+                self.pending = Some((now + SAVE_RETRY_DELAY, snapshot));
+            }
         }
     }
 }
@@ -492,16 +508,22 @@ impl Writer {
         let shared = Arc::new((Mutex::new(Saves::default()), Condvar::new()));
         let worker = shared.clone();
         std::thread::spawn(move || {
+            let path = file();
             let (lock, changed) = &*worker;
             let mut saves = lock.lock().unwrap();
             loop {
                 let now = Instant::now();
                 if let Some(snapshot) = saves.take_ready(now) {
                     saves.writing = true;
+                    let retrying = saves.retrying;
                     drop(saves);
-                    report(save(&snapshot));
+                    let result = save_to(&path, &snapshot);
+                    let retry = result.is_err();
+                    if !retrying || !retry {
+                        report(result);
+                    }
                     saves = lock.lock().unwrap();
-                    saves.writing = false;
+                    saves.finish(snapshot, retry, Instant::now());
                     changed.notify_all();
                 } else if let Some((due, _)) = &saves.pending {
                     let wait = due.saturating_duration_since(now);
@@ -520,14 +542,19 @@ impl Writer {
         changed.notify_all();
     }
 
-    pub fn flush(&self) {
+    /// Try a pending snapshot immediately, leaving any further retry to the worker.
+    pub fn flush(&self) -> bool {
         let (lock, changed) = &*self.0;
         let mut saves = lock.lock().unwrap();
         if let Some((due, _)) = &mut saves.pending {
             *due = Instant::now();
+            saves.retrying = false;
             changed.notify_all();
         }
-        drop(changed.wait_while(saves, |saves| saves.pending.is_some() || saves.writing).unwrap());
+        let saves = changed.wait_while(saves, |saves| {
+            saves.writing || (saves.pending.is_some() && !saves.retrying)
+        }).unwrap();
+        saves.pending.is_none()
     }
 }
 
@@ -595,6 +622,23 @@ mod tests {
         saves.schedule(brightness(40), next, Duration::ZERO);
         saves.schedule(brightness(50), next, SLIDER_SAVE_DELAY);
         assert_eq!(saves.take_ready(next).unwrap().user_brightness, Some(50));
+    }
+
+    #[test]
+    fn backup_retry_retains_the_snapshot_unless_a_newer_save_arrived() {
+        let mut saves = Saves::default();
+        let now = Instant::now();
+        let brightness = |value| Settings { user_brightness: Some(value), ..Settings::default() };
+        saves.finish(brightness(20), true, now);
+        assert!(saves.take_ready(now).is_none());
+        assert!(saves.retrying);
+        let retry = saves.take_ready(now + SAVE_RETRY_DELAY).unwrap();
+        assert_eq!(retry.user_brightness, Some(20));
+
+        saves.schedule(brightness(30), now, Duration::ZERO);
+        saves.finish(retry, true, now);
+        assert!(!saves.retrying);
+        assert_eq!(saves.take_ready(now).unwrap().user_brightness, Some(30));
     }
 
     #[test]
@@ -698,6 +742,24 @@ mod tests {
         assert_eq!(read_existing(&path).unwrap().token, "original");
         save_to(&path, live.writable().unwrap()).unwrap();
         assert_eq!(read_existing(&path).unwrap().user_brightness, Some(42));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn running_save_restores_a_backup_before_replacing_it() {
+        let dir = tmp("save-backup-recovery");
+        let path = dir.join("settings.json");
+        let backup = dir.join(".detent-settings-100-2.bak");
+        let mut snapshot = Settings { token: "original".into(), ..Settings::default() };
+        save_to(&path, &snapshot).unwrap();
+        std::fs::rename(&path, &backup).unwrap();
+
+        snapshot.user_brightness = Some(42);
+        save_to(&path, &snapshot).unwrap();
+        let saved = read_existing(&path).unwrap();
+        assert_eq!(saved.token, "original");
+        assert_eq!(saved.user_brightness, Some(42));
+        assert!(!backup.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

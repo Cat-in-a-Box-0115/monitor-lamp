@@ -1084,8 +1084,11 @@ fn test_lamp_settings(ip: String, token: String) {
         next.ip.clone_from(&ip);
         next.token.clone_from(&token);
         next.user_brightness.get_or_insert(state.bright);
-        a.settings_writer.flush();
-        live.commit(next, settings::save)
+        if a.settings_writer.flush() {
+            live.commit(next, settings::save)
+        } else {
+            Err(std::io::Error::other("A previous settings change is still waiting to be saved"))
+        }
     };
     match saved {
         Ok(()) => ui_do(move |ui| {
