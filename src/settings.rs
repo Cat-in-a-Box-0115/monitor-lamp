@@ -166,13 +166,29 @@ pub fn old_file() -> PathBuf {
 
 /// Copies `old` to `new` once: only when `new` doesn't exist yet and `old` does. Returns whether it copied.
 pub fn migrate_from(old: &std::path::Path, new: &std::path::Path) -> std::io::Result<bool> {
-    if new.exists() || !old.exists() {
-        return Ok(false);
+    match std::fs::symlink_metadata(new) {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
+    let mut source = match std::fs::File::open(old) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
     if let Some(dir) = new.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::copy(old, new)?;
+    let mut target = match std::fs::OpenOptions::new().write(true).create_new(true).open(new) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = io::copy(&mut source, &mut target) {
+        drop(target);
+        let _ = std::fs::remove_file(new);
+        return Err(e);
+    }
     Ok(true)
 }
 
@@ -182,13 +198,97 @@ pub fn file() -> PathBuf {
 
 /// The settings, plus why they fell back to defaults if they did
 pub fn load() -> (Settings, Option<String>) {
-    let path = file();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => match serde_json::from_str(&text) {
-            Ok(s) => (s, None),
-            Err(e) => (Settings::default(), Some(format!("{}: {e}", path.display()))),
-        },
+    load_from(&file())
+}
+
+fn load_from(path: &Path) -> (Settings, Option<String>) {
+    match read_existing(path) {
+        Ok(s) => (s, None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound
+            && std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            (Settings::default(), None)
+        }
         Err(e) => (Settings::default(), Some(format!("{}: {e}", path.display()))),
+    }
+}
+
+pub fn read_existing(path: &Path) -> io::Result<Settings> {
+    let text = std::fs::read_to_string(path)?;
+    serde_json::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+type Edit = Box<dyn FnOnce(&mut Settings) + Send>;
+
+#[derive(Default)]
+struct Recovery {
+    edits: Vec<Edit>,
+    brightness: Option<u32>,
+}
+
+/// The working settings and the edits made while the disk copy is unavailable.
+pub struct Live {
+    settings: Settings,
+    recovery: Option<Recovery>,
+}
+
+impl Live {
+    pub fn new(settings: Settings, recovering: bool) -> Self {
+        Self { settings, recovery: recovering.then(Recovery::default) }
+    }
+
+    pub fn recovering(&self) -> bool {
+        self.recovery.is_some()
+    }
+
+    pub fn edit<R>(&mut self, remember: bool, change: impl Fn(&mut Settings) -> Option<R> + Send + 'static) -> Option<R> {
+        let result = change(&mut self.settings)?;
+        if let Some(recovery) = self.recovery.as_mut().filter(|_| remember) {
+            recovery.edits.push(Box::new(move |s| { change(s); }));
+        }
+        Some(result)
+    }
+
+    pub fn set_brightness(&mut self, brightness: u32) {
+        self.settings.user_brightness = Some(brightness);
+        if let Some(recovery) = &mut self.recovery {
+            recovery.brightness = Some(brightness);
+        }
+    }
+
+    pub fn writable(&self) -> Option<&Settings> {
+        self.recovery.is_none().then_some(&self.settings)
+    }
+
+    pub fn commit(&mut self, next: Settings, save: impl FnOnce(&Settings) -> io::Result<()>) -> io::Result<()> {
+        if self.recovering() {
+            return Err(io::Error::other("Waiting to read the existing settings"));
+        }
+        save(&next)?;
+        self.settings = next;
+        Ok(())
+    }
+
+    /// Returns whether the recovered settings have edits to save.
+    pub fn recover(&mut self, mut original: Settings) -> Option<bool> {
+        let recovery = self.recovery.take()?;
+        let changed = !recovery.edits.is_empty() || recovery.brightness.is_some();
+        for edit in recovery.edits {
+            edit(&mut original);
+        }
+        if let Some(brightness) = recovery.brightness {
+            original.user_brightness = Some(brightness);
+        }
+        self.settings = original;
+        Some(changed)
+    }
+}
+
+impl std::ops::Deref for Live {
+    type Target = Settings;
+
+    fn deref(&self) -> &Settings {
+        &self.settings
     }
 }
 
@@ -356,6 +456,44 @@ mod tests {
         saves.schedule(brightness(40), next, Duration::ZERO);
         saves.schedule(brightness(50), next, SLIDER_SAVE_DELAY);
         assert_eq!(saves.take_ready(next).unwrap().user_brightness, Some(50));
+    }
+
+    #[test]
+    fn first_run_is_writable_but_unreadable_settings_hold_edits_until_recovery() {
+        let d = tmp("recovery");
+        let path = d.join("settings.json");
+        let (settings, error) = load_from(&path);
+        assert!(error.is_none());
+        assert!(Live::new(settings, false).writable().is_some());
+
+        std::fs::write(&path, "{").unwrap();
+        let (settings, error) = load_from(&path);
+        assert!(error.is_some());
+        let mut live = Live::new(settings, true);
+        live.set_brightness(20);
+        live.set_brightness(36);
+        live.edit(true, |s| Some(s.circadian.dim = false));
+        live.edit(true, |s| {
+            crate::apps::add_rule(&mut s.app_modes, r"C:\Tools\New.exe").unwrap().then_some(())
+        });
+        assert!(live.writable().is_none());
+        assert!(live.commit(Settings::default(), |_| panic!("must wait for the original")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+
+        let mut restored = Settings { token: "original".into(), start_hidden: false, ..Settings::default() };
+        restored.circadian.night_level = 19;
+        crate::apps::add_rule(&mut restored.app_modes, r"C:\Tools\Existing.exe").unwrap();
+        save_to(&path, &restored).unwrap();
+        assert_eq!(live.recover(read_existing(&path).unwrap()), Some(true));
+        save_to(&path, live.writable().unwrap()).unwrap();
+        let saved = read_existing(&path).unwrap();
+        assert_eq!(saved.token, restored.token);
+        assert_eq!(saved.start_hidden, restored.start_hidden);
+        assert_eq!((saved.circadian.dim, saved.circadian.night_level), (false, 19));
+        assert_eq!(saved.app_modes.len(), restored.app_modes.len() + 1);
+        assert_eq!(saved.user_brightness, Some(36));
+        assert_eq!(live.recover(restored), None);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

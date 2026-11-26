@@ -1,5 +1,5 @@
 use crate::{
-    app, apply_circadian, apply_state, begin_power, change_settings, circadian, companion,
+    app, apply_circadian, apply_state, begin_power, circadian, companion,
     hue_to_rgb, is_installed, kelvin_color, media, persist_settings, poll_state, popup, publish_rules, quit,
     refresh_album_power, rgb_of, set_bg_color, set_circadian_enabled, set_power, settings, show_bright_label, show_circadian,
     show_curve, show_mixer_pins, show_settings, show_turn_overrides, show_window, start_album, start_flow, start_sync,
@@ -54,10 +54,10 @@ fn send_setup(ui: &AppWindow, msg: Msg, kind: SetupKind, summary: String) -> Res
     Ok(())
 }
 
-fn change_mixer_pins(change: impl FnOnce(&mut Vec<detent::apps::MixerPin>) -> bool) {
+fn change_mixer_pins(change: impl Fn(&mut Vec<detent::apps::MixerPin>) -> bool + Send + 'static) {
     let st = {
         let mut st = app().settings.lock().unwrap();
-        if !change(&mut st.mixer_pins) { return; }
+        if st.edit(true, move |s| change(&mut s.mixer_pins).then_some(())).is_none() { return; }
         persist_settings(&st, Duration::ZERO);
         st.clone()
     };
@@ -109,7 +109,7 @@ fn wire_bluetooth_settings(ui: &AppWindow) {
     ui.on_ble_remember(|id| {
         let ui = app().ui.unwrap();
         if id == ui.get_ble_saved_id() { return; }
-        let st = update_settings(true, |s| s.ble_device_id = (!id.is_empty()).then(|| id.to_string()));
+        let st = update_settings(true, move |s| s.ble_device_id = (!id.is_empty()).then(|| id.to_string()));
         ui.set_ble_saved_id(st.ble_device_id.as_deref().unwrap_or_default().into());
     });
 }
@@ -143,7 +143,7 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
     ui.on_main_bright_moved(move |v| {
         touched();
         let bright = v.round() as u32;
-        change_settings(Some(settings::SLIDER_SAVE_DELAY), |s| s.user_brightness = Some(bright));
+        crate::set_user_brightness(bright, settings::SLIDER_SAVE_DELAY);
         show_bright_label(&u.unwrap());
         app().send_bright.push(bright);
     });
@@ -245,7 +245,7 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
     ui.on_set_knob_colour(move |index| {
         let index = index as usize;
         if index < detent::settings::KNOB_COLOURS.len() {
-            let st = update_settings(true, |s| s.knob_colour = index);
+            let st = update_settings(true, move |s| s.knob_colour = index);
             companion::set_knob_accent(st.knob_accent());
             show_settings(&u.unwrap());
         }
@@ -258,7 +258,8 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
             set_circadian_enabled(&ui, v);
             return;
         }
-        update_settings(true, |s| match key.as_str() {
+        let setting = key.clone();
+        update_settings(true, move |s| match setting.as_str() {
             "openAtLogin" => s.open_at_login = v,
             "startHidden" => s.start_hidden = v,
             "closeToTray" => s.close_to_tray = v,
@@ -289,7 +290,8 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
     ui.on_set_number(move |key, v, done| {
         let ui = u.unwrap();
         let n = v.round() as u32;
-        let st = update_settings(done, |s| match key.as_str() {
+        let setting = key.clone();
+        let st = update_settings(done, move |s| match setting.as_str() {
             "flowSpeed" => s.flow_speed = n,
             "syncSmoothing" => s.sync_smoothing = n,
             "circadian.windDown" => s.circadian.wind_down = n,
@@ -320,9 +322,9 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
         if circadian::to_minutes(&t).is_none() {
             return;
         }
-        update_settings(true, |s| match key.as_str() {
-            "circadian.wake" => s.circadian.wake = t,
-            "circadian.bed" => s.circadian.bed = t,
+        update_settings(true, move |s| match key.as_str() {
+            "circadian.wake" => s.circadian.wake.clone_from(&t),
+            "circadian.bed" => s.circadian.bed.clone_from(&t),
             _ => {}
         });
         show_circadian(&u.unwrap());
@@ -364,7 +366,8 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
         let Some(choice) = TURN_MODES.get(mode as usize) else { return };
         let st = {
             let mut st = app().settings.lock().unwrap();
-            if detent::apps::set_rule_mode(&mut st.app_modes, &exe, choice.setting) {
+            let rule = exe.clone();
+            if st.edit(true, move |s| detent::apps::set_rule_mode(&mut s.app_modes, &rule, choice.setting).then_some(())).is_some() {
                 persist_settings(&st, Duration::ZERO);
                 st.clone()
             } else {
@@ -386,10 +389,18 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
         let ui = app().ui.unwrap();
         let result = {
             let mut st = app().settings.lock().unwrap();
-            detent::apps::add_rule(&mut st.app_modes, &path.to_string_lossy()).map(|added| {
-                if added { persist_settings(&st, Duration::ZERO); }
-                added.then(|| st.clone())
-            })
+            let result = st.edit(true, move |s| match detent::apps::add_rule(&mut s.app_modes, &path.to_string_lossy()) {
+                Ok(false) => None,
+                result => Some(result),
+            });
+            match result {
+                Some(Ok(true)) => {
+                    persist_settings(&st, Duration::ZERO);
+                    Ok(Some(st.clone()))
+                }
+                Some(Err(e)) => Err(e),
+                _ => Ok(None),
+            }
         };
         match result {
             Ok(Some(st)) => {
@@ -404,7 +415,7 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
     ui.on_clear_turn_override(|path| {
         let st = {
             let mut st = app().settings.lock().unwrap();
-            if st.dial_modes.remove(path.as_str()).is_none() { return; }
+            if st.edit(true, move |s| s.dial_modes.remove(path.as_str())).is_none() { return; }
             persist_settings(&st, Duration::ZERO);
             st.clone()
         };
@@ -415,15 +426,15 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
     ui.on_pin_mixer_app(|| {
         let Some(path) = winutil::pick_file("Pin an app to the knob mixer", &[("Windows programs (*.exe)", "*.exe")]) else { return };
         if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
-            change_mixer_pins(|pins| detent::apps::pin_app(pins, &path.to_string_lossy()));
+            change_mixer_pins(move |pins| detent::apps::pin_app(pins, &path.to_string_lossy()));
         }
     });
-    ui.on_remove_mixer_pin(|id| change_mixer_pins(|pins| {
+    ui.on_remove_mixer_pin(|id| change_mixer_pins(move |pins| {
         let len = pins.len();
         pins.retain(|pin| pin.id != id as u32);
         pins.len() != len
     }));
-    ui.on_move_mixer_pin(|id, offset| change_mixer_pins(|pins| detent::apps::move_pin(pins, id as u32, offset as isize)));
+    ui.on_move_mixer_pin(|id, offset| change_mixer_pins(move |pins| detent::apps::move_pin(pins, id as u32, offset as isize)));
 
     ui.on_open_settings_file(|| {
         let path = settings::file();

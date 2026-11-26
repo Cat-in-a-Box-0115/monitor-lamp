@@ -57,9 +57,8 @@ const SMOOTH_LABELS: [&str; 11] =
 const SYNC_IDLE: &str = "";
 
 struct App {
-    settings: Mutex<Settings>,
+    settings: Mutex<settings::Live>,
     settings_writer: settings::Writer,
-    recover_settings: AtomicBool,
     lamp: Arc<Lamp>,
     flow: Arc<FlowPlayer>,
     sync: Arc<ScreenSync>,
@@ -138,24 +137,25 @@ fn settings() -> Settings {
     app().settings.lock().unwrap().clone()
 }
 
-fn update_settings(save: bool, f: impl FnOnce(&mut Settings)) -> Settings {
-    change_settings(save.then_some(Duration::ZERO), f)
-}
-
-fn change_settings(delay: Option<Duration>, f: impl FnOnce(&mut Settings)) -> Settings {
-    let a = app();
-    let mut s = a.settings.lock().unwrap();
-    f(&mut s);
-    if let Some(delay) = delay {
-        persist_settings(&s, delay);
+fn update_settings(save: bool, f: impl Fn(&mut Settings) + Send + 'static) -> Settings {
+    let mut s = app().settings.lock().unwrap();
+    s.edit(save, move |st| Some(f(st)));
+    if save {
+        persist_settings(&s, Duration::ZERO);
     }
     s.clone()
 }
 
-fn persist_settings(st: &Settings, delay: Duration) {
-    let a = app();
-    a.recover_settings.store(false, Ordering::Relaxed);
-    a.settings_writer.schedule(st.clone(), delay);
+fn persist_settings(st: &settings::Live, delay: Duration) {
+    if let Some(snapshot) = st.writable() {
+        app().settings_writer.schedule(snapshot.clone(), delay);
+    }
+}
+
+fn set_user_brightness(brightness: u32, delay: Duration) {
+    let mut st = app().settings.lock().unwrap();
+    st.set_brightness(brightness);
+    persist_settings(&st, delay);
 }
 
 fn touched() -> u64 {
@@ -179,8 +179,10 @@ fn refresh_state(request: Request<'_>) -> Option<State> {
 fn remember_state(s: &State) {
     let a = app();
     *a.main_power.lock().unwrap() = Some(s.power);
-    if a.settings.lock().unwrap().user_brightness.is_none() {
-        update_settings(true, |st| st.user_brightness = Some(s.bright));
+    let mut st = a.settings.lock().unwrap();
+    if st.user_brightness.is_none() && !st.recovering() {
+        st.set_brightness(s.bright);
+        persist_settings(&st, Duration::ZERO);
     }
 }
 
@@ -284,7 +286,7 @@ fn apply_circadian_for(request: Request<'_>) {
     let now = unix_now();
     let Some(st) = schedule.run(|| {
         let mut st = a.settings.lock().unwrap();
-        if st.circadian.expire_pause(now) {
+        if st.edit(true, move |s| s.circadian.expire_pause(now).then_some(())).is_some() {
             persist_settings(&st, Duration::ZERO);
         }
         st.clone()
@@ -431,7 +433,7 @@ fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
     }
     *a.main_power.lock().unwrap() = Some(r.power);
     if r.changed & CHANGED_BRIGHT != 0 {
-        change_settings(Some(settings::SLIDER_SAVE_DELAY), |s| s.user_brightness = Some(r.bright as u32));
+        set_user_brightness(r.bright as u32, settings::SLIDER_SAVE_DELAY);
     }
     if main_changed && settings().circadian.active(unix_now()) {
         set_circadian_enabled(ui, false);
@@ -766,7 +768,7 @@ fn apply_loaded_settings(ui: &AppWindow) {
     a.lamp.configure(&st.ip, &st.token);
     a.flow.set_speed(st.flow_speed);
     a.sync.smoothing.store(st.sync_smoothing, Ordering::Relaxed);
-    if is_installed() {
+    if is_installed() && !a.settings.lock().unwrap().recovering() {
         winutil::set_autostart(st.open_at_login);
     }
     companion::set_knob_accent(st.knob_accent());
@@ -787,11 +789,13 @@ fn recover_settings(ui: &AppWindow, recovered: Settings) {
     let a = app();
     {
         let mut live = a.settings.lock().unwrap();
-        if !a.recover_settings.swap(false, Ordering::Relaxed) {
-            return;
+        let Some(changed) = live.recover(recovered) else { return };
+        log(&format!("settings reloaded, lamp {}", live.ip));
+        if changed {
+            persist_settings(&live, Duration::ZERO);
+        } else {
+            ui.set_settings_save_error("".into());
         }
-        log(&format!("settings reloaded, lamp {}", recovered.ip));
-        *live = recovered;
     }
     apply_loaded_settings(ui);
     let request = a.power_requests.current();
@@ -866,7 +870,7 @@ fn start_flow(ui: &AppWindow, name: &str) {
     ui.set_bg_color(color(mid));
     ui.set_bg_fill(color(mid).into());
     ensure_bg_on(ui);
-    let st = update_settings(true, |s| s.flow = Some(settings::Flow { name: name.to_string(), colors: colors.to_vec() }));
+    let st = update_settings(true, move |s| s.flow = Some(settings::Flow { name: name.to_string(), colors: colors.to_vec() }));
     app().flow.start(colors, st.flow_speed);
 }
 
@@ -957,13 +961,15 @@ fn show_album_colour(ui: &AppWindow, update: Option<(detent::capture_run::Run, u
 fn set_circadian_enabled(ui: &AppWindow, enabled: bool) {
     let a = app();
     let (schedule, (was_enabled, st)) = a.circadian_requests.next_with(|| {
-        let mut was_enabled = false;
-        let st = update_settings(true, |s| {
-            was_enabled = s.circadian.enabled;
+        let mut st = a.settings.lock().unwrap();
+        let was_enabled = st.circadian.enabled;
+        st.edit(true, move |s| {
             s.circadian.set_enabled(enabled);
+            Some(())
         });
+        persist_settings(&st, Duration::ZERO);
         *a.circ_last.lock().unwrap() = (None, None);
-        (was_enabled, st)
+        (was_enabled, st.clone())
     });
     show_settings(ui);
     thread::spawn(move || {
@@ -989,11 +995,14 @@ fn toggle_circadian_pause(ui: &AppWindow) {
         let mut st = a.settings.lock().unwrap();
         if !st.circadian.enabled { return false; }
         let resume = st.circadian.paused_until(now).is_some();
-        if resume {
-            st.circadian.pause_until = None;
-        } else {
-            st.circadian.pause(now, Duration::from_secs(3600));
-        }
+        st.edit(true, move |s| {
+            if resume {
+                s.circadian.pause_until = None;
+            } else {
+                s.circadian.pause(now, Duration::from_secs(3600));
+            }
+            Some(())
+        });
         persist_settings(&st, Duration::ZERO);
         *a.circ_last.lock().unwrap() = (None, None);
         resume
@@ -1066,10 +1075,7 @@ fn test_lamp_settings(ip: String, token: String) {
         next.token.clone_from(&token);
         next.user_brightness.get_or_insert(state.bright);
         a.settings_writer.flush();
-        settings::save(&next).map(|()| {
-            a.recover_settings.store(false, Ordering::Relaxed);
-            *live = next;
-        })
+        live.commit(next, settings::save)
     };
     match saved {
         Ok(()) => ui_do(move |ui| {
@@ -1111,9 +1117,9 @@ fn scheduler() {
                 continue;
             }
             if tick % 30 == 0 {
-                if a.recover_settings.load(Ordering::Relaxed) {
-                    let (recovered, error) = settings::load();
-                    if error.is_none() {
+                let recovering = a.settings.lock().unwrap().recovering();
+                if recovering {
+                    if let Ok(recovered) = settings::read_existing(&settings::file()) {
                         ui_do(move |ui| recover_settings(ui, recovered));
                     }
                 }
@@ -1218,8 +1224,7 @@ fn main() {
     let resume_flow = st.flow.clone();
     let (on_at_login, start_hidden) = (st.on_at_login, st.start_hidden);
     let _ = APP.set(App {
-        settings: Mutex::new(st),
-        recover_settings: AtomicBool::new(err.is_some()),
+        settings: Mutex::new(settings::Live::new(st, err.is_some())),
         settings_writer: settings::Writer::start(|result| {
             let message = result.err().map_or_else(String::new, |e| {
                 log(&format!("couldn't save settings: {e}"));
@@ -1252,6 +1257,9 @@ fn main() {
     });
 
     ui_callbacks::wire_callbacks(&ui);
+    if let Some(error) = err {
+        ui.set_settings_save_error(format!("Waiting to read the existing settings. {error}").into());
+    }
     ui_callbacks::wire_popup(&pop, &ui);
     let tray = tray::create_tray();
     apply_loaded_settings(&ui);

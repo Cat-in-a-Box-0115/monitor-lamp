@@ -347,7 +347,8 @@ fn set_dial_mode(mode: u8, app: &str, focus_id: u32) {
         if !f.accepts_choice(mode, app, focus_id, crate::focus::foreground()) {
             return;
         }
-        crate::update_settings(true, |s| apps::set_dial_selection(&mut s.dial_modes, &f.exe, mode));
+        let exe = f.exe.clone();
+        crate::update_settings(true, move |s| apps::set_dial_selection(&mut s.dial_modes, &exe, mode));
     }
     refresh_focus(true);
     crate::ui_do(|ui| crate::show_turn_overrides(ui, &crate::settings()));
