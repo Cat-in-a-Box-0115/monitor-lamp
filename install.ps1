@@ -45,7 +45,11 @@ New-Item -ItemType Directory -Force $dest | Out-Null
 $id = [Guid]::NewGuid().ToString('N')
 $staged = Join-Path $dest "Detent-$id.stage"
 $backup = Join-Path $dest "Detent-$id.backup"
+$shortcutBackup = Join-Path $dest "Detent-$id.lnk.backup"
 $installed = $false
+$registrationTouched = $false
+$keepShortcutBackup = $false
+$run = $null
 $previousProcess = $null
 $previousPath = $null
 $started = $null
@@ -66,6 +70,14 @@ try {
         if (-not $process.WaitForExit(5000)) { throw "Detent did not exit" }
     }
 
+    $hadShortcut = Test-Path -LiteralPath $shortcut
+    if ($hadShortcut) { [IO.File]::Copy($shortcut, $shortcutBackup) }
+    $run = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(
+        'Software\Microsoft\Windows\CurrentVersion\Run', $true)
+    if ($null -eq $run) { throw "Couldn't open the Windows Run key" }
+    $previousRun = $run.GetValue('Detent', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if ($null -ne $previousRun) { $previousRunKind = $run.GetValueKind('Detent') }
+
     if (Test-Path -LiteralPath $exe) {
         [IO.File]::Replace($staged, $exe, $backup)
     } else {
@@ -76,6 +88,7 @@ try {
         throw "Installed Detent executable failed verification"
     }
 
+    $registrationTouched = $true
     $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
     $lnk.TargetPath = $exe
     $lnk.WorkingDirectory = $dest
@@ -83,33 +96,63 @@ try {
     $lnk.Save()
 
     # The app keeps this in sync with its setting afterwards.
-    Set-ItemProperty $runKey 'Detent' "`"$exe`" --hidden"
+    $run.SetValue('Detent', "`"$exe`" --hidden", [Microsoft.Win32.RegistryValueKind]::String)
     $started = Start-Process $exe -PassThru
     if ($started.WaitForExit(1000)) {
         throw "Detent exited during startup (exit code $($started.ExitCode))"
     }
 } catch {
-    if ($null -ne $started -and -not $started.HasExited) {
-        $started | Stop-Process -Force
-        if (-not $started.WaitForExit(5000)) {
-            throw "Detent did not exit during rollback; previous executable is at $backup if present"
+    $executableRestored = $false
+    try {
+        if ($null -ne $started -and -not $started.HasExited) {
+            $started | Stop-Process -Force
+            if (-not $started.WaitForExit(5000)) { throw "Detent did not exit during rollback" }
+        }
+        if (Test-Path -LiteralPath $backup) {
+            if (Test-Path -LiteralPath $exe) {
+                [IO.File]::Replace($backup, $exe, [NullString]::Value)
+            } else {
+                [IO.File]::Move($backup, $exe)
+            }
+        } elseif ($installed) {
+            Remove-Item -LiteralPath $exe -Force
+        }
+        $executableRestored = $true
+    } catch {
+        Write-Warning "Couldn't roll back the executable. The previous executable is at $backup if present. $_"
+    }
+    if ($registrationTouched) {
+        try {
+            if ($hadShortcut) {
+                [IO.File]::Copy($shortcutBackup, $shortcut, $true)
+            } else {
+                [IO.File]::Delete($shortcut)
+            }
+        } catch {
+            $keepShortcutBackup = $hadShortcut
+            Write-Warning "Couldn't roll back the Start Menu shortcut. Its backup is at $shortcutBackup if present. $_"
+        }
+        try {
+            if ($null -eq $previousRun) {
+                $run.DeleteValue('Detent', $false)
+            } else {
+                $run.SetValue('Detent', $previousRun, $previousRunKind)
+            }
+        } catch {
+            Write-Warning "Couldn't roll back the Detent Run value. $_"
         }
     }
-    if (Test-Path -LiteralPath $backup) {
-        if (Test-Path -LiteralPath $exe) {
-            [IO.File]::Replace($backup, $exe, [NullString]::Value)
-        } else {
-            [IO.File]::Move($backup, $exe)
-        }
-    } elseif ($installed) {
-        Remove-Item -LiteralPath $exe -Force
-    }
-    if ($null -ne $previousProcess -and $previousProcess.HasExited -and $previousPath) {
-        Start-Process $previousPath
+    if ($executableRestored -and $null -ne $previousProcess -and $previousProcess.HasExited -and $previousPath) {
+        try { Start-Process $previousPath }
+        catch { Write-Warning "Couldn't restart $previousPath. $_" }
     }
     throw
 } finally {
+    if ($null -ne $run) { $run.Dispose() }
     Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+    if (-not $keepShortcutBackup) {
+        Remove-Item -LiteralPath $shortcutBackup -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
