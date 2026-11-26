@@ -1128,7 +1128,7 @@ fn scheduler() {
             if tick % 30 == 0 {
                 let recovering = a.settings.lock().unwrap().recovering();
                 if recovering {
-                    if let Ok(recovered) = settings::read_existing(&settings::file()) {
+                    if let Ok(recovered) = settings::retry_load() {
                         ui_do(move |ui| recover_settings(ui, recovered));
                     }
                 }
@@ -1173,11 +1173,6 @@ fn main() {
         return;
     }
 
-    match settings::migrate_from(&settings::old_file(), &settings::file()) {
-        Ok(true) => log("settings: copied from Monitor Lamp"),
-        Ok(false) => {}
-        Err(e) => log(&format!("settings: couldn't copy from Monitor Lamp: {e}")),
-    }
     let (st, err) = settings::load();
     log(&match &err {
         Some(e) => format!("settings: defaults ({e})"),

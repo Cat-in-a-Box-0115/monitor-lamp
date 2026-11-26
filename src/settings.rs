@@ -174,7 +174,7 @@ pub fn migrate_from(old: &std::path::Path, new: &std::path::Path) -> std::io::Re
     }
     let mut source = match std::fs::File::open(old) {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !file_present(old)? => return Ok(false),
         Err(e) => return Err(e),
     };
     if let Some(dir) = new.parent() {
@@ -199,11 +199,11 @@ pub fn file() -> PathBuf {
 
 /// The settings, plus why they fell back to defaults if they did
 pub fn load() -> (Settings, Option<String>) {
-    load_from(&file())
+    load_from(&old_file(), &file())
 }
 
-fn load_from(path: &Path) -> (Settings, Option<String>) {
-    match read_existing(path) {
+fn load_from(old: &Path, path: &Path) -> (Settings, Option<String>) {
+    match read_profile(old, path) {
         Ok(s) => (s, None),
         Err(e) if e.kind() == io::ErrorKind::NotFound
             && std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
@@ -212,6 +212,16 @@ fn load_from(path: &Path) -> (Settings, Option<String>) {
         }
         Err(e) => (Settings::default(), Some(format!("{}: {e}", path.display()))),
     }
+}
+
+pub fn retry_load() -> io::Result<Settings> {
+    read_profile(&old_file(), &file())
+}
+
+fn read_profile(old: &Path, path: &Path) -> io::Result<Settings> {
+    migrate_from(old, path)
+        .map_err(|e| io::Error::other(format!("Could not import {}: {e}", old.display())))?;
+    read_existing(path)
 }
 
 pub fn read_existing(path: &Path) -> io::Result<Settings> {
@@ -551,12 +561,13 @@ mod tests {
     fn first_run_is_writable_but_unreadable_settings_hold_edits_until_recovery() {
         let d = tmp("recovery");
         let path = d.join("settings.json");
-        let (settings, error) = load_from(&path);
+        let legacy = d.join("legacy.json");
+        let (settings, error) = load_from(&legacy, &path);
         assert!(error.is_none());
         assert!(Live::new(settings, false).writable().is_some());
 
         std::fs::write(&path, "{").unwrap();
-        let (settings, error) = load_from(&path);
+        let (settings, error) = load_from(&legacy, &path);
         assert!(error.is_some());
         let mut live = Live::new(settings, true);
         live.set_brightness(20);
@@ -595,7 +606,7 @@ mod tests {
         std::fs::write(&backup, "{").unwrap();
 
         assert!(!migrate_from(&legacy, &path).unwrap());
-        let (settings, error) = load_from(&path);
+        let (settings, error) = load_from(&legacy, &path);
         assert!(error.is_some());
         let mut live = Live::new(settings, true);
         live.set_brightness(42);
@@ -611,6 +622,29 @@ mod tests {
         assert_eq!(read_existing(&path).unwrap().token, "original");
         save_to(&path, live.writable().unwrap()).unwrap();
         assert_eq!(read_existing(&path).unwrap().user_brightness, Some(42));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_legacy_import_holds_brightness_until_the_profile_is_readable() {
+        let dir = tmp("migration-recovery");
+        let old = dir.join("Monitor Lamp").join("settings.json");
+        let path = dir.join("Detent").join("settings.json");
+        std::fs::create_dir_all(&old).unwrap();
+        let (settings, error) = load_from(&old, &path);
+        assert!(error.is_some());
+        let mut live = Live::new(settings, true);
+        live.set_brightness(45);
+        assert!(live.writable().is_none());
+        assert!(!path.exists());
+
+        std::fs::remove_dir(&old).unwrap();
+        std::fs::write(&old, r#"{"token":"legacy"}"#).unwrap();
+        assert_eq!(live.recover(read_profile(&old, &path).unwrap()), Some(true));
+        save_to(&path, live.writable().unwrap()).unwrap();
+        let saved = read_existing(&path).unwrap();
+        assert_eq!(saved.token, "legacy");
+        assert_eq!(saved.user_brightness, Some(45));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
