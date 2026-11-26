@@ -16,8 +16,9 @@ use windows_sys::Win32::Security::{
     SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, MoveFileExW, ReplaceFileW, CREATE_NEW, FILE_ATTRIBUTE_ENCRYPTED,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    CreateFileW, DuplicateEncryptionInfoFile, GetFinalPathNameByHandleW, MoveFileExW, ReplaceFileW,
+    CREATE_NEW, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, VOLUME_NAME_DOS,
 };
 
 struct Descriptor(PSECURITY_DESCRIPTOR);
@@ -57,6 +58,7 @@ impl Drop for Descriptor {
 pub(super) struct Destination {
     existing: Option<(Descriptor, *mut ACL)>,
     encrypted: bool,
+    legacy_efs_path: Option<Vec<u16>>,
 }
 
 impl Destination {
@@ -74,9 +76,11 @@ impl Destination {
         if error != 0 {
             return Err(io::Error::from_raw_os_error(error as i32));
         }
+        let encrypted = metadata.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0;
         Ok(Self {
             existing: Some((descriptor, dacl)),
-            encrypted: metadata.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0,
+            encrypted,
+            legacy_efs_path: encrypted.then(|| final_path(source)).transpose()?,
         })
     }
 
@@ -87,10 +91,12 @@ impl Destination {
                 if !metadata.is_file() || attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                     return Err(io::Error::other("Settings must be a regular file"));
                 }
-                Ok(Self { existing: Some(Descriptor::read(path)?), encrypted: attributes & FILE_ATTRIBUTE_ENCRYPTED != 0 })
+                Ok(Self { existing: Some(Descriptor::read(path)?), encrypted: attributes & FILE_ATTRIBUTE_ENCRYPTED != 0,
+                    legacy_efs_path: None })
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self {
                 existing: None, encrypted: fs::metadata(dir)?.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0,
+                legacy_efs_path: None,
             }),
             Err(e) => Err(e),
         }
@@ -146,9 +152,23 @@ impl Destination {
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
-        let path = wide_path(path)?;
+        let wide = wide_path(path)?;
+        if let Some(source) = &self.legacy_efs_path {
+            let status = unsafe {
+                DuplicateEncryptionInfoFile(source.as_ptr(), wide.as_ptr(), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, &security)
+            };
+            if status != 0 {
+                return Err(io::Error::from_raw_os_error(status as i32));
+            }
+            // EFS creates the stage with the source's keys and the supplied DACL before we write any bytes.
+            let result = fs::OpenOptions::new().access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES).share_mode(0).open(path);
+            if result.is_err() {
+                let _ = fs::remove_file(path);
+            }
+            return result;
+        }
         let handle = unsafe {
-            CreateFileW(path.as_ptr(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, &security, CREATE_NEW, attributes, null_mut())
+            CreateFileW(wide.as_ptr(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, &security, CREATE_NEW, attributes, null_mut())
         };
         if handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
@@ -187,6 +207,23 @@ pub(super) fn open_source(path: &Path) -> io::Result<File> {
     fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
 }
 
+fn final_path(file: &File) -> io::Result<Vec<u16>> {
+    // Resolve the path from the still-open source, including any directory junctions.
+    let mut path = vec![0; 260];
+    loop {
+        let length = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS)
+        } as usize;
+        if length == 0 { return Err(io::Error::last_os_error()); }
+        if length < path.len() {
+            path.truncate(length + 1);
+            return Ok(path);
+        }
+        path.resize(length + 1, 0);
+    }
+}
+
 pub(super) fn publish_new(staged: &Path, path: &Path) -> io::Result<()> {
     let staged = wide_path(staged)?;
     let path = wide_path(path)?;
@@ -218,6 +255,9 @@ mod tests {
     use crate::settings::{save_to, tests::tmp, Settings};
     use std::io::Write;
     use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FreeEncryptionCertificateHashList, QueryUsersOnEncryptedFile, ENCRYPTION_CERTIFICATE_HASH_LIST,
+    };
 
     fn dacl(path: &Path) -> Vec<u16> {
         let (descriptor, _) = Descriptor::read(path).unwrap();
@@ -248,6 +288,44 @@ mod tests {
         assert!(crate::settings::migrate_from(&legacy, &target).unwrap());
         assert_eq!(dacl(&target), dacl(&legacy));
         assert_eq!(fs::read(&target).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a legacy JSON fixture encrypted for at least two EFS users"]
+    fn migration_preserves_efs_readers() {
+        fn reader_certificates(path: &Path) -> Vec<Vec<u8>> {
+            struct CertificateList(*mut ENCRYPTION_CERTIFICATE_HASH_LIST);
+            impl Drop for CertificateList {
+                fn drop(&mut self) {
+                    if !self.0.is_null() { unsafe { FreeEncryptionCertificateHashList(self.0) }; }
+                }
+            }
+            let path = wide_path(path).unwrap();
+            let mut readers = CertificateList(null_mut());
+            let status = unsafe { QueryUsersOnEncryptedFile(path.as_ptr(), &mut readers.0) };
+            assert_eq!(status, 0);
+            assert!(!readers.0.is_null());
+            let readers = unsafe { &*readers.0 };
+            assert!(readers.nCert_Hash > 0 && !readers.pUsers.is_null());
+            let entries = unsafe { std::slice::from_raw_parts(readers.pUsers, readers.nCert_Hash as usize) };
+            let mut certificates: Vec<_> = entries.iter().map(|&entry| unsafe {
+                let hash = &*(*entry).pHash;
+                std::slice::from_raw_parts(hash.pbData, hash.cbData as usize).to_vec()
+            }).collect();
+            certificates.sort_unstable();
+            certificates.dedup();
+            certificates
+        }
+
+        let legacy = std::path::PathBuf::from(std::env::var_os("DETENT_EFS_TEST_SOURCE").unwrap());
+        let readers = reader_certificates(&legacy);
+        assert!(readers.len() >= 2);
+        let dir = tmp("windows-migration-efs");
+        let target = dir.join("settings.json");
+        assert!(crate::settings::migrate_from(&legacy, &target).unwrap());
+        assert_eq!(reader_certificates(&target), readers);
+        assert!(fs::read(&target).unwrap() == fs::read(&legacy).unwrap());
         fs::remove_dir_all(dir).unwrap();
     }
 
