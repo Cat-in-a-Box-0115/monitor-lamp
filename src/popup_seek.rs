@@ -17,14 +17,19 @@ impl SeekRange {
     }
 
     pub fn milliseconds(self) -> (u32, u32) {
-        let ms = |ticks: i64| {
-            u32::try_from(ticks.saturating_sub(self.start).max(0) / TICKS_PER_MS).unwrap_or(u32::MAX)
-        };
-        (ms(self.first), ms(self.last))
+        (self.position_ms(self.first), self.position_ms(self.last))
     }
 
     pub fn target(self, position_ms: u32) -> i64 {
-        self.start.saturating_add(i64::from(position_ms) * TICKS_PER_MS).clamp(self.first, self.last)
+        self.clamp_target(self.start.saturating_add(i64::from(position_ms) * TICKS_PER_MS))
+    }
+
+    pub fn clamp_target(self, target_ticks: i64) -> i64 {
+        target_ticks.clamp(self.first, self.last)
+    }
+
+    fn position_ms(self, ticks: i64) -> u32 {
+        u32::try_from(ticks.saturating_sub(self.start).max(0) / TICKS_PER_MS).unwrap_or(u32::MAX)
     }
 
     fn clamp(self, position_ms: u32) -> u32 {
@@ -44,9 +49,16 @@ pub struct Timeline {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seek {
-    pub position_ms: u32,
+    pub target_ticks: i64,
     pub track_id: u32,
     pub request_id: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Preview {
+    seek: Seek,
+    playing: bool,
+    measured_at: Instant,
 }
 
 impl Timeline {
@@ -60,7 +72,7 @@ impl Timeline {
 pub struct Scrubber {
     current: Option<Timeline>,
     dragging: Option<Timeline>,
-    pending: Option<(u64, Timeline)>,
+    pending: Option<Preview>,
     next_request: u64,
 }
 
@@ -68,8 +80,8 @@ impl Scrubber {
     pub fn update(&mut self, timeline: Option<Timeline>, confirmed: Option<u64>) {
         self.current = timeline.filter(|t| t.track_id != 0);
         if self.current.is_none() { self.cancel(); }
-        if let Some((id, preview)) = self.pending {
-            if confirmed == Some(id) || self.current.is_none_or(|t| t.track_id != preview.track_id) {
+        if let Some(preview) = self.pending {
+            if confirmed == Some(preview.seek.request_id) || self.current.is_none_or(|t| t.track_id != preview.seek.track_id) {
                 self.pending = None;
             }
         }
@@ -84,7 +96,7 @@ impl Scrubber {
     pub fn cancel(&mut self) { self.dragging = None; }
 
     pub fn reject(&mut self, request_id: u64) {
-        if self.pending.is_some_and(|(id, _)| id == request_id) {
+        if self.pending.is_some_and(|p| p.seek.request_id == request_id) {
             self.pending = None;
         }
     }
@@ -92,17 +104,24 @@ impl Scrubber {
     pub fn display(&self, now: Instant) -> Option<(SeekRange, u32)> {
         if self.dragging.is_some() { return None; }
         let timeline = self.current?;
-        let position = self.pending.map_or(timeline, |(_, preview)| preview).position_at(now);
-        Some((timeline.range, timeline.range.clamp(position)))
+        let range = timeline.range;
+        let position = if let Some(preview) = self.pending {
+            let elapsed = if preview.playing { now.saturating_duration_since(preview.measured_at).as_millis() } else { 0 };
+            let elapsed_ticks = i64::try_from(elapsed * TICKS_PER_MS as u128).unwrap_or(i64::MAX);
+            range.position_ms(range.clamp_target(preview.seek.target_ticks.saturating_add(elapsed_ticks)))
+        } else {
+            range.clamp(timeline.position_at(now))
+        };
+        Some((range, position))
     }
 
     pub fn release(&mut self, position_ms: u32, now: Instant) -> Option<Seek> {
         let drag = self.dragging.take()?;
         let current = self.current.filter(|t| t.track_id == drag.track_id)?;
-        let position_ms = current.range.clamp(drag.range.clamp(position_ms));
         self.next_request = self.next_request.wrapping_add(1);
-        self.pending = Some((self.next_request, Timeline { position_ms, measured_at: now, ..current }));
-        Some(Seek { position_ms, track_id: current.track_id, request_id: self.next_request })
+        let seek = Seek { target_ticks: drag.range.target(position_ms), track_id: current.track_id, request_id: self.next_request };
+        self.pending = Some(Preview { seek, playing: current.playing, measured_at: now });
+        Some(seek)
     }
 }
 
@@ -129,7 +148,7 @@ mod tests {
         assert_eq!(seek.release(2000, now), None);
         assert_eq!(seek.display(now + Duration::from_secs(5)), Some((second.range, 1000)));
         seek.start();
-        assert_eq!(seek.release(5000, now).unwrap().position_ms, 3000);
+        assert_eq!(seek.release(5000, now).unwrap().target_ticks, 3000 * TICKS_PER_MS);
         seek.start();
         seek.update(None, None);
         assert!(!seek.visible());
@@ -163,6 +182,26 @@ mod tests {
     }
 
     #[test]
+    fn sliding_origin_preserves_the_selected_absolute_time() {
+        let now = Instant::now();
+        let ticks = |ms: i64| ms * TICKS_PER_MS;
+        let original = SeekRange::new(ticks(10_000), ticks(50_000), ticks(12_000), ticks(50_000)).unwrap();
+        let slid = SeekRange::new(ticks(20_000), ticks(60_000), ticks(20_000), ticks(60_000)).unwrap();
+        let initial = Timeline { track_id: 1, range: original, position_ms: 4000, playing: false, measured_at: now };
+        let mut scrubber = Scrubber::default();
+        scrubber.update(Some(initial), None);
+        scrubber.start();
+        scrubber.update(Some(Timeline { range: slid, ..initial }), None);
+        let seek = scrubber.release(25_000, now).unwrap();
+        assert_eq!(slid.clamp_target(seek.target_ticks), ticks(35_000));
+        assert_eq!(scrubber.display(now), Some((slid, 15_000)));
+        let advanced = SeekRange::new(ticks(21_000), ticks(61_000), ticks(37_000), ticks(61_000)).unwrap();
+        scrubber.update(Some(Timeline { range: advanced, ..initial }), None);
+        assert_eq!(advanced.clamp_target(seek.target_ticks), ticks(37_000));
+        assert_eq!(scrubber.display(now), Some((advanced, 16_000)));
+    }
+
+    #[test]
     fn limited_seek_range_clamps_display_release_and_dispatch() {
         let start = 100_000_000;
         let end = 180_000_000;
@@ -181,7 +220,9 @@ mod tests {
         seek.start();
         let shifted = SeekRange::new(start, end, 130_000_000, 170_000_000).unwrap();
         seek.update(Some(Timeline { range: shifted, ..initial }), None);
-        assert_eq!(seek.release(1700, now).unwrap().position_ms, 3000);
-        assert_eq!(shifted.target(1700), 130_000_000);
+        let target = seek.release(1700, now).unwrap().target_ticks;
+        assert_eq!(target, 117_000_000);
+        assert_eq!(shifted.clamp_target(target), 130_000_000);
+        assert_eq!(seek.display(now), Some((shifted, 3000)));
     }
 }

@@ -79,8 +79,11 @@ static SELECTED: Mutex<Option<SelectedTrack>> = Mutex::new(None);
 #[derive(Clone, Copy)]
 enum MediaCommand {
     Key(MediaKey, Option<u32>),
-    Seek { position_ms: u32, track_id: u32, request_id: Option<u64> },
+    Seek { target: SeekTarget, track_id: u32, request_id: Option<u64> },
 }
+
+#[derive(Clone, Copy)]
+enum SeekTarget { RelativeMs(u32), AbsoluteTicks(i64) }
 
 static COMMANDS: OnceLock<mpsc::SyncSender<MediaCommand>> = OnceLock::new();
 
@@ -543,11 +546,11 @@ pub fn key_for(k: MediaKey, expected_track: Option<u32>) {
 }
 
 pub fn seek(position_ms: u32, expected_track: u32) {
-    queue_command(MediaCommand::Seek { position_ms, track_id: expected_track, request_id: None });
+    queue_command(MediaCommand::Seek { target: SeekTarget::RelativeMs(position_ms), track_id: expected_track, request_id: None });
 }
 
 pub fn seek_popup(seek: Seek) -> bool {
-    queue_command(MediaCommand::Seek { position_ms: seek.position_ms, track_id: seek.track_id, request_id: Some(seek.request_id) })
+    queue_command(MediaCommand::Seek { target: SeekTarget::AbsoluteTicks(seek.target_ticks), track_id: seek.track_id, request_id: Some(seek.request_id) })
 }
 
 fn queue_command(command: MediaCommand) -> bool {
@@ -591,7 +594,7 @@ fn dispatch_command(command: MediaCommand) -> Option<SeekReadback> {
             return None;
         }
     }
-    let seek = if let MediaCommand::Seek { position_ms, request_id, .. } = command {
+    let seek = if let MediaCommand::Seek { target, request_id, .. } = command {
         if s.GetPlaybackInfo().and_then(|info| info.Controls())
             .and_then(|controls| controls.IsPlaybackPositionEnabled()) != Ok(true) {
             return None;
@@ -604,7 +607,11 @@ fn dispatch_command(command: MediaCommand) -> Option<SeekReadback> {
         {
             return None;
         }
-        let target = available_seek_range(&t, start.Duration, end.Duration)?.target(position_ms);
+        let range = available_seek_range(&t, start.Duration, end.Duration)?;
+        let target = match target {
+            SeekTarget::RelativeMs(ms) => range.target(ms),
+            SeekTarget::AbsoluteTicks(ticks) => range.clamp_target(ticks),
+        };
         Some((target, request_id, t.LastUpdatedTime().ok().map(|t| t.UniversalTime), t.Position().ok().map(|p| p.Duration)))
     } else {
         None
