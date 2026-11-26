@@ -188,7 +188,11 @@ pub fn migrate_from(old: &std::path::Path, new: &std::path::Path) -> std::io::Re
     parse_json(&bytes)?;
     let dir = settings_parent(new);
     std::fs::create_dir_all(dir)?;
-    match write_staged(dir, #[cfg(windows)] &protection, &bytes, |temp| publish_new(temp, new)) {
+    #[cfg(windows)]
+    let result = protection.migrate(dir, new, &bytes);
+    #[cfg(not(windows))]
+    let result = write_staged(dir, &bytes, |temp| publish_new(temp, new));
+    match result {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
         Err(e) => Err(e),
@@ -432,16 +436,20 @@ fn save_to(path: &Path, s: &Settings) -> io::Result<()> {
     write_staged(dir, &bytes, |temp| std::fs::rename(temp, path))
 }
 
+fn next_stage_path(dir: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".detent-settings-{}-{id}.tmp", std::process::id()))
+}
+
 fn write_staged(
     dir: &Path,
     #[cfg(windows)] protection: &windows_save::Destination,
     bytes: &[u8],
     publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let (temp, mut file) = loop {
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let temp = dir.join(format!(".detent-settings-{}-{id}.tmp", std::process::id()));
+        let temp = next_stage_path(dir);
         #[cfg(windows)]
         let stage = protection.stage(&temp);
         #[cfg(not(windows))]

@@ -1,5 +1,6 @@
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
+use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -8,18 +9,24 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{LocalFree, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION_1,
-    SE_FILE_OBJECT,
+    SetSecurityInfo, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    InitializeSecurityDescriptor, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, ACL,
-    DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-    SE_DACL_PROTECTED,
+    GetAclInformation, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, InitializeSecurityDescriptor,
+    SetSecurityDescriptorControl, SetSecurityDescriptorDacl, AclSizeInformation, ACL, ACL_SIZE_INFORMATION,
+    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    SECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, DuplicateEncryptionInfoFile, GetFinalPathNameByHandleW, MoveFileExW, ReplaceFileW,
-    CREATE_NEW, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, VOLUME_NAME_DOS,
+    CreateFileW, DuplicateEncryptionInfoFile, FileDispositionInfo, FileRenameInfo,
+    FreeEncryptionCertificateHashList, GetFinalPathNameByHandleW, MoveFileExW, QueryUsersOnEncryptedFile,
+    ReOpenFile, ReplaceFileW, SetFileInformationByHandle, CREATE_NEW, DELETE, ENCRYPTION_CERTIFICATE_HASH_LIST,
+    FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC,
 };
+
+const PRIVATE_DACL: windows_sys::core::PCWSTR = windows_sys::w!("D:P(A;;FA;;;OW)");
 
 struct Descriptor(PSECURITY_DESCRIPTOR);
 
@@ -47,6 +54,24 @@ impl Descriptor {
         }
         Ok((descriptor, dacl))
     }
+
+    fn from_file(file: &File) -> io::Result<(Self, *mut ACL)> {
+        let mut descriptor = Self(null_mut());
+        let mut dacl = null_mut();
+        status(unsafe {
+            GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                null_mut(), null_mut(), &mut dacl, null_mut(), &mut descriptor.0)
+        })?;
+        Ok((descriptor, dacl))
+    }
+
+    fn dacl(&self) -> io::Result<*mut ACL> {
+        let mut present = 0;
+        let mut dacl = null_mut();
+        let mut defaulted = 0;
+        check(unsafe { GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted) })?;
+        Ok(dacl)
+    }
 }
 
 impl Drop for Descriptor {
@@ -67,18 +92,9 @@ impl Destination {
         if !metadata.is_file() {
             return Err(io::Error::other("Legacy settings must be a regular file"));
         }
-        let mut descriptor = Descriptor(null_mut());
-        let mut dacl = null_mut();
-        let error = unsafe {
-            GetSecurityInfo(source.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
-                null_mut(), null_mut(), &mut dacl, null_mut(), &mut descriptor.0)
-        };
-        if error != 0 {
-            return Err(io::Error::from_raw_os_error(error as i32));
-        }
         let encrypted = metadata.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0;
         Ok(Self {
-            existing: Some((descriptor, dacl)),
+            existing: Some(Descriptor::from_file(source)?),
             encrypted,
             legacy_efs_path: encrypted.then(|| final_path(source)).transpose()?,
         })
@@ -116,7 +132,7 @@ impl Destination {
             Some(dacl) => self.stage_with_dacl(path, dacl)?,
             None => {
                 // A protected DACL grants access to the file owner for a new settings file.
-                let private = Descriptor::from_sddl(windows_sys::w!("D:P(A;;FA;;;OW)"))?;
+                let private = Descriptor::from_sddl(PRIVATE_DACL)?;
                 self.stage_file(path, private.0)?
             }
         };
@@ -153,20 +169,6 @@ impl Destination {
             bInheritHandle: 0,
         };
         let wide = wide_path(path)?;
-        if let Some(source) = &self.legacy_efs_path {
-            let status = unsafe {
-                DuplicateEncryptionInfoFile(source.as_ptr(), wide.as_ptr(), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, &security)
-            };
-            if status != 0 {
-                return Err(io::Error::from_raw_os_error(status as i32));
-            }
-            // EFS creates the stage with the source's keys and the supplied DACL before we write any bytes.
-            let result = fs::OpenOptions::new().access_mode(GENERIC_WRITE | FILE_READ_ATTRIBUTES).share_mode(0).open(path);
-            if result.is_err() {
-                let _ = fs::remove_file(path);
-            }
-            return result;
-        }
         let handle = unsafe {
             CreateFileW(wide.as_ptr(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, &security, CREATE_NEW, attributes, null_mut())
         };
@@ -174,6 +176,70 @@ impl Destination {
             return Err(io::Error::last_os_error());
         }
         Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    pub(super) fn migrate(&self, dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let Some(source) = &self.legacy_efs_path else {
+            return super::write_staged(dir, self, bytes, |temp| publish_new(temp, path));
+        };
+        let expected_readers = reader_certificates(source)?;
+        let private = Descriptor::from_sddl(PRIVATE_DACL)?;
+        let private_dacl = private.dacl()?;
+        let legacy_dacl = self.existing.as_ref().map(|(_, acl)| *acl)
+            .filter(|acl| !acl.is_null()).unwrap_or(private_dacl);
+        let security = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: private.0,
+            bInheritHandle: 0,
+        };
+        let stage = loop {
+            let stage = super::next_stage_path(dir);
+            let wide = wide_path(&stage)?;
+            let created = status(unsafe {
+                DuplicateEncryptionInfoFile(source.as_ptr(), wide.as_ptr(), CREATE_NEW, FILE_ATTRIBUTE_NORMAL, &security)
+            });
+            match created {
+                Ok(()) => break stage,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+
+        // The path-based EFS query needs a readable file. Keep this handle open without
+        // delete sharing until the writer has reopened the same object by handle.
+        let guard = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&stage)?;
+        let metadata = guard.metadata()?;
+        if !metadata.is_file() || metadata.len() != 0
+            || metadata.file_attributes() & (FILE_ATTRIBUTE_ENCRYPTED | FILE_ATTRIBUTE_REPARSE_POINT) != FILE_ATTRIBUTE_ENCRYPTED
+        {
+            return Err(io::Error::other("Invalid encrypted settings stage"));
+        }
+        verify_dacl(&guard, private_dacl)?;
+        let actual_readers = final_path(&guard).and_then(|path| reader_certificates(&path));
+
+        let (mut file, rename) = open_migration_handles(guard)?;
+        let result = (|| {
+            if actual_readers? != expected_readers {
+                return Err(io::Error::other("Staged settings have different EFS readers"));
+            }
+            // Acquire the write and rename rights while the stage is private. The
+            // legacy DACL may allow the importing user to read but forbid writes.
+            set_dacl(&file, legacy_dacl)?;
+            verify_dacl(&file, legacy_dacl)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            publish_by_handle(&rename, path)
+        })();
+        if result.is_err() {
+            let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+            unsafe {
+                SetFileInformationByHandle(rename.as_raw_handle(), FileDispositionInfo,
+                    (&disposition as *const FILE_DISPOSITION_INFO).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32);
+            }
+        }
+        result
     }
 
     pub(super) fn replace(&self, staged: &Path, path: &Path) -> io::Result<()> {
@@ -200,6 +266,99 @@ impl Destination {
         }
         result
     }
+}
+
+fn acl_entries(dacl: *const ACL) -> io::Result<Vec<u8>> {
+    if dacl.is_null() {
+        return Err(io::Error::other("Staged settings need a DACL"));
+    }
+    let mut info: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+    check(unsafe {
+        GetAclInformation(dacl, (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32, AclSizeInformation)
+    })?;
+    let header = size_of::<ACL>();
+    let used = info.AclBytesInUse as usize;
+    if used < header || used > unsafe { (*dacl).AclSize as usize } {
+        return Err(io::Error::other("Invalid settings DACL size"));
+    }
+    // The ACL header can describe spare capacity. Compare the actual ACEs in order.
+    Ok(unsafe { std::slice::from_raw_parts(dacl.cast::<u8>().add(header), used - header) }.to_vec())
+}
+
+fn verify_dacl(file: &File, expected: *const ACL) -> io::Result<()> {
+    let (descriptor, actual) = Descriptor::from_file(file)?;
+    let mut control = 0;
+    let mut revision = 0;
+    check(unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) })?;
+    if control & SE_DACL_PROTECTED == 0 || acl_entries(actual)? != acl_entries(expected)? {
+        return Err(io::Error::other("Staged settings have different access rules"));
+    }
+    Ok(())
+}
+
+fn set_dacl(file: &File, dacl: *const ACL) -> io::Result<()> {
+    status(unsafe {
+        SetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(), null_mut(), dacl, null())
+    })
+}
+
+fn open_migration_handles(guard: File) -> io::Result<(File, File)> {
+    let handle = unsafe {
+        ReOpenFile(guard.as_raw_handle(), GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_DELETE, 0)
+    };
+    if handle == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()); }
+    let writer = unsafe { File::from_raw_handle(handle) };
+    // The read guard blocks DELETE. Release it only after obtaining the pinned
+    // writer, then acquire DELETE on that same object for rename and cleanup.
+    drop(guard);
+    let handle = unsafe { ReOpenFile(writer.as_raw_handle(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE, 0) };
+    if handle == INVALID_HANDLE_VALUE { return Err(io::Error::last_os_error()); }
+    Ok((writer, unsafe { File::from_raw_handle(handle) }))
+}
+
+fn publish_by_handle(file: &File, path: &Path) -> io::Result<()> {
+    let name = wide_path(path)?;
+    let name_bytes = name.len() * size_of::<u16>();
+    let size = size_of::<FILE_RENAME_INFO>().max(offset_of!(FILE_RENAME_INFO, FileName) + name_bytes);
+    let size_u32 = u32::try_from(size).map_err(|_| io::Error::other("Settings path too long"))?;
+    // FILE_RENAME_INFO contains a variable-length inline name. Allocate aligned
+    // storage and leave ReplaceIfExists and RootDirectory zeroed.
+    let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    check(unsafe {
+        (*info).FileNameLength = (name_bytes - size_of::<u16>()) as u32;
+        let buffer = std::ptr::addr_of_mut!((*info).FileName).cast::<u16>();
+        std::ptr::copy_nonoverlapping(name.as_ptr(), buffer, name.len());
+        SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfo, info.cast(), size_u32)
+    })
+}
+
+fn reader_certificates(path: &[u16]) -> io::Result<Vec<Vec<u8>>> {
+    struct CertificateList(*mut ENCRYPTION_CERTIFICATE_HASH_LIST);
+    impl Drop for CertificateList {
+        fn drop(&mut self) {
+            if !self.0.is_null() { unsafe { FreeEncryptionCertificateHashList(self.0) }; }
+        }
+    }
+    let mut list = CertificateList(null_mut());
+    status(unsafe { QueryUsersOnEncryptedFile(path.as_ptr(), &mut list.0) })?;
+    let invalid = || io::Error::other("Invalid EFS reader certificate list");
+    let readers = unsafe { list.0.as_ref() }.ok_or_else(invalid)?;
+    if readers.nCert_Hash == 0 || readers.pUsers.is_null() { return Err(invalid()); }
+    let entries = unsafe { std::slice::from_raw_parts(readers.pUsers, readers.nCert_Hash as usize) };
+    let mut certificates = Vec::with_capacity(entries.len());
+    for &entry in entries {
+        let reader = unsafe { entry.as_ref() }.ok_or_else(invalid)?;
+        let hash = unsafe { reader.pHash.as_ref() }.ok_or_else(invalid)?;
+        if hash.cbData == 0 || hash.pbData.is_null() { return Err(invalid()); }
+        certificates.push(unsafe { std::slice::from_raw_parts(hash.pbData, hash.cbData as usize) }.to_vec());
+    }
+    certificates.sort_unstable();
+    certificates.dedup();
+    Ok(certificates)
 }
 
 pub(super) fn open_source(path: &Path) -> io::Result<File> {
@@ -234,6 +393,10 @@ fn check(result: i32) -> io::Result<()> {
     if result == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+fn status(error: u32) -> io::Result<()> {
+    if error == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(error as i32)) }
+}
+
 fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     let mut absolute = std::path::absolute(path)?;
     if absolute.as_os_str().encode_wide().count() >= 248 {
@@ -253,11 +416,7 @@ fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
 mod tests {
     use super::*;
     use crate::settings::{save_to, tests::tmp, Settings};
-    use std::io::Write;
     use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FreeEncryptionCertificateHashList, QueryUsersOnEncryptedFile, ENCRYPTION_CERTIFICATE_HASH_LIST,
-    };
 
     fn dacl(path: &Path) -> Vec<u16> {
         let (descriptor, _) = Descriptor::read(path).unwrap();
@@ -292,39 +451,45 @@ mod tests {
     }
 
     #[test]
+    fn migration_handles_can_write_and_publish_under_a_read_only_dacl() {
+        let dir = tmp("windows-migration-read-only");
+        let stage = dir.join("stage.tmp");
+        let target = dir.join("settings.json");
+        let protection = Destination::inspect(&stage, &dir).unwrap();
+        drop(protection.stage(&stage).unwrap());
+        let guard = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&stage).unwrap();
+        let (mut file, rename) = open_migration_handles(guard).unwrap();
+
+        let read_only = Descriptor::from_sddl(windows_sys::w!("D:P(A;;FRSD;;;OW)")).unwrap();
+        let acl = read_only.dacl().unwrap();
+        set_dacl(&file, acl).unwrap();
+        verify_dacl(&file, acl).unwrap();
+        file.write_all(b"{}").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        publish_by_handle(&rename, &target).unwrap();
+        drop(rename);
+
+        let published = File::open(&target).unwrap();
+        verify_dacl(&published, acl).unwrap();
+        drop(published);
+        assert_eq!(fs::read(&target).unwrap(), b"{}");
+        assert_eq!(fs::OpenOptions::new().write(true).open(&target).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(!stage.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     #[ignore = "requires a legacy JSON fixture encrypted for at least two EFS users"]
     fn migration_preserves_efs_readers() {
-        fn reader_certificates(path: &Path) -> Vec<Vec<u8>> {
-            struct CertificateList(*mut ENCRYPTION_CERTIFICATE_HASH_LIST);
-            impl Drop for CertificateList {
-                fn drop(&mut self) {
-                    if !self.0.is_null() { unsafe { FreeEncryptionCertificateHashList(self.0) }; }
-                }
-            }
-            let path = wide_path(path).unwrap();
-            let mut readers = CertificateList(null_mut());
-            let status = unsafe { QueryUsersOnEncryptedFile(path.as_ptr(), &mut readers.0) };
-            assert_eq!(status, 0);
-            assert!(!readers.0.is_null());
-            let readers = unsafe { &*readers.0 };
-            assert!(readers.nCert_Hash > 0 && !readers.pUsers.is_null());
-            let entries = unsafe { std::slice::from_raw_parts(readers.pUsers, readers.nCert_Hash as usize) };
-            let mut certificates: Vec<_> = entries.iter().map(|&entry| unsafe {
-                let hash = &*(*entry).pHash;
-                std::slice::from_raw_parts(hash.pbData, hash.cbData as usize).to_vec()
-            }).collect();
-            certificates.sort_unstable();
-            certificates.dedup();
-            certificates
-        }
-
         let legacy = std::path::PathBuf::from(std::env::var_os("DETENT_EFS_TEST_SOURCE").unwrap());
-        let readers = reader_certificates(&legacy);
+        let readers = reader_certificates(&wide_path(&legacy).unwrap()).unwrap();
         assert!(readers.len() >= 2);
         let dir = tmp("windows-migration-efs");
         let target = dir.join("settings.json");
         assert!(crate::settings::migrate_from(&legacy, &target).unwrap());
-        assert_eq!(reader_certificates(&target), readers);
+        assert_eq!(reader_certificates(&wide_path(&target).unwrap()).unwrap(), readers);
         assert!(fs::read(&target).unwrap() == fs::read(&legacy).unwrap());
         fs::remove_dir_all(dir).unwrap();
     }
