@@ -151,6 +151,7 @@ export component KnobSettings inherits VerticalLayout {
                     spacing: 8px;
                     SettingsButton {
                         label: "Cancel";
+                        enabled: !root.setup-busy;
                         activate => { root.cancel-wifi(); }
                     }
                     SettingsButton {
@@ -199,6 +200,7 @@ export component KnobSettings inherits VerticalLayout {
                     spacing: 8px;
                     SettingsButton {
                         label: "Cancel";
+                        enabled: !root.setup-busy;
                         activate => { root.cancel-weather(); }
                     }
                     SettingsButton {

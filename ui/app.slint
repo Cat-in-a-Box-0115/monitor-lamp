@@ -686,13 +686,29 @@ export component AppWindow inherits Window {
         if saved { root.clear-weather-draft(); }
     }
 
-    public function clear-wifi-draft() {
+    public function cancel-wifi-setup() {
+        if !root.setup-busy {
+            root.clear-wifi-draft();
+            root.wifi-retry = false;
+            root.provision-result = "";
+        }
+    }
+
+    public function cancel-weather-setup() {
+        if !root.setup-busy {
+            root.clear-weather-draft();
+            root.weather-retry = false;
+            root.weather-result = "";
+        }
+    }
+
+    function clear-wifi-draft() {
         root.wifi-ssid = "";
         root.wifi-password = "";
         root.wifi-editing = false;
     }
 
-    public function clear-weather-draft() {
+    function clear-weather-draft() {
         root.weather-latitude = "";
         root.weather-longitude = "";
         root.weather-editing = false;
@@ -1014,16 +1030,8 @@ export component AppWindow inherits Window {
                         set-knob-colour(index) => { root.set-knob-colour(index); }
                         provision(ssid, password) => { root.provision(ssid, password); }
                         weather-location(latitude, longitude) => { root.weather-location(latitude, longitude); }
-                        cancel-wifi => {
-                            root.clear-wifi-draft();
-                            root.wifi-retry = false;
-                            if !root.setup-busy { root.provision-result = ""; }
-                        }
-                        cancel-weather => {
-                            root.clear-weather-draft();
-                            root.weather-retry = false;
-                            if !root.setup-busy { root.weather-result = ""; }
-                        }
+                        cancel-wifi => { root.cancel-wifi-setup(); }
+                        cancel-weather => { root.cancel-weather-setup(); }
                         ble-scan => { root.ble-scan(); }
                         ble-remember(id) => { root.ble-remember(id); }
                     }

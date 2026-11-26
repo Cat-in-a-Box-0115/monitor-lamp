@@ -28,8 +28,16 @@ fn usb_setup_drafts_survive_submission_failure_and_page_changes() {
     ui.set_weather_latitude("43.65".into());
     ui.set_weather_longitude("-79.38".into());
     ui.set_setup_busy(true);
+    ui.set_provision_result("Waiting for the knob".into());
+    ui.set_weather_result("Waiting for the knob".into());
+    ui.invoke_cancel_wifi_setup();
+    ui.invoke_cancel_weather_setup();
     assert!(ui.get_wifi_editing());
     assert_eq!(ui.get_wifi_password(), "test-password");
+    assert_eq!(ui.get_provision_result(), "Waiting for the knob");
+    assert!(ui.get_weather_editing());
+    assert_eq!(ui.get_weather_longitude(), "-79.38");
+    assert_eq!(ui.get_weather_result(), "Waiting for the knob");
 
     ui.set_settings_page(1);
     ui.set_setup_busy(false);
@@ -44,19 +52,21 @@ fn usb_setup_drafts_survive_submission_failure_and_page_changes() {
     assert_eq!(ui.get_weather_longitude(), "-79.38");
 
     ui.invoke_finish_wifi_setup(true);
-    ui.invoke_clear_weather_draft();
+    ui.invoke_cancel_weather_setup();
     assert!(!ui.get_wifi_editing());
     assert!(ui.get_wifi_ssid().is_empty());
     assert!(ui.get_wifi_password().is_empty());
     assert!(!ui.get_weather_editing());
     assert!(ui.get_weather_latitude().is_empty());
     assert!(ui.get_weather_longitude().is_empty());
+    assert!(ui.get_weather_result().is_empty());
 
     ui.set_wifi_editing(true);
     ui.set_wifi_password("second-password".into());
-    ui.invoke_clear_wifi_draft();
+    ui.invoke_cancel_wifi_setup();
     assert!(!ui.get_wifi_editing());
     assert!(ui.get_wifi_password().is_empty());
+    assert!(ui.get_provision_result().is_empty());
 }
 
 #[test]
