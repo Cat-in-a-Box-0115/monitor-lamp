@@ -16,6 +16,8 @@ finally { Pop-Location }
 $src = Join-Path $target 'release\detent.exe'
 $dest = Join-Path $env:LOCALAPPDATA 'Programs\Detent'
 $exe = Join-Path $dest 'Detent.exe'
+$rollbackDir = Join-Path $dest 'target'
+$rollbackExe = Join-Path $rollbackDir 'Detent.exe'
 $programs = [Environment]::GetFolderPath('Programs')
 $shortcut = Join-Path $programs 'Detent.lnk'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -157,7 +159,17 @@ try {
         $restartAttempted = $true
         $restarted = $null
         try {
-            $restarted = Start-Process $previousPath -PassThru
+            $restartPath = $previousPath
+            if ([IO.Path]::GetFileName($previousPath) -ieq 'Detent.exe' -and
+                -not $previousPath.Contains('\target\')) {
+                # Older Detent builds skip Run registration when launched from a build path.
+                # Use that behavior for the whole rollback session, including delayed profile recovery.
+                New-Item -ItemType Directory -Force $rollbackDir | Out-Null
+                [IO.File]::Delete($rollbackExe)
+                New-Item -ItemType HardLink -Path $rollbackExe -Target $previousPath | Out-Null
+                $restartPath = $rollbackExe
+            }
+            $restarted = Start-Process $restartPath -PassThru
             Wait-RestartWindow $restarted
         } catch {
             Write-Warning "Couldn't restart $previousPath. $_"
@@ -199,5 +211,6 @@ try {
 }
 
 Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $rollbackExe -Force -ErrorAction SilentlyContinue
 Remove-MonitorLamp
 "Installed to $dest and started. Start Menu: Detent"
