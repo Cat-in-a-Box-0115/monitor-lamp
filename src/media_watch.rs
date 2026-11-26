@@ -4,22 +4,23 @@ const ACTIVE_RESCAN: Duration = Duration::from_secs(1);
 const IDLE_RESCAN: Duration = Duration::from_secs(5);
 pub const INITIAL_ART_WAIT: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy)]
 pub struct SeekReadback {
     pub track_id: u32,
     pub request_id: Option<u64>,
     previous_stamp: Option<i64>,
     previous_position: Option<i64>,
     target: i64,
+    superseded: Vec<i64>,
     deadline: Option<Instant>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum SeekUpdate { Waiting, TimedOut, Readback }
+pub enum SeekUpdate { Waiting, Intermediate, TimedOut, Readback }
 
 impl SeekReadback {
     pub fn new(track_id: u32, request_id: Option<u64>, previous_stamp: Option<i64>, previous_position: Option<i64>, target: i64, now: Instant) -> Self {
-        Self { track_id, request_id, previous_stamp, previous_position, target, deadline: Some(now + Duration::from_secs(2)) }
+        Self { track_id, request_id, previous_stamp, previous_position, target, superseded: Vec::new(),
+            deadline: Some(now + Duration::from_secs(2)) }
     }
 
     pub fn awaiting_preview(&self) -> bool {
@@ -27,25 +28,38 @@ impl SeekReadback {
     }
 
     pub fn observe(&mut self, stamp: Option<i64>, position: Option<i64>, now: Instant) -> SeekUpdate {
-        let moved = position.is_some() && position != self.previous_position;
-        let Some(deadline) = self.deadline else {
-            // A timeout releases the preview, but a late position still bypasses the drift filter.
-            return if moved { SeekUpdate::Readback } else { SeekUpdate::Waiting };
-        };
-        if position == Some(self.target) || (moved && stamp > self.previous_stamp) {
-            SeekUpdate::Readback
-        } else if now >= deadline {
+        if position == Some(self.target) { return SeekUpdate::Readback; }
+        // A timeout releases the preview, but a late position still bypasses the drift filter.
+        let mut update = SeekUpdate::Waiting;
+        if let Some(position) = position.filter(|&p| Some(p) != self.previous_position) {
+            if self.deadline.is_none() || stamp > self.previous_stamp {
+                if !self.superseded.iter().any(|&old| position.abs_diff(old) < position.abs_diff(self.target)) {
+                    return SeekUpdate::Readback;
+                }
+                // Publish the intermediate position without retiring the latest request.
+                self.previous_position = Some(position);
+                self.previous_stamp = self.previous_stamp.max(stamp);
+                update = SeekUpdate::Intermediate;
+            }
+        }
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
             self.deadline = None;
             SeekUpdate::TimedOut
         } else {
-            SeekUpdate::Waiting
+            update
         }
     }
 
     /// A seek from the knob can advance the timeline while a popup seek is awaiting readback.
     pub fn after(mut self, previous: Option<Self>) -> Self {
-        if self.request_id.is_none() {
-            self.request_id = previous.filter(|p| p.track_id == self.track_id).and_then(|p| p.request_id);
+        if let Some(mut previous) = previous.filter(|p| p.track_id == self.track_id) {
+            self.request_id = self.request_id.or(previous.request_id);
+            previous.superseded.push(previous.target);
+            previous.superseded.append(&mut self.superseded);
+            // Bound the history to the size of a burst in the media command queue.
+            let excess = previous.superseded.len().saturating_sub(16);
+            previous.superseded.drain(..excess);
+            self.superseded = previous.superseded;
         }
         self
     }
@@ -134,6 +148,25 @@ mod tests {
         assert!(!pending.awaiting_preview());
         assert_eq!(pending.observe(Some(101), Some(old), timeout), SeekUpdate::Waiting);
         assert_eq!(pending.observe(Some(100), Some(target - 20_000), timeout), SeekUpdate::Readback);
+    }
+
+    #[test]
+    fn overlapping_paused_seeks_wait_for_the_latest_position() {
+        let now = Instant::now();
+        let seconds = |s: i64| s * 10_000_000;
+        let timeout = now + Duration::from_secs(2);
+
+        let newest = || SeekReadback::new(7, Some(2), Some(100), Some(seconds(10)), seconds(12), now)
+            .after(Some(SeekReadback::new(7, Some(1), Some(100), Some(seconds(10)), seconds(11), now)));
+        let mut second = newest();
+        assert_eq!(second.observe(Some(101), Some(seconds(11)), now), SeekUpdate::Intermediate);
+        assert_eq!(second.observe(Some(102), Some(seconds(12)), now), SeekUpdate::Readback);
+        assert_eq!(second.request_id, Some(2));
+
+        let mut delayed = newest();
+        assert_eq!(delayed.observe(Some(100), Some(seconds(10)), timeout), SeekUpdate::TimedOut);
+        assert_eq!(delayed.observe(Some(101), Some(seconds(11) + 20_000), timeout), SeekUpdate::Intermediate);
+        assert_eq!(delayed.observe(Some(102), Some(seconds(12) - 20_000), timeout), SeekUpdate::Readback);
     }
 
     #[test]

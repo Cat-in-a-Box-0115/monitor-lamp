@@ -317,7 +317,7 @@ impl MediaEvents {
 
     fn seek_accepted(&self, readback: SeekReadback) {
         let mut pending = self.seek_readback.lock().unwrap();
-        *pending = Some(readback.after(*pending));
+        *pending = Some(readback.after(pending.take()));
         self.wake.signal();
     }
 }
@@ -457,7 +457,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     let seek_readback = match seek_update {
                         SeekUpdate::Readback => readback.take().and_then(|seek| seek.request_id),
                         SeekUpdate::TimedOut => readback.as_mut().and_then(|seek| seek.request_id.take()),
-                        SeekUpdate::Waiting => None,
+                        SeekUpdate::Waiting | SeekUpdate::Intermediate => None,
                     };
                     // A player can replace a placeholder thumbnail without changing tracks.
                     let cached_art = last.as_ref().filter(|l| same_track && l.art_id != 0);
@@ -498,7 +498,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         accent, background, pos_ms, dur_ms, at: Instant::now(), art_id, art_key, art_rgba, art_rgb565 };
                     // Report real changes only: state, track, cover, or the position jumping (a seek).
                     // Compared with what was last *reported*, so small seeks add up and get reported too.
-                    let changed = seek_update == SeekUpdate::Readback || seek_readback.is_some() || match &delivered {
+                    let changed = seek_update != SeekUpdate::Waiting || match &delivered {
                         None => true,
                         Some(l) => {
                             l.playing != m.playing
@@ -522,7 +522,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
 
             let playing = last.as_ref().is_some_and(|m| m.playing);
             let mut delay = rescan_delay(Instant::now(), playing, art_pending_until, retry_art_at);
-            if readback.is_some_and(|seek| seek.awaiting_preview()) { delay = delay.min(Duration::from_millis(100)); }
+            if readback.as_ref().is_some_and(|seek| seek.awaiting_preview()) { delay = delay.min(Duration::from_millis(100)); }
             events.wake.wait(delay);
         }
     });
