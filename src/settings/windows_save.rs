@@ -12,10 +12,11 @@ use windows_sys::Win32::Security::Authorization::{
     SetSecurityInfo, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    GetAclInformation, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, InitializeSecurityDescriptor,
-    SetSecurityDescriptorControl, SetSecurityDescriptorDacl, AclSizeInformation, ACL, ACL_SIZE_INFORMATION,
-    DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-    SECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+    EqualSid, GetAclInformation, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+    GetSecurityDescriptorOwner, InitializeSecurityDescriptor, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl, AclSizeInformation, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DuplicateEncryptionInfoFile, FileDispositionInfo, FileRenameInfo,
@@ -59,7 +60,7 @@ impl Descriptor {
         let mut descriptor = Self(null_mut());
         let mut dacl = null_mut();
         status(unsafe {
-            GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            GetSecurityInfo(file.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
                 null_mut(), null_mut(), &mut dacl, null_mut(), &mut descriptor.0)
         })?;
         Ok((descriptor, dacl))
@@ -71,6 +72,14 @@ impl Descriptor {
         let mut defaulted = 0;
         check(unsafe { GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted) })?;
         Ok(dacl)
+    }
+
+    fn owner(&self) -> io::Result<PSID> {
+        let mut owner = null_mut();
+        let mut defaulted = 0;
+        check(unsafe { GetSecurityDescriptorOwner(self.0, &mut owner, &mut defaulted) })?;
+        if owner.is_null() { return Err(io::Error::other("Settings security descriptor has no owner")); }
+        Ok(owner)
     }
 }
 
@@ -183,10 +192,11 @@ impl Destination {
             return super::write_staged(dir, self, bytes, |temp| publish_new(temp, path));
         };
         let expected_readers = reader_certificates(source)?;
+        let (legacy, legacy_dacl) = self.existing.as_ref()
+            .ok_or_else(|| io::Error::other("Missing legacy settings security descriptor"))?;
         let private = Descriptor::from_sddl(PRIVATE_DACL)?;
         let private_dacl = private.dacl()?;
-        let legacy_dacl = self.existing.as_ref().map(|(_, acl)| *acl)
-            .filter(|acl| !acl.is_null()).unwrap_or(private_dacl);
+        let legacy_dacl = if legacy_dacl.is_null() { private_dacl } else { *legacy_dacl };
         let security = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: private.0,
@@ -215,7 +225,7 @@ impl Destination {
         {
             return Err(io::Error::other("Invalid encrypted settings stage"));
         }
-        verify_dacl(&guard, private_dacl)?;
+        verify_security(&guard, private_dacl, None)?;
         let actual_readers = final_path(&guard).and_then(|path| reader_certificates(&path));
 
         let (mut file, rename) = open_migration_handles(guard)?;
@@ -226,7 +236,7 @@ impl Destination {
             // Acquire the write and rename rights while the stage is private. The
             // legacy DACL may allow the importing user to read but forbid writes.
             set_dacl(&file, legacy_dacl)?;
-            verify_dacl(&file, legacy_dacl)?;
+            verify_security(&file, legacy_dacl, Some(legacy))?;
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
@@ -286,13 +296,19 @@ fn acl_entries(dacl: *const ACL) -> io::Result<Vec<u8>> {
     Ok(unsafe { std::slice::from_raw_parts(dacl.cast::<u8>().add(header), used - header) }.to_vec())
 }
 
-fn verify_dacl(file: &File, expected: *const ACL) -> io::Result<()> {
+fn verify_security(file: &File, expected: *const ACL, legacy: Option<&Descriptor>) -> io::Result<()> {
     let (descriptor, actual) = Descriptor::from_file(file)?;
     let mut control = 0;
     let mut revision = 0;
     check(unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) })?;
     if control & SE_DACL_PROTECTED == 0 || acl_entries(actual)? != acl_entries(expected)? {
         return Err(io::Error::other("Staged settings have different access rules"));
+    }
+    if let Some(legacy) = legacy {
+        // Even identical ACEs can grant different rights when the owner changes.
+        if unsafe { EqualSid(descriptor.owner()?, legacy.owner()?) } == 0 {
+            return Err(io::Error::other("Staged settings have a different owner from the legacy file"));
+        }
     }
     Ok(())
 }
@@ -464,7 +480,7 @@ mod tests {
         let read_only = Descriptor::from_sddl(windows_sys::w!("D:P(A;;FRSD;;;OW)")).unwrap();
         let acl = read_only.dacl().unwrap();
         set_dacl(&file, acl).unwrap();
-        verify_dacl(&file, acl).unwrap();
+        verify_security(&file, acl, None).unwrap();
         file.write_all(b"{}").unwrap();
         file.sync_all().unwrap();
         drop(file);
@@ -472,7 +488,7 @@ mod tests {
         drop(rename);
 
         let published = File::open(&target).unwrap();
-        verify_dacl(&published, acl).unwrap();
+        verify_security(&published, acl, None).unwrap();
         drop(published);
         assert_eq!(fs::read(&target).unwrap(), b"{}");
         assert_eq!(fs::OpenOptions::new().write(true).open(&target).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
@@ -496,13 +512,20 @@ mod tests {
             let dir = tmp("windows-migration-efs");
             (dir.join("settings.json"), Some(dir))
         };
-        assert!(crate::settings::migrate_from(&legacy, &target).unwrap());
-        assert_eq!(reader_certificates(&wide_path(&target).unwrap()).unwrap(), readers);
-        assert!(fs::read(&target).unwrap() == fs::read(&legacy).unwrap());
+        let migration = crate::settings::migrate_from(&legacy, &target);
+        if std::env::var_os("DETENT_EFS_TEST_OWNER_MISMATCH").is_some() {
+            assert!(migration.unwrap_err().to_string().contains("different owner"));
+            assert!(!target.exists());
+        } else {
+            assert!(migration.unwrap());
+            assert_eq!(reader_certificates(&wide_path(&target).unwrap()).unwrap(), readers);
+            assert!(fs::read(&target).unwrap() == fs::read(&legacy).unwrap());
+            if cleanup.is_none() {
+                eprintln!("Retained the migrated EFS fixture at {} for the second account", target.display());
+            }
+        }
         if let Some(dir) = cleanup {
             fs::remove_dir_all(dir).unwrap();
-        } else {
-            eprintln!("Retained the migrated EFS fixture at {} for the second account", target.display());
         }
     }
 
