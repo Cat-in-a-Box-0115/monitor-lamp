@@ -56,6 +56,9 @@ $runCaptured = $false
 $rawValue = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
 $previousProcess = $null
 $previousPath = $null
+$restartPath = $null
+$restartCopyCreated = $false
+$restarted = $null
 $started = $null
 
 try {
@@ -81,7 +84,24 @@ try {
 
     $running = @(Get-Process 'Detent', 'Monitor Lamp', 'monitor-lamp' -ErrorAction SilentlyContinue)
     $previousProcess = $running | Select-Object -First 1
-    if ($null -ne $previousProcess) { $previousPath = $previousProcess.Path }
+    if ($null -ne $previousProcess) {
+        $previousPath = $previousProcess.Path
+        if (-not $previousPath) { throw "Couldn't locate the running app for rollback" }
+        $restartPath = $previousPath
+        if ([IO.Path]::GetFileName($previousPath) -ieq 'Detent.exe' -and
+            -not $previousPath.Contains('\target\')) {
+            # Older builds skip Run registration for the entire session when launched from a build path.
+            # Make a verified copy before stopping the app, including when it runs from another volume.
+            $previousHash = (Get-FileHash -LiteralPath $previousPath -Algorithm SHA256).Hash
+            New-Item -ItemType Directory -Force $rollbackDir | Out-Null
+            [IO.File]::Copy($previousPath, $rollbackExe)
+            $restartCopyCreated = $true
+            if ((Get-FileHash -LiteralPath $rollbackExe -Algorithm SHA256).Hash -ne $previousHash) {
+                throw 'Rollback executable failed verification'
+            }
+            $restartPath = $rollbackExe
+        }
+    }
     $running | Stop-Process -Force
     foreach ($process in $running) {
         if (-not $process.WaitForExit(5000)) { throw "Detent did not exit" }
@@ -143,19 +163,9 @@ try {
         }
     }
     $restartAttempted = $false
-    if ($executableRestored -and $null -ne $previousProcess -and $previousProcess.HasExited -and $previousPath) {
+    if ($executableRestored -and $null -ne $previousProcess -and $previousProcess.HasExited -and $restartPath) {
         $restartAttempted = $true
         try {
-            $restartPath = $previousPath
-            if ([IO.Path]::GetFileName($previousPath) -ieq 'Detent.exe' -and
-                -not $previousPath.Contains('\target\')) {
-                # Older Detent builds skip Run registration when launched from a build path.
-                # Use that behavior for the whole rollback session, including delayed profile recovery.
-                New-Item -ItemType Directory -Force $rollbackDir | Out-Null
-                [IO.File]::Delete($rollbackExe)
-                New-Item -ItemType HardLink -Path $rollbackExe -Target $previousPath | Out-Null
-                $restartPath = $rollbackExe
-            }
             $restarted = Start-Process $restartPath -PassThru
             if ($restarted.WaitForExit(1000)) {
                 throw "Previous app exited during startup (exit code $($restarted.ExitCode))"
@@ -187,6 +197,9 @@ try {
     Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
     if (-not $keepShortcutBackup) {
         Remove-Item -LiteralPath $shortcutBackup -Force -ErrorAction SilentlyContinue
+    }
+    if ($restartCopyCreated -and ($null -eq $restarted -or $restarted.HasExited)) {
+        Remove-Item -LiteralPath $rollbackExe -Force -ErrorAction SilentlyContinue
     }
 }
 
