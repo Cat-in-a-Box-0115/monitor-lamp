@@ -59,6 +59,7 @@ $previousProcess = $null
 $previousPath = $null
 $restartPath = $null
 $rollbackDirCreated = $false
+$keepRollbackCopy = $false
 $restarted = $null
 $started = $null
 
@@ -133,12 +134,14 @@ try {
         throw "Detent exited during startup (exit code $($started.ExitCode))"
     }
 } catch {
+    $newProcessStopped = $false
     $executableRestored = $false
     try {
         if ($null -ne $started -and -not $started.HasExited) {
             $started | Stop-Process -Force
             if (-not $started.WaitForExit(5000)) { throw "Detent did not exit during rollback" }
         }
+        $newProcessStopped = $true
         if (Test-Path -LiteralPath $backup) {
             if (Test-Path -LiteralPath $exe) {
                 [IO.File]::Replace($backup, $exe, [NullString]::Value)
@@ -165,15 +168,22 @@ try {
         }
     }
     $restartAttempted = $false
-    if ($executableRestored -and $null -ne $previousProcess -and $previousProcess.HasExited -and $restartPath) {
-        $restartAttempted = $true
-        try {
-            $restarted = Start-Process $restartPath -PassThru
-            if ($restarted.WaitForExit(1000)) {
-                throw "Previous app exited during startup (exit code $($restarted.ExitCode))"
+    if ($null -ne $previousProcess -and $previousProcess.HasExited -and $restartPath) {
+        $keepRollbackCopy = $restartPath -eq $rollbackExe
+        if ($newProcessStopped -and ($executableRestored -or $keepRollbackCopy)) {
+            $restartAttempted = $true
+            try {
+                $restarted = Start-Process $restartPath -PassThru
+                if ($restarted.WaitForExit(1000)) {
+                    throw "Previous app exited during startup (exit code $($restarted.ExitCode))"
+                }
+                $keepRollbackCopy = $false
+            } catch {
+                Write-Warning "Couldn't restart $previousPath from $restartPath. $_"
             }
-        } catch {
-            Write-Warning "Couldn't restart $previousPath. $_"
+        }
+        if ($keepRollbackCopy) {
+            Write-Warning "The verified rollback executable was retained at $rollbackExe."
         }
     }
     if ($runCaptured -and ($registrationTouched -or $restartAttempted)) {
@@ -200,7 +210,7 @@ try {
     if (-not $keepShortcutBackup) {
         Remove-Item -LiteralPath $shortcutBackup -Force -ErrorAction SilentlyContinue
     }
-    if ($rollbackDirCreated -and ($null -eq $restarted -or $restarted.HasExited)) {
+    if ($rollbackDirCreated -and -not $keepRollbackCopy -and ($null -eq $restarted -or $restarted.HasExited)) {
         Remove-Item -LiteralPath $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
