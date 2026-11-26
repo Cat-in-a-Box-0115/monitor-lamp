@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 const ACTIVE_RESCAN: Duration = Duration::from_secs(1);
 const IDLE_RESCAN: Duration = Duration::from_secs(5);
+const TICKS_PER_SECOND: i64 = 10_000_000;
 pub const INITIAL_ART_WAIT: Duration = Duration::from_secs(5);
 
 pub struct SeekReadback {
@@ -33,7 +34,15 @@ impl SeekReadback {
         let mut update = SeekUpdate::Waiting;
         if let Some(position) = position.filter(|&p| Some(p) != self.previous_position) {
             if self.deadline.is_none() || stamp > self.previous_stamp {
-                if !self.superseded.iter().any(|&old| position.abs_diff(old) < position.abs_diff(self.target)) {
+                // A player that truncates to whole seconds can report closer to a different seek.
+                let distance = |target: i64| {
+                    if position % TICKS_PER_SECOND == 0 {
+                        (position / TICKS_PER_SECOND).abs_diff(target.div_euclid(TICKS_PER_SECOND))
+                    } else {
+                        position.abs_diff(target)
+                    }
+                };
+                if !self.superseded.iter().any(|&old| distance(old) < distance(self.target)) {
                     return SeekUpdate::Readback;
                 }
                 // Publish the intermediate position without retiring the latest request.
@@ -167,6 +176,26 @@ mod tests {
         assert_eq!(delayed.observe(Some(100), Some(seconds(10)), timeout), SeekUpdate::TimedOut);
         assert_eq!(delayed.observe(Some(101), Some(seconds(11) + 20_000), timeout), SeekUpdate::Intermediate);
         assert_eq!(delayed.observe(Some(102), Some(seconds(12) - 20_000), timeout), SeekUpdate::Readback);
+    }
+
+    #[test]
+    fn overlapping_fractional_seeks_handle_whole_second_readbacks() {
+        let now = Instant::now();
+        let timeout = now + Duration::from_secs(2);
+        let ms = |ms: i64| ms * 10_000;
+        let newest = || SeekReadback::new(7, Some(2), Some(100), Some(ms(10_000)), ms(11_900), now)
+            .after(Some(SeekReadback::new(7, Some(1), Some(100), Some(ms(10_000)), ms(12_900), now)));
+
+        let mut pending = newest();
+        assert_eq!(pending.observe(Some(101), Some(ms(12_000)), now), SeekUpdate::Intermediate);
+        assert!(pending.awaiting_preview());
+        assert_eq!(pending.observe(Some(102), Some(ms(11_000)), now), SeekUpdate::Readback);
+        assert_eq!(pending.request_id, Some(2));
+
+        let mut delayed = newest();
+        assert_eq!(delayed.observe(Some(100), Some(ms(10_000)), timeout), SeekUpdate::TimedOut);
+        assert_eq!(delayed.observe(Some(100), Some(ms(12_000)), timeout), SeekUpdate::Intermediate);
+        assert_eq!(delayed.observe(Some(100), Some(ms(11_000)), timeout), SeekUpdate::Readback);
     }
 
     #[test]
