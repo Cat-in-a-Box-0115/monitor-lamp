@@ -486,12 +486,24 @@ mod tests {
         let legacy = std::path::PathBuf::from(std::env::var_os("DETENT_EFS_TEST_SOURCE").unwrap());
         let readers = reader_certificates(&wide_path(&legacy).unwrap()).unwrap();
         assert!(readers.len() >= 2);
-        let dir = tmp("windows-migration-efs");
-        let target = dir.join("settings.json");
+        // An explicit destination lets a second Windows account decrypt the same fixture.
+        let (target, cleanup) = if let Some(path) = std::env::var_os("DETENT_EFS_TEST_DEST") {
+            let path = std::path::PathBuf::from(path);
+            assert!(path.is_absolute() && path.parent().is_some_and(Path::is_dir),
+                "Use an absolute path in an existing disposable directory accessible to both accounts");
+            (path, None)
+        } else {
+            let dir = tmp("windows-migration-efs");
+            (dir.join("settings.json"), Some(dir))
+        };
         assert!(crate::settings::migrate_from(&legacy, &target).unwrap());
         assert_eq!(reader_certificates(&wide_path(&target).unwrap()).unwrap(), readers);
         assert!(fs::read(&target).unwrap() == fs::read(&legacy).unwrap());
-        fs::remove_dir_all(dir).unwrap();
+        if let Some(dir) = cleanup {
+            fs::remove_dir_all(dir).unwrap();
+        } else {
+            eprintln!("Retained the migrated EFS fixture at {} for the second account", target.display());
+        }
     }
 
     #[test]
