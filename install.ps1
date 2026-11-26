@@ -16,8 +16,6 @@ finally { Pop-Location }
 $src = Join-Path $target 'release\detent.exe'
 $dest = Join-Path $env:LOCALAPPDATA 'Programs\Detent'
 $exe = Join-Path $dest 'Detent.exe'
-$rollbackDir = Join-Path $dest 'target'
-$rollbackExe = Join-Path $rollbackDir 'Detent.exe'
 $programs = [Environment]::GetFolderPath('Programs')
 $shortcut = Join-Path $programs 'Detent.lnk'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -48,6 +46,9 @@ $id = [Guid]::NewGuid().ToString('N')
 $staged = Join-Path $dest "Detent-$id.stage"
 $backup = Join-Path $dest "Detent-$id.backup"
 $shortcutBackup = Join-Path $dest "Detent-$id.lnk.backup"
+$rollbackDir = Join-Path $dest "rollback-$id"
+$rollbackTarget = Join-Path $rollbackDir 'target'
+$rollbackExe = Join-Path $rollbackTarget 'Detent.exe'
 $installed = $false
 $registrationTouched = $false
 $keepShortcutBackup = $false
@@ -57,7 +58,7 @@ $rawValue = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
 $previousProcess = $null
 $previousPath = $null
 $restartPath = $null
-$restartCopyCreated = $false
+$rollbackDirCreated = $false
 $restarted = $null
 $started = $null
 
@@ -93,9 +94,10 @@ try {
             # Older builds skip Run registration for the entire session when launched from a build path.
             # Make a verified copy before stopping the app, including when it runs from another volume.
             $previousHash = (Get-FileHash -LiteralPath $previousPath -Algorithm SHA256).Hash
-            New-Item -ItemType Directory -Force $rollbackDir | Out-Null
+            New-Item -ItemType Directory -Path $rollbackDir | Out-Null
+            $rollbackDirCreated = $true
+            New-Item -ItemType Directory -Path $rollbackTarget | Out-Null
             [IO.File]::Copy($previousPath, $rollbackExe)
-            $restartCopyCreated = $true
             if ((Get-FileHash -LiteralPath $rollbackExe -Algorithm SHA256).Hash -ne $previousHash) {
                 throw 'Rollback executable failed verification'
             }
@@ -198,12 +200,11 @@ try {
     if (-not $keepShortcutBackup) {
         Remove-Item -LiteralPath $shortcutBackup -Force -ErrorAction SilentlyContinue
     }
-    if ($restartCopyCreated -and ($null -eq $restarted -or $restarted.HasExited)) {
-        Remove-Item -LiteralPath $rollbackExe -Force -ErrorAction SilentlyContinue
+    if ($rollbackDirCreated -and ($null -eq $restarted -or $restarted.HasExited)) {
+        Remove-Item -LiteralPath $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
 Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
-Remove-Item -LiteralPath $rollbackExe -Force -ErrorAction SilentlyContinue
 Remove-MonitorLamp
 "Installed to $dest and started. Start Menu: Detent"
