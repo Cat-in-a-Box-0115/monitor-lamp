@@ -51,14 +51,16 @@ impl EfsStage {
         // Before acquiring the rename handle we have only the path returned by
         // EFS. Check the empty private file on the same handle used to delete it.
         let file = match fs::OpenOptions::new().access_mode(DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&self.path)
         {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
-        if empty_encrypted_file(&file)? && verify_security(&file, private_dacl, None).is_ok() {
+        if !empty_encrypted_file(&file)? { return Ok(()); }
+        let (descriptor, actual) = Descriptor::from_file(&file)?;
+        if descriptor.has_protected_dacl(actual, private_dacl)? {
             delete_by_handle(&file)?;
         }
         Ok(())
@@ -108,6 +110,14 @@ impl Descriptor {
         let mut defaulted = 0;
         check(unsafe { GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted) })?;
         Ok(dacl)
+    }
+
+    fn has_protected_dacl(&self, actual: *const ACL, expected: *const ACL) -> io::Result<bool> {
+        let mut control = 0;
+        let mut revision = 0;
+        check(unsafe { GetSecurityDescriptorControl(self.0, &mut control, &mut revision) })?;
+        Ok(control & SE_DACL_PROTECTED != 0 && !actual.is_null()
+            && acl_entries(actual)? == acl_entries(expected)?)
     }
 
     fn owner(&self) -> io::Result<PSID> {
@@ -347,10 +357,7 @@ fn acl_entries(dacl: *const ACL) -> io::Result<Vec<u8>> {
 
 fn verify_security(file: &File, expected: *const ACL, legacy: Option<&Descriptor>) -> io::Result<()> {
     let (descriptor, actual) = Descriptor::from_file(file)?;
-    let mut control = 0;
-    let mut revision = 0;
-    check(unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) })?;
-    if control & SE_DACL_PROTECTED == 0 || acl_entries(actual)? != acl_entries(expected)? {
+    if !descriptor.has_protected_dacl(actual, expected)? {
         return Err(io::Error::other("Staged settings have different access rules"));
     }
     if let Some(legacy) = legacy {
@@ -566,7 +573,10 @@ mod tests {
         }
 
         let stage = EfsStage { path: next_stage_path(&dir), rename: None };
-        let mut file = encrypted.stage(&stage.path).unwrap();
+        drop(encrypted.stage(&stage.path).unwrap());
+        let mut file = fs::OpenOptions::new().write(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(&stage.path).unwrap();
+        assert_eq!(stage.discard(acl).unwrap_err().raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
         file.write_all(b"sentinel").unwrap();
         drop(file);
         stage.discard(acl).unwrap();
