@@ -102,11 +102,14 @@ fn popup_focus_routes_keys_to_actions_and_faders() {
         let seek = seek.clone();
         move |position| seek.borrow_mut().push(position)
     });
-    popup.set_seek_duration(200_000.0);
+    popup.set_seek_minimum(5000.0);
+    popup.set_seek_maximum(200_000.0);
     popup.set_seek_position(6000.0);
     popup.set_can_seek(true);
     popup.invoke_focus_first();
     for _ in 0..9 { press(Key::Tab); }
     press(Key::RightArrow);
     assert_eq!(*seek.borrow(), [0.0, 7000.0]);
+    for _ in 0..3 { press(Key::LeftArrow); }
+    assert_eq!(seek.borrow().last(), Some(&5000.0));
 }

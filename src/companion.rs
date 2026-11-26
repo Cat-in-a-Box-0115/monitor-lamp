@@ -194,7 +194,7 @@ fn on_media(m: Option<Media>, show: &(dyn Fn(Option<Media>) + Send + Sync)) {
     let lyrics = playing.lyrics.track(key.clone(), now);
     let source = Msg::MediaSource {
         name: m.as_ref().map(|m| m.source.clone()).unwrap_or_default(),
-        can_seek: m.as_ref().is_some_and(|m| m.can_seek && m.dur_ms != 0),
+        can_seek: m.as_ref().is_some_and(|m| m.seek_range.is_some()),
         accent: m.as_ref().map_or(0xe0a126, |m| m.accent),
         track_id: m.as_ref().map_or(0, |m| m.track_id),
     };

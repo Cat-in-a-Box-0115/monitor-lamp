@@ -2,7 +2,7 @@
 // publishes a media session. Event-driven, with a 1 s resync while playing.
 
 use detent::media_watch::{rescan_delay, SeekReadback, Subscriptions, INITIAL_ART_WAIT};
-use detent::popup_seek::Seek;
+use detent::popup_seek::{Seek, SeekRange};
 use detent::wake::Wake;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +14,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionMediaProperties as Properties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+    GlobalSystemMediaTransportControlsSessionTimelineProperties as TimelineProperties,
 };
 use windows::Media::MediaPlaybackType;
 use windows::Storage::Streams::DataReader;
@@ -29,7 +30,7 @@ pub struct Media {
     pub title: String,
     pub artist: String,
     pub source: String,
-    pub can_seek: bool,
+    pub seek_range: Option<SeekRange>,
     pub track_id: u32,
     pub seek_readback: Option<u64>,
     pub accent: u32,
@@ -232,7 +233,7 @@ struct Reading {
     source: String,
     pos_ms: u32,
     dur_ms: u32,
-    can_seek: bool,
+    seek_range: Option<SeekRange>,
     position_ticks: Option<i64>,
     timeline_stamp: Option<i64>,
     props: Properties,
@@ -253,25 +254,29 @@ fn read_basic(s: &Session, prefs: &detent::settings::Settings,
     let video = props.PlaybackType().and_then(|p| p.Value()).ok() == Some(MediaPlaybackType::Video)
         || playback.as_ref().and_then(|p| p.PlaybackType().and_then(|p| p.Value()).ok()) == Some(MediaPlaybackType::Video);
     let (mut pos_ms, mut dur_ms) = (0u32, 0u32);
-    let (mut position_ticks, mut timeline_stamp) = (None, None);
+    let (mut position_ticks, mut timeline_stamp, mut seek_range) = (None, None, None);
     if let Ok(t) = s.GetTimelineProperties() {
         position_ticks = t.Position().ok().map(|d| d.Duration);
         timeline_stamp = t.LastUpdatedTime().ok().map(|t| t.UniversalTime);
         let pos = position_ticks.unwrap_or(0);
-        let end = t.EndTime().map(|d| d.Duration).unwrap_or(0);
-        let start = t.StartTime().map(|d| d.Duration).unwrap_or(0);
-        let mut pos = pos - start;
+        let end = t.EndTime().ok().map(|d| d.Duration);
+        let start = t.StartTime().ok().map(|d| d.Duration);
+        if let (true, Some(start), Some(end)) = (can_seek, start, end) {
+            seek_range = available_seek_range(&t, start, end);
+        }
+        let start = start.unwrap_or(0);
+        let mut pos = pos.saturating_sub(start);
         // The session reports the position as of LastUpdatedTime; move it on to now while playing
         if playing {
             if let Some(stamp) = timeline_stamp {
-                let since = now_ticks() - stamp;
+                let since = now_ticks().saturating_sub(stamp);
                 if since > 0 && since < 6 * 3600 * 10_000_000 {
-                    pos += since;
+                    pos = pos.saturating_add(since);
                 }
             }
         }
-        dur_ms = ((end - start).max(0) / 10_000) as u32;
-        pos_ms = (pos.max(0) / 10_000) as u32;
+        dur_ms = u32::try_from(end.unwrap_or(0).saturating_sub(start).max(0) / 10_000).unwrap_or(u32::MAX);
+        pos_ms = u32::try_from(pos.max(0) / 10_000).unwrap_or(u32::MAX);
         if dur_ms > 0 {
             pos_ms = pos_ms.min(dur_ms);
         }
@@ -285,7 +290,11 @@ fn read_basic(s: &Session, prefs: &detent::settings::Settings,
         source_info(&id)
     };
     allow_media(kind, video, prefs)
-        .then_some(Reading { playing, title, artist, source, pos_ms, dur_ms, can_seek, position_ticks, timeline_stamp, props })
+        .then_some(Reading { playing, title, artist, source, pos_ms, dur_ms, seek_range, position_ticks, timeline_stamp, props })
+}
+
+fn available_seek_range(t: &TimelineProperties, start: i64, end: i64) -> Option<SeekRange> {
+    SeekRange::new(start, end, t.MinSeekTime().ok()?.Duration, t.MaxSeekTime().ok()?.Duration)
 }
 
 #[derive(Default)]
@@ -421,7 +430,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         on_change(None);
                     }
                 }
-                Some(Reading { playing, title, artist, source, pos_ms, dur_ms, can_seek, position_ticks, timeline_stamp, props }) => {
+                Some(Reading { playing, title, artist, source, pos_ms, dur_ms, seek_range, position_ticks, timeline_stamp, props }) => {
                     let same_track = !source_changed && last.as_ref().is_some_and(|l| {
                         l.title == title && l.artist == artist
                             && (l.dur_ms == 0 || dur_ms == 0 || l.dur_ms.abs_diff(dur_ms) <= 3_000)
@@ -479,7 +488,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     } else {
                         (0, None, None, None, None, 0xe0a126)
                     };
-                    let m = Media { playing, title, artist, source, can_seek, track_id, seek_readback: confirmed.and_then(|seek| seek.request_id),
+                    let m = Media { playing, title, artist, source, seek_range, track_id, seek_readback: confirmed.and_then(|seek| seek.request_id),
                         accent, background, pos_ms, dur_ms, at: Instant::now(), art_id, art_key, art_rgba, art_rgb565 };
                     // Report real changes only: state, track, cover, or the position jumping (a seek).
                     // Compared with what was last *reported*, so small seeks add up and get reported too.
@@ -491,7 +500,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                                 || l.art_id != m.art_id
                                 || l.art_key != m.art_key
                                 || !same_popup_art(&l.art_rgba, &m.art_rgba)
-                                || l.can_seek != m.can_seek
+                                || l.seek_range != m.seek_range
                                 || l.dur_ms != m.dur_ms
                                 || (l.pos_now() as i64 - m.pos_ms as i64).abs() > 1500
                         }
@@ -592,7 +601,7 @@ fn dispatch_command(command: MediaCommand) -> Option<SeekReadback> {
         {
             return None;
         }
-        let target = start.Duration.saturating_add(i64::from(position_ms) * 10_000).min(end.Duration);
+        let target = available_seek_range(&t, start.Duration, end.Duration)?.target(position_ms);
         Some((target, request_id, t.LastUpdatedTime().ok().map(|t| t.UniversalTime)))
     } else {
         None

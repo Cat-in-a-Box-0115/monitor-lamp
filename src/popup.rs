@@ -83,8 +83,10 @@ pub fn set_seek_timeline(p: &Popup, timeline: Option<Timeline>, confirmed: Optio
 }
 
 fn refresh_seek(p: &Popup) {
-    if let Some((duration, position)) = SEEK.with(|seek| seek.borrow().display(Instant::now())) {
-        p.set_seek_duration(duration as f32);
+    if let Some((range, position)) = SEEK.with(|seek| seek.borrow().display(Instant::now())) {
+        let (first, last) = range.milliseconds();
+        p.set_seek_minimum(first as f32);
+        p.set_seek_maximum(last as f32);
         p.set_seek_position(position as f32);
     }
 }

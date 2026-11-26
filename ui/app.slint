@@ -343,7 +343,8 @@ export component Popup inherits Window {
     in property <image> art;
     in property <bool> has-art;
     in property <bool> can-seek;
-    in property <float> seek-duration: 1;
+    in property <float> seek-minimum: 0;
+    in property <float> seek-maximum: 1;
     in-out property <float> seek-position;
     in property <string> knob-text: "no knob";
     in property <string> mic-endpoint;
@@ -497,8 +498,9 @@ export component Popup inherits Window {
                 }
                 if root.can-seek: Fader {
                     keyboard: true;
-                    maximum: root.seek-duration;
-                    step: max(1, min(1000, root.seek-duration / 100));
+                    minimum: root.seek-minimum;
+                    maximum: root.seek-maximum;
+                    step: max(1, min(1000, (root.seek-maximum - root.seek-minimum) / 100));
                     value <=> root.seek-position;
                     text: root.seek-time();
                     started => { root.seek-start(); }

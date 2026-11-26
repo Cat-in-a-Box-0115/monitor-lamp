@@ -487,10 +487,9 @@ fn show_media(ui: &AppWindow, m: Option<media::Media>) {
         *shown = art;
     });
     p.set_has_media(m.is_some());
-    popup::set_seek_timeline(&p, m.as_ref().filter(|media| media.can_seek).map(|media| detent::popup_seek::Timeline {
-        track_id: media.track_id, duration_ms: media.dur_ms, position_ms: media.pos_ms,
-        playing: media.playing, measured_at: media.at,
-    }), m.as_ref().and_then(|media| media.seek_readback));
+    popup::set_seek_timeline(&p, m.as_ref().and_then(|media| media.seek_range.map(|range| detent::popup_seek::Timeline {
+        track_id: media.track_id, range, position_ms: media.pos_ms, playing: media.playing, measured_at: media.at,
+    })), m.as_ref().and_then(|media| media.seek_readback));
     if let Some(m) = m {
         p.set_song(m.title.into());
         p.set_artist(if m.artist.is_empty() { m.source.into() } else { m.artist.into() });
