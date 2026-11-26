@@ -1,7 +1,8 @@
 //! Transport-independent session dispatch, firmware confirmation, and artwork scheduling.
 
+use crate::fw::{app_info, AppInfo};
 use crate::link::{Background, Cover, FwTimeouts, Session, Snapshot};
-use crate::protocol::{Msg, BLE_BACKGROUND_EDGE, COVER_CHUNK, MAX_VERSION, MEDIA_BACKGROUND_EDGE};
+use crate::protocol::{Msg, BLE_BACKGROUND_EDGE, CAP_FW_BUILD_DIGEST, COVER_CHUNK, MAX_VERSION, MEDIA_BACKGROUND_EDGE};
 use crate::setup::{SetupKind, SetupReply, SetupResult};
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -23,8 +24,8 @@ pub enum Out {
     Msg(Msg),
     Setup { msg: Msg, generation: u64, report: SetupReport },
     Media { now: Msg, source: Msg, clear_lyrics: bool, cover: Option<Cover>, background: Option<Background> },
-    /// A new knob firmware image and its version; `report` follows the update
-    Firmware { image: Vec<u8>, version: String, generation: u64, report: Report },
+    /// A new knob firmware image; `report` follows the update
+    Firmware { image: Vec<u8>, generation: u64, report: Report },
 }
 
 type SetupReport = Box<dyn FnOnce(SetupResult) + Send>;
@@ -89,6 +90,7 @@ pub enum FwEvent {
     Progress(usize, usize),
     Rebooting { acknowledged: bool },
     Updated,
+    BuildConfirmed,
     RolledBack(String),
     Unconfirmed(String),
     Failed(String),
@@ -99,30 +101,58 @@ type Report = Box<dyn Fn(FwEvent) + Send>;
 pub struct Confirmation {
     report: Report,
     previous: String,
-    expected: String,
-    last_seen: Option<String>,
+    expected: AppInfo,
+    last_seen: Option<(String, BuildCheck)>,
     pub deadline: Instant,
 }
 
+#[derive(Debug)]
+enum BuildCheck {
+    Version,
+    DigestPending(u32),
+    DigestMismatch,
+    DigestUnavailable,
+}
+
 impl Confirmation {
-    fn observe(&mut self, version: &str) -> bool {
-        if self.expected.len() <= MAX_VERSION && self.previous != self.expected && version == self.expected {
+    fn observe_version(&mut self, version: &str) -> bool {
+        self.last_seen = Some((version.into(), BuildCheck::Version));
+        let expected = &self.expected.version;
+        expected.len() <= MAX_VERSION && self.previous != *expected && version == expected
+    }
+
+    fn observe_digest(&mut self, request_id: u32, elf_sha256: &[u8; 32]) -> bool {
+        let Some((_, check @ BuildCheck::DigestPending(_))) = &mut self.last_seen else { return false; };
+        if !matches!(check, BuildCheck::DigestPending(id) if *id == request_id) { return false; }
+        if *elf_sha256 == [0; 32] || self.expected.elf_sha256 == [0; 32] {
+            *check = BuildCheck::DigestUnavailable;
+        } else if *elf_sha256 == self.expected.elf_sha256 {
             return true;
+        } else {
+            *check = BuildCheck::DigestMismatch;
         }
-        self.last_seen = Some(version.into());
         false
     }
 
     fn expire(&self) -> FwEvent {
-        if self.expected.len() > MAX_VERSION {
-            return FwEvent::Unconfirmed(format!("image version {} exceeds HELLO's {MAX_VERSION}-byte limit; full build identity cannot be checked", self.expected));
-        }
+        let expected = &self.expected.version;
         match &self.last_seen {
-            Some(version) if self.previous == self.expected && version == &self.expected => {
+            Some((_, BuildCheck::DigestPending(_))) => FwEvent::Unconfirmed("the knob did not reply with its build digest".into()),
+            Some((_, BuildCheck::DigestUnavailable)) => FwEvent::Unconfirmed("the image or knob reported an empty build digest".into()),
+            Some((version, BuildCheck::DigestMismatch)) if self.previous != *expected && version == &self.previous && !version.is_empty() => {
+                FwEvent::RolledBack(version.clone())
+            }
+            Some((version, BuildCheck::DigestMismatch)) => {
+                FwEvent::Unconfirmed(format!("the running build digest differs from the selected image ({version})"))
+            }
+            Some((_, BuildCheck::Version)) if expected.len() > MAX_VERSION => {
+                FwEvent::Unconfirmed(format!("image version {expected} exceeds HELLO's {MAX_VERSION}-byte limit; full build identity cannot be checked"))
+            }
+            Some((version, BuildCheck::Version)) if self.previous == *expected && version == expected => {
                 FwEvent::Unconfirmed(format!("both builds report {version}"))
             }
-            Some(version) if !version.is_empty() && version == &self.previous => FwEvent::RolledBack(version.clone()),
-            Some(version) if !version.is_empty() => FwEvent::Unconfirmed(format!("the knob reported {version}")),
+            Some((version, BuildCheck::Version)) if !version.is_empty() && version == &self.previous => FwEvent::RolledBack(version.clone()),
+            Some((version, BuildCheck::Version)) if !version.is_empty() => FwEvent::Unconfirmed(format!("the knob reported {version}")),
             _ => FwEvent::Unconfirmed("no compatible firmware version received after reconnecting".into()),
         }
     }
@@ -131,7 +161,7 @@ impl Confirmation {
 pub fn expire_confirmation(runtime: &impl Runtime, pending: &mut Option<Confirmation>) {
     if pending.as_ref().is_some_and(|p| runtime.now() >= p.deadline) {
         let p = pending.take().unwrap();
-        runtime.log(&format!("knob: confirmation timed out, expected {}, last HELLO version {:?}", p.expected, p.last_seen));
+        runtime.log(&format!("knob: confirmation timed out, expected {}, last observation {:?}", p.expected.version, p.last_seen));
         (p.report)(p.expire());
     }
 }
@@ -265,6 +295,15 @@ fn serve<T: Read + Write, W>(
             return Err(io::Error::new(io::ErrorKind::TimedOut, SetupTimedOut));
         }
         for m in s.poll()? {
+            if let Msg::FwBuildDigest { request_id, elf_sha256 } = m {
+                expire_confirmation(runtime, pending);
+                if transport == Transport::Usb && pending.as_mut().is_some_and(|p| p.observe_digest(request_id, &elf_sha256)) {
+                    let p = pending.take().unwrap();
+                    runtime.log(&format!("knob: reboot confirmed, build digest matches {}", p.expected.version));
+                    (p.report)(FwEvent::BuildConfirmed);
+                }
+                continue;
+            }
             if let Some(result) = setup.as_ref().and_then(|p| p.0.observe(&m)) {
                 setup.take().unwrap().finish(result);
             }
@@ -293,7 +332,7 @@ fn serve<T: Read + Write, W>(
                     artwork.queue(track_id(Some(&source)), cover, background, transport);
                 }
             }
-            Ok(Out::Firmware { image, version, generation: requested, report }) => {
+            Ok(Out::Firmware { image, generation: requested, report }) => {
                 if setup.is_some() {
                     report(FwEvent::Failed("wait for the USB setup to finish".into()));
                     continue;
@@ -310,7 +349,14 @@ fn serve<T: Read + Write, W>(
                     report(FwEvent::Failed("still confirming the previous update".into()));
                     continue;
                 }
-                runtime.log(&format!("knob: updating firmware to {version} ({} bytes)", image.len()));
+                let info = match app_info(&image) {
+                    Ok(info) => info,
+                    Err(error) => {
+                        report(FwEvent::Failed(error));
+                        continue;
+                    }
+                };
+                runtime.log(&format!("knob: updating firmware to {} ({} bytes)", info.version, image.len()));
                 on_conn(None, generation);
                 report(FwEvent::Preparing);
                 let transfer = s.update_firmware(
@@ -328,7 +374,7 @@ fn serve<T: Read + Write, W>(
                         *pending = Some(Confirmation {
                             report,
                             previous: version_before.into(),
-                            expected: version,
+                            expected: info,
                             last_seen: None,
                             deadline: runtime.now() + CONFIRM_TIMEOUT,
                         });
@@ -359,19 +405,28 @@ pub fn run_connection<T: Read + Write, W>(
     pending: &mut Option<Confirmation>,
     promote: &mut impl FnMut() -> Option<W>,
 ) -> io::Result<Option<W>> {
-    let Msg::Hello { version, .. } = &link.hello else { unreachable!() };
-    expire_confirmation(runtime, pending);
-    if transport == Transport::Usb && pending.as_mut().is_some_and(|p| p.observe(version)) {
-        let p = pending.take().unwrap();
-        runtime.log(&format!("knob: reboot confirmed, firmware {version}"));
-        (p.report)(FwEvent::Updated);
-    }
+    let Msg::Hello { version, caps, .. } = &link.hello else { unreachable!() };
     drain(rx);
     let mut current = snap.lock().unwrap().clone();
     let mut artwork = Artwork::default();
     if transport == Transport::Bluetooth { current.time = None; }
-    link.session.send_snapshot(&current)?;
     *generation = generation.wrapping_add(1);
+    expire_confirmation(runtime, pending);
+    if transport == Transport::Usb {
+        if let Some(p) = pending {
+            if caps & CAP_FW_BUILD_DIGEST != 0 {
+                // Tie the reply to this USB session, including when the port reopens before reboot.
+                let request_id = *generation as u32;
+                p.last_seen = Some((version.clone(), BuildCheck::DigestPending(request_id)));
+                link.session.send(&Msg::FwGetBuildDigest { request_id })?;
+            } else if p.observe_version(version) {
+                let p = pending.take().unwrap();
+                runtime.log(&format!("knob: reboot confirmed by version, firmware {version}"));
+                (p.report)(FwEvent::Updated);
+            }
+        }
+    }
+    link.session.send_snapshot(&current)?;
     runtime.log(&format!("knob: connected over {}", transport.label()));
     on_conn(Some(transport), *generation);
     on_msg(link.hello.clone());
@@ -462,7 +517,9 @@ mod tests {
     fn confirmation(previous: &str, expected: &str) -> Confirmation {
         Confirmation {
             report: Box::new(|_| {}),
-            previous: previous.into(), expected: expected.into(), last_seen: None,
+            previous: previous.into(),
+            expected: app_info(&crate::fw::fake_image(expected, "knob_v0", 1024)).unwrap(),
+            last_seen: None,
             deadline: Instant::now() + CONFIRM_TIMEOUT,
         }
     }
@@ -505,17 +562,17 @@ mod tests {
     fn transfer_completion_waits_for_a_different_matching_boot_version() {
         let mut pending = confirmation("255dddd", "new-build");
         assert!(matches!(pending.expire(), FwEvent::Unconfirmed(_)));
-        assert!(!pending.observe("255dddd"));
+        assert!(!pending.observe_version("255dddd"));
         assert!(matches!(pending.expire(), FwEvent::RolledBack(v) if v == "255dddd"));
-        assert!(!pending.observe("other-build"));
+        assert!(!pending.observe_version("other-build"));
         assert!(matches!(pending.expire(), FwEvent::Unconfirmed(_)));
-        assert!(pending.observe("new-build"));
+        assert!(pending.observe_version("new-build"));
     }
 
     #[test]
     fn reinstalling_an_identically_named_build_cannot_prove_success() {
         let mut pending = confirmation("same-name", "same-name");
-        assert!(!pending.observe("same-name"));
+        assert!(!pending.observe_version("same-name"));
         assert!(matches!(pending.expire(), FwEvent::Unconfirmed(reason) if reason.contains("both builds")));
     }
 
@@ -523,8 +580,92 @@ mod tests {
     fn long_build_versions_cannot_be_confirmed_from_a_shared_wire_prefix() {
         let prefix = "123456789012345";
         let mut pending = confirmation(prefix, "123456789012345-build-b");
-        assert!(!pending.observe(prefix));
+        assert!(!pending.observe_version(prefix));
         assert!(matches!(pending.expire(), FwEvent::Unconfirmed(reason) if reason.contains("full build identity")));
+    }
+
+    fn check_reconnect(
+        mut pending: Confirmation, transport: Transport, version: &str, caps: u32, replies: &[Msg],
+    ) -> (Vec<FwEvent>, Vec<Msg>) {
+        let runtime = TestRuntime::new();
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let mut messages = vec![Msg::Hello { proto: crate::protocol::PROTO_VER, version: version.into(), caps }];
+        messages.extend_from_slice(replies);
+        let mut io = ScriptedIo::with_messages(&messages);
+        let link = Verified::open(RecordingIo { input: &mut io.0, output: bytes.clone() },
+            Instant::now() + Duration::from_secs(1)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        let (report, events) = mpsc::channel();
+        pending.report = Box::new(move |event| report.send(event).unwrap());
+        pending.deadline = runtime.now() + CONFIRM_TIMEOUT;
+        let mut pending = Some(pending);
+        run_connection::<_, ()>(&runtime, link, transport, &Mutex::new(Snapshot::default()),
+            &rx, &|_| {}, &|_, _| {}, &mut 1, &mut pending, &mut || None).unwrap();
+        runtime.advance(CONFIRM_TIMEOUT);
+        expire_confirmation(&runtime, &mut pending);
+        let sent = crate::protocol::Decoder::new().push(&bytes.lock().unwrap());
+        (events.try_iter().collect(), sent)
+    }
+
+    #[test]
+    fn usb_reconnect_confirms_the_digest_even_for_a_shared_or_truncated_version() {
+        for (version, expected) in [("same", "same"), ("123456789012345", "123456789012345-build-b")] {
+            let pending = confirmation(version, expected);
+            let reply = Msg::FwBuildDigest { request_id: 2, elf_sha256: pending.expected.elf_sha256 };
+            let (events, sent) = check_reconnect(pending, Transport::Usb, version, CAP_FW_BUILD_DIGEST, &[reply]);
+            assert!(matches!(events.as_slice(), [FwEvent::BuildConfirmed]));
+            assert!(matches!(sent[0], Msg::Hello { caps, .. } if caps & CAP_FW_BUILD_DIGEST != 0));
+            assert!(sent.contains(&Msg::FwGetBuildDigest { request_id: 2 }));
+        }
+    }
+
+    #[test]
+    fn capable_usb_knob_cannot_confirm_by_version_when_digest_is_wrong_or_missing() {
+        let pending = || confirmation("old", "new");
+        let expected = pending().expected.elf_sha256;
+        let mut other_build = expected;
+        other_build[31] ^= 1;
+        for (replies, reason) in [
+            (vec![Msg::FwBuildDigest { request_id: 2, elf_sha256: other_build }], "differs"),
+            (vec![Msg::FwBuildDigest { request_id: 2, elf_sha256: [0; 32] }], "empty"),
+            (vec![Msg::FwBuildDigest { request_id: 1, elf_sha256: expected }], "did not reply"),
+            (vec![], "did not reply"),
+        ] {
+            let (events, _) = check_reconnect(pending(), Transport::Usb, "new", CAP_FW_BUILD_DIGEST, &replies);
+            assert!(matches!(events.as_slice(), [FwEvent::Unconfirmed(text)] if text.contains(reason)));
+        }
+
+        let mut no_image_digest = pending();
+        no_image_digest.expected.elf_sha256 = [0; 32];
+        let reply = Msg::FwBuildDigest { request_id: 2, elf_sha256: expected };
+        let (events, _) = check_reconnect(no_image_digest, Transport::Usb, "new", CAP_FW_BUILD_DIGEST, &[reply]);
+        assert!(matches!(events.as_slice(), [FwEvent::Unconfirmed(text)] if text.contains("empty")));
+    }
+
+    #[test]
+    fn usb_reconnect_with_old_version_and_different_digest_reports_possible_rollback() {
+        let pending = confirmation("old", "new");
+        let mut elf_sha256 = pending.expected.elf_sha256;
+        elf_sha256[0] ^= 1;
+        let reply = Msg::FwBuildDigest { request_id: 2, elf_sha256 };
+        let (events, _) = check_reconnect(pending, Transport::Usb, "old", CAP_FW_BUILD_DIGEST, &[reply]);
+        assert!(matches!(events.as_slice(), [FwEvent::RolledBack(version)] if version == "old"));
+    }
+
+    #[test]
+    fn digest_request_is_gated_by_usb_and_the_reconnected_knobs_capability() {
+        for (transport, caps) in [(Transport::Usb, 0), (Transport::Bluetooth, CAP_FW_BUILD_DIGEST)] {
+            let pending = confirmation("old", "new");
+            let reply = Msg::FwBuildDigest { request_id: 2, elf_sha256: pending.expected.elf_sha256 };
+            let (events, sent) = check_reconnect(pending, transport, "new", caps, &[reply]);
+            assert!(!sent.iter().any(|msg| matches!(msg, Msg::FwGetBuildDigest { .. })));
+            if transport == Transport::Usb {
+                assert!(matches!(events.as_slice(), [FwEvent::Updated]));
+            } else {
+                assert!(matches!(events.as_slice(), [FwEvent::Unconfirmed(_)]));
+            }
+        }
     }
 
     #[test]
@@ -536,7 +677,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let result = Arc::new(Mutex::new(None));
         let reported = result.clone();
-        tx.send(Out::Firmware { image: vec![], version: "new".into(), generation: 1,
+        tx.send(Out::Firmware { image: vec![], generation: 1,
             report: Box::new(move |event| *reported.lock().unwrap() = Some(event)) }).unwrap();
         drop(tx);
         serve::<_, ()>(&TestRuntime::new(), &mut session, &rx, &|_| {}, "old", 2, Transport::Usb, &|_, _| {}, &mut None, &mut || None, Artwork::default()).unwrap();

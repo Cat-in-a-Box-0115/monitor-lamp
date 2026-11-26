@@ -11,6 +11,7 @@ pub const CAP_DIAL_MODE: u32 = 1 << 9;
 pub const CAP_SURFACE_DIAL: u32 = 1 << 12;
 pub const CAP_BLE_ART: u32 = 1 << 10;
 pub const CAP_USB_RESUME: u32 = 1 << 11;
+pub const CAP_FW_BUILD_DIGEST: u32 = 1 << 13;
 
 /// LAMP_STATE `changed` bits: which values the knob just changed
 pub const CHANGED_POWER: u8 = 1;
@@ -138,6 +139,10 @@ pub enum Msg {
     FwEnd,
     /// 0x43, knob -> app
     FwStatus { state: u8, offset: u32, text: String },
+    /// 0x44, app -> knob over USB
+    FwGetBuildDigest { request_id: u32 },
+    /// 0x44, knob -> app over USB
+    FwBuildDigest { request_id: u32, elf_sha256: [u8; 32] },
 }
 
 pub fn encode(m: &Msg) -> Vec<u8> {
@@ -308,6 +313,12 @@ pub fn encode(m: &Msg) -> Vec<u8> {
             w.str(text, MAX_FW_TEXT);
             0x43
         }
+        Msg::FwGetBuildDigest { request_id } => { w.u32(*request_id); 0x44 }
+        Msg::FwBuildDigest { request_id, elf_sha256 } => {
+            w.u32(*request_id);
+            w.0.extend_from_slice(elf_sha256);
+            0x44
+        }
     };
     let len = w.0.len() as u16;
     let mut raw = Vec::with_capacity(w.0.len() + 3);
@@ -406,6 +417,11 @@ fn decode(raw: &[u8]) -> Option<Msg> {
         0x41 => Msg::FwData { offset: r.u32()?, data: r.rest() },
         0x42 => Msg::FwEnd,
         0x43 => Msg::FwStatus { state: r.u8()?, offset: r.u32()?, text: r.str()? },
+        0x44 => {
+            let request_id = r.u32()?;
+            if r.0.is_empty() { Msg::FwGetBuildDigest { request_id } }
+            else { Msg::FwBuildDigest { request_id, elf_sha256: r.take(32)?.try_into().ok()? } }
+        }
         _ => return None,
     };
     r.0.is_empty().then_some(m)
@@ -630,6 +646,37 @@ mod tests {
         for (msg, frame) in vectors {
             assert_eq!(encode(&msg), frame);
             assert_eq!(Decoder::new().push(frame), [msg]);
+        }
+    }
+
+    #[test]
+    fn build_digest_matches_firmware_wire_vectors() {
+        let request_id = 0x0512_0008;
+        let request = Msg::FwGetBuildDigest { request_id };
+        let reply = Msg::FwBuildDigest { request_id, elf_sha256: std::array::from_fn(|i| i as u8) };
+        let request_frame = [0x03, 0x44, 0x04, 0x02, 0x08, 0x03, 0x12, 0x05, 0x00];
+        let reply_frame = [
+            0x03, 0x44, 0x24, 0x02, 0x08, 0x03, 0x12, 0x05, 0x20, 0x01, 0x02, 0x03,
+            0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+            0x1c, 0x1d, 0x1e, 0x1f, 0x00,
+        ];
+        assert_eq!(encode(&request), request_frame);
+        assert_eq!(encode(&reply), reply_frame);
+        let mut decoder = Decoder::new();
+        assert_eq!(decoder.push(&request_frame), [request]);
+        assert!(decoder.push(&reply_frame[..16]).is_empty());
+        assert_eq!(decoder.push(&reply_frame[16..]), [reply]);
+    }
+
+    #[test]
+    fn build_digest_rejects_other_payload_lengths() {
+        for len in [0, 3, 5, 35, 37] {
+            let mut raw = vec![0x44, len, 0];
+            raw.resize(3 + usize::from(len), 0xaa);
+            let mut frame = cobs_encode(&raw);
+            frame.push(0);
+            assert!(Decoder::new().push(&frame).is_empty(), "accepted payload length {len}");
         }
     }
 

@@ -63,6 +63,8 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
 | 0x41 | FW_DATA | app → knob | `offset u32, data[≤1024]` |
 | 0x42 | FW_END | app → knob | (empty) |
 | 0x43 | FW_STATUS | knob → app | `state u8, offset u32, text str[63]`. States: 0 ok, 1 error, 2 done |
+| 0x44 | FW_BUILD_DIGEST | app → knob (USB) | `request_id u32` |
+| 0x44 | FW_BUILD_DIGEST | knob → app (USB) | `request_id u32, elf_sha256[32]`: echoed request ID and raw digest bytes in descriptor order |
 
 ## Rules
 
@@ -160,11 +162,17 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
   3. After the last chunk the app sends FW_END. The knob checks the size and the CRC-32 (IEEE, as in zlib and
      `esp_rom_crc32_le`), marks the new slot to boot, answers FW_STATUS done and reboots.
   4. FW_STATUS error (with `text`) at any point stops the update; the knob keeps running its old firmware.
-  - FW_STATUS done confirms transfer, not the running version. Detent waits up to 60 s for a new session's
-    compatible HELLO to match the image version. If FW_END gets no answer, it performs the same confirmation.
-    An old version suggests rollback; no HELLO or an unexpected version remains unconfirmed. Reinstalling an
-    image with the same reported version also remains unconfirmed, because HELLO cannot identify that build.
-    Image versions longer than HELLO's 15-byte limit remain unconfirmed even if their prefix matches.
+  - After FW_STATUS done or a missing FW_END reply, Detent waits up to 60 s to confirm the running firmware
+    on a new USB session with the same knob. HELLO capability bit 13 (`0x00002000`) advertises FW_BUILD_DIGEST
+    support. If both USB peers advertise it, Detent sends a request and the knob replies with
+    `esp_app_get_description()->app_elf_sha256` after any pending OTA boot validation has passed.
+    Detent checks the reply's request ID and compares the digest to the selected image's
+    `esp_app_desc_t.app_elf_sha256` (32 bytes at file offset 176). A matching nonzero digest confirms which
+    build is running, including when two builds share a version string. Reflashing identical bytes cannot
+    prove a fresh install. A missing, zero or mismatched digest leaves the build unconfirmed.
+  - Firmware without bit 13 uses the HELLO version check. A matching version confirms the update only if it
+    differs from the previously reported version and fits HELLO's 15-byte limit. Seeing the previous version
+    suggests rollback when a different version was expected.
   - The image is the app `.bin` from the ESP-IDF build. Detent checks its image/app-description headers,
     project name `knob_v0`, ESP32-S31 target chip, nonempty version and 4 MiB slot limit before sending.
   - While an update runs, the app sends nothing else. After it, the knob reconnects and gets a new snapshot.

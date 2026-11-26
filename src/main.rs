@@ -554,9 +554,9 @@ fn update_firmware() {
         Ok(i) => i,
         Err(e) => return say(e, false),
     };
-    let version = info.version.clone();
+    let version = info.version;
     let last = std::sync::atomic::AtomicUsize::new(usize::MAX);
-    let started = companion::update_firmware(image, info.version, generation, move |e| match e {
+    let started = companion::update_firmware(image, generation, move |e| match e {
         knob::FwEvent::Preparing => say(format!("Preparing {version}… The knob is erasing its spare slot."), true),
         knob::FwEvent::Progress(a, b) => {
             let pct = a * 100 / b.max(1);
@@ -564,11 +564,12 @@ fn update_firmware() {
                 say(format!("Sending {version}… {pct}%"), true);
             }
         }
-        knob::FwEvent::Rebooting { acknowledged: true } => say("Transfer complete. Waiting for the knob to reboot and report its version…".into(), true),
+        knob::FwEvent::Rebooting { acknowledged: true } => say("Transfer complete. Waiting to check the running firmware…".into(), true),
         knob::FwEvent::Rebooting { acknowledged: false } => {
-            say("Transfer reply missing. Waiting for the knob to reconnect and report its version…".into(), true)
+            say("Transfer reply missing. Waiting to check the running firmware…".into(), true)
         }
         knob::FwEvent::Updated => say(format!("Updated to {version}"), false),
+        knob::FwEvent::BuildConfirmed => say(format!("Running the selected build ({version})"), false),
         knob::FwEvent::RolledBack(previous) => say(format!("Possible rollback: the knob still reports {previous}"), false),
         knob::FwEvent::Unconfirmed(reason) => say(format!("Update unconfirmed: {reason}"), false),
         knob::FwEvent::Failed(text) => say(format!("Update failed: {text}"), false),

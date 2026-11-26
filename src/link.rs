@@ -81,7 +81,7 @@ impl<T: Read + Write> Session<T> {
         let mut s = Session { io, dec: Decoder::new(), peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
         s.send(&Msg::Hello { proto: PROTO_VER, version: env!("CARGO_PKG_VERSION").into(),
             caps: crate::protocol::CAP_MEDIA_EXT | crate::protocol::CAP_DIAL_MODE | crate::protocol::CAP_SURFACE_DIAL
-                | crate::protocol::CAP_USB_RESUME })?;
+                | crate::protocol::CAP_USB_RESUME | crate::protocol::CAP_FW_BUILD_DIGEST })?;
         Ok(s)
     }
 

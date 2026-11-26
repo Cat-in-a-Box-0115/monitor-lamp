@@ -527,13 +527,13 @@ pub fn toggle_mic(endpoint: String) {
 }
 
 /// Sends a firmware image to the knob; false when no knob is connected. `report` follows the update.
-pub fn update_firmware(image: Vec<u8>, version: String, generation: u64, report: impl Fn(FwEvent) + Send + 'static) -> bool {
+pub fn update_firmware(image: Vec<u8>, generation: u64, report: impl Fn(FwEvent) + Send + 'static) -> bool {
     let Some(co) = C.get() else { return false };
     let mut state = co.connection.lock().unwrap();
     if !state.admit_update(generation) {
         return false;
     }
-    co.tx.send(Out::Firmware { image, version, generation, report: Box::new(report) }).is_ok()
+    co.tx.send(Out::Firmware { image, generation, report: Box::new(report) }).is_ok()
 }
 
 #[cfg(test)]
