@@ -194,7 +194,8 @@ try {
     $restartAttempted = $false
     if ($null -ne $previousProcess -and $previousProcess.HasExited -and $restartPath) {
         $keepRollbackCopy = $restartPath -eq $rollbackExe
-        if ($newProcessStopped -and ($executableRestored -or $keepRollbackCopy)) {
+        $restartIsIndependent = [IO.Path]::GetFullPath($restartPath) -ne [IO.Path]::GetFullPath($exe)
+        if ($newProcessStopped -and ($executableRestored -or $restartIsIndependent)) {
             $restartAttempted = $true
             try {
                 $restarted = Start-Process $restartPath -PassThru
