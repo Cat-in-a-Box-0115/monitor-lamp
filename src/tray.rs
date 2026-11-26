@@ -1,5 +1,5 @@
 use crate::{app, popup, quit, request_power, set_circadian_enabled, settings, show_window,
-    start_sync, stop_sync, winutil};
+    start_sync, stop_sync, winutil, Intent};
 use std::cell::RefCell;
 
 thread_local! {
@@ -63,10 +63,10 @@ pub(super) fn create_tray() -> Option<tray_icon::TrayIcon> {
             match which {
                 0 => show_window(&ui),
                 1 => {
-                    request_power(true, None, false, 300);
+                    request_power(Intent::On, settings().backlight_with_main, false, 300);
                 }
                 2 => {
-                    request_power(false, None, false, 300);
+                    request_power(Intent::Off, settings().backlight_with_main, false, 300);
                 }
                 3 => {
                     if app().sync.running() { stop_sync(&ui) } else { start_sync(&ui) }

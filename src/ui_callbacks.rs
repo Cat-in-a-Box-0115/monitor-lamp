@@ -1,5 +1,5 @@
 use crate::{
-    app, apply_circadian, apply_state, begin_power, circadian, companion,
+    app, apply_circadian, apply_state, begin_back_power, begin_power, circadian, companion,
     hue_to_rgb, is_installed, kelvin_color, media, persist_settings, poll_state, popup, publish_rules, quit,
     refresh_album_power, rgb_of, set_bg_color, set_circadian_enabled, set_power, settings, show_bright_label, show_circadian,
     show_curve, show_mixer_pins, show_settings, show_turn_overrides, show_window, start_album, start_flow, start_sync,
@@ -125,10 +125,10 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
     ui.on_main_toggled(move |on| {
         let ui = u.unwrap();
         let seq = touched();
-        let request = begin_power(on);
+        let request = begin_power(if on { crate::Intent::On } else { crate::Intent::Off }, false);
         ui.set_main_on(on);
         thread::spawn(move || {
-            let s = set_power(request, on, Some(false), false, 300);
+            let s = set_power(request, on, false, false, 300);
             ui_do(move |ui| {
                 if let Some(s) = s {
                     if app().input_seq.load(Ordering::SeqCst) == seq {
@@ -172,6 +172,7 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
     let u = w.clone();
     ui.on_bg_toggled(move |on| {
         touched();
+        let request = begin_back_power(on);
         let ui = u.unwrap();
         ui.set_bg_on(on);
         if !on {
@@ -182,8 +183,8 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
             }
         }
         thread::spawn(move || {
-            if app().lamp.call("bg_set_power", json!([if on { "on" } else { "off" }, "smooth", 300])).is_ok() && on {
-                ui_do(refresh_album_power);
+            if app().lamp.power_call(request, "bg_set_power", json!([if on { "on" } else { "off" }, "smooth", 300]), false).is_ok() && on {
+                ui_do(move |ui| { request.run(|| refresh_album_power(ui)); });
             }
         });
     });

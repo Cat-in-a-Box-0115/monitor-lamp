@@ -26,7 +26,7 @@ use flow::FlowPlayer;
 use lamp::{Lamp, State};
 use detent::album_colour::AlbumColour;
 use detent::latest::Latest;
-use detent::power_request::{PowerRequests, Request};
+use detent::power_request::{Intent, Output, PowerRequests, Request};
 use serde_json::json;
 use detent::apps::turn_mode_index;
 use detent::settings::{self, Settings};
@@ -211,54 +211,55 @@ fn poll_state() {
     })).push((app().input_seq.load(Ordering::SeqCst), app().power_requests.current()));
 }
 
-fn begin_power(on: bool) -> Request<'static> {
+fn begin_power(intent: Intent, with_bg: bool) -> Request<'static> {
     let a = app();
-    let request = a.power_requests.next();
+    let output = if with_bg { Output::Both } else { Output::Desk };
+    let request = a.power_requests.begin(output, intent);
     // Suppress scheduled lighting as soon as an Off is requested.
-    if !on {
-        request.run(|| *a.main_power.lock().unwrap() = Some(false));
+    if intent == Intent::Off {
+        request.for_output(Output::Desk).run(|| *a.main_power.lock().unwrap() = Some(false));
     }
     request
 }
 
-fn request_power(on: bool, backlight: Option<bool>, persist: bool, fade_ms: u32) {
-    let request = begin_power(on);
-    thread::spawn(move || show_lamp_state(request, set_power(request, on, backlight, persist, fade_ms)));
+fn request_power(intent: Intent, with_bg: bool, persist: bool, fade_ms: u32) {
+    let request = begin_power(intent, with_bg);
+    let on = intent != Intent::Off;
+    thread::spawn(move || show_lamp_state(request, set_power(request, on, with_bg, persist, fade_ms)));
 }
 
-/// `backlight`: None = follow the setting
-fn set_power(request: Request<'_>, on: bool, backlight: Option<bool>, persist: bool, fade_ms: u32) -> Option<State> {
+fn set_power(request: Request<'_>, on: bool, with_bg: bool, persist: bool, fade_ms: u32) -> Option<State> {
     let a = app();
     let st = settings();
-    let with_bg = backlight.unwrap_or(st.backlight_with_main);
+    let desk = request.for_output(Output::Desk);
+    let back = request.for_output(Output::Back);
     let word = if on { "on" } else { "off" };
     if !on && with_bg {
-        request.run(|| {
+        back.run(|| {
             a.flow.stop();
             a.album.lock().unwrap().stop();
-        })?;
+        });
     }
-    let call = |method| a.lamp.power_call(request, method, json!([word, "smooth", fade_ms]), persist);
-    let mut results = vec![call("set_power").is_ok()];
-    if !request.is_current() {
-        return None;
-    }
+    let call = |guard, method| a.lamp.power_call(guard, method, json!([word, "smooth", fade_ms]), persist);
+    let mut results = vec![call(desk, "set_power").is_ok()];
     if with_bg {
-        results.push(call("bg_set_power").is_ok());
+        results.push(call(back, "bg_set_power").is_ok());
     }
     let r: Vec<_> = results.iter().map(|ok| if *ok { "ok" } else { "failed" }).collect();
     log(&format!("power {word}{}: {}", if with_bg { " (+backlight)" } else { "" }, r.join(", ")));
-    request.run(|| {
+    let desk_applied = desk.run(|| {
         *a.main_power.lock().unwrap() = Some(on);
         if on {
             *a.circ_last.lock().unwrap() = (None, None);
         }
-    })?;
+    }).is_some();
     if on {
-        apply_circadian_for(request);
+        if desk_applied {
+            apply_circadian_for(desk);
+        }
         if with_bg {
             if let Some(f) = &st.flow {
-                request.run(|| a.flow.start(&f.colors, st.flow_speed))?;
+                back.run(|| a.flow.start(&f.colors, st.flow_speed));
             }
         }
     }
@@ -281,6 +282,7 @@ fn apply_circadian() {
 
 fn apply_circadian_for(request: Request<'_>) {
     let a = app();
+    let request = request.for_output(Output::Desk);
     let _worker = a.circadian_worker.lock().unwrap();
     let schedule = a.circadian_requests.current();
     let now = unix_now();
@@ -337,12 +339,12 @@ fn on_hook(e: hooks::Event) {
     match e {
         hooks::Event::SessionEnd => off_now("session end"),
         hooks::Event::Suspend => {
-            a.power_requests.next();
             if !st.sleep_wake {
+                a.power_requests.cancel_wake();
                 log("suspend");
                 return;
             }
-            *a.main_power.lock().unwrap() = Some(false);
+            begin_power(Intent::Off, true);
             a.flow.stop();
             a.album.lock().unwrap().stop();
             ui_do(stop_sync);
@@ -353,17 +355,17 @@ fn on_hook(e: hooks::Event) {
             log("resume");
             a.session_ending.store(false, Ordering::SeqCst);
             if st.sleep_wake {
-                request_power(true, None, true, FADE_ON_MS);
+                request_power(Intent::Wake, st.backlight_with_main, true, FADE_ON_MS);
             } else {
                 thread::spawn(apply_circadian);
             }
         }
         hooks::Event::Lock if st.lock_unlock => {
-            request_power(false, None, false, 300);
+            request_power(Intent::Off, st.backlight_with_main, false, 300);
         }
-        hooks::Event::Lock => { a.power_requests.next(); }
+        hooks::Event::Lock => a.power_requests.cancel_wake(),
         hooks::Event::Unlock if st.lock_unlock => {
-            request_power(true, None, false, 300);
+            request_power(Intent::Wake, st.backlight_with_main, false, 300);
         }
         _ => {}
     }
@@ -429,7 +431,10 @@ fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
     ));
 
     if r.changed & CHANGED_POWER != 0 {
-        a.power_requests.next();
+        a.power_requests.begin(Output::Desk, if r.power { Intent::On } else { Intent::Off });
+    }
+    if r.changed & CHANGED_BG_POWER != 0 {
+        a.power_requests.begin(Output::Back, if r.bg_power { Intent::On } else { Intent::Off });
     }
     *a.main_power.lock().unwrap() = Some(r.power);
     if r.changed & CHANGED_BRIGHT != 0 {
@@ -827,9 +832,14 @@ fn ensure_bg_on(ui: &AppWindow) {
         return;
     }
     ui.set_bg_on(true);
-    thread::spawn(|| {
-        let _ = app().lamp.call("bg_set_power", json!(["on", "smooth", 300]));
+    let back = begin_back_power(true);
+    thread::spawn(move || {
+        let _ = app().lamp.power_call(back, "bg_set_power", json!(["on", "smooth", 300]), false);
     });
+}
+
+fn begin_back_power(on: bool) -> Request<'static> {
+    app().power_requests.begin(Output::Back, if on { Intent::On } else { Intent::Off }).for_output(Output::Back)
 }
 
 fn set_bg_color(ui: &AppWindow, rgb: u32, move_hue: bool) {
@@ -975,7 +985,7 @@ fn set_circadian_enabled(ui: &AppWindow, enabled: bool) {
     thread::spawn(move || {
         // Turning time-of-day off: put the brightness back to what the user picked
         if was_enabled && !enabled {
-            let power = a.power_requests.current();
+            let power = a.power_requests.current().for_output(Output::Desk);
             if let Some(b) = st.user_brightness {
                 let guard = Some(detent::miio::Guard::Schedule(power, schedule));
                 if *a.main_power.lock().unwrap() != Some(false) {
@@ -1222,7 +1232,7 @@ fn main() {
     let sync = ScreenSync::new(st.sync_smoothing);
     let flow = FlowPlayer::new(lamp.clone());
     let resume_flow = st.flow.clone();
-    let (on_at_login, start_hidden) = (st.on_at_login, st.start_hidden);
+    let (on_at_login, start_hidden, backlight_with_main) = (st.on_at_login, st.start_hidden, st.backlight_with_main);
     let _ = APP.set(App {
         settings: Mutex::new(settings::Live::new(st, err.is_some())),
         settings_writer: settings::Writer::start(|result| {
@@ -1264,7 +1274,7 @@ fn main() {
     let tray = tray::create_tray();
     apply_loaded_settings(&ui);
     let startup_request = if at_login && on_at_login {
-        begin_power(true)
+        begin_power(Intent::Wake, backlight_with_main)
     } else {
         app().power_requests.current()
     };
@@ -1280,7 +1290,7 @@ fn main() {
 
     thread::spawn(move || {
         let s = if at_login && on_at_login {
-            set_power(startup_request, true, None, true, FADE_ON_MS)
+            set_power(startup_request, true, backlight_with_main, true, FADE_ON_MS)
         } else {
             read_initial_state(startup_request, resume_flow.as_ref())
         };
