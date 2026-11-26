@@ -1,7 +1,7 @@
 // Now playing from Windows' media controls (SMTC): Melodia, browsers (YouTube), Spotify and anything else that
 // publishes a media session. Event-driven, with a 1 s resync while playing.
 
-use detent::media_watch::{rescan_delay, SeekReadback, Subscriptions, INITIAL_ART_WAIT};
+use detent::media_watch::{rescan_delay, SeekReadback, SeekUpdate, Subscriptions, INITIAL_ART_WAIT};
 use detent::popup_seek::{Seek, SeekRange};
 use detent::wake::Wake;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -448,10 +448,13 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         }
                     }
                     readback = readback.filter(|seek: &SeekReadback| seek.track_id == track_id);
-                    let confirmed = if readback.is_some_and(|seek| seek.ready(timeline_stamp, position_ticks, Instant::now())) {
-                        readback.take()
-                    } else {
-                        None
+                    let seek_update = readback.as_mut().map_or(SeekUpdate::Waiting, |seek| {
+                        seek.observe(timeline_stamp, position_ticks, Instant::now())
+                    });
+                    let seek_readback = match seek_update {
+                        SeekUpdate::Readback => readback.take().and_then(|seek| seek.request_id),
+                        SeekUpdate::TimedOut => readback.as_mut().and_then(|seek| seek.request_id.take()),
+                        SeekUpdate::Waiting => None,
                     };
                     // A player can replace a placeholder thumbnail without changing tracks.
                     let cached_art = last.as_ref().filter(|l| same_track && l.art_id != 0);
@@ -488,11 +491,11 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     } else {
                         (0, None, None, None, None, 0xe0a126)
                     };
-                    let m = Media { playing, title, artist, source, seek_range, track_id, seek_readback: confirmed.and_then(|seek| seek.request_id),
+                    let m = Media { playing, title, artist, source, seek_range, track_id, seek_readback,
                         accent, background, pos_ms, dur_ms, at: Instant::now(), art_id, art_key, art_rgba, art_rgb565 };
                     // Report real changes only: state, track, cover, or the position jumping (a seek).
                     // Compared with what was last *reported*, so small seeks add up and get reported too.
-                    let changed = confirmed.is_some() || match &delivered {
+                    let changed = seek_update == SeekUpdate::Readback || seek_readback.is_some() || match &delivered {
                         None => true,
                         Some(l) => {
                             l.playing != m.playing
@@ -516,7 +519,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
 
             let playing = last.as_ref().is_some_and(|m| m.playing);
             let mut delay = rescan_delay(Instant::now(), playing, art_pending_until, retry_art_at);
-            if readback.is_some() { delay = delay.min(Duration::from_millis(100)); }
+            if readback.is_some_and(|seek| seek.awaiting_preview()) { delay = delay.min(Duration::from_millis(100)); }
             events.wake.wait(delay);
         }
     });
@@ -602,7 +605,7 @@ fn dispatch_command(command: MediaCommand) -> Option<SeekReadback> {
             return None;
         }
         let target = available_seek_range(&t, start.Duration, end.Duration)?.target(position_ms);
-        Some((target, request_id, t.LastUpdatedTime().ok().map(|t| t.UniversalTime)))
+        Some((target, request_id, t.LastUpdatedTime().ok().map(|t| t.UniversalTime), t.Position().ok().map(|p| p.Duration)))
     } else {
         None
     };
@@ -616,9 +619,9 @@ fn dispatch_command(command: MediaCommand) -> Option<SeekReadback> {
     };
     drop(selected);
     let accepted = operation.and_then(|op| op.get()) == Ok(true);
-    if let Some((target, request_id, stamp)) = seek {
+    if let Some((target, request_id, stamp, position)) = seek {
         if accepted {
-            return Some(SeekReadback::new(track.id, request_id, stamp, target, Instant::now()));
+            return Some(SeekReadback::new(track.id, request_id, stamp, position, target, Instant::now()));
         }
         crate::winutil::log("media: selected player rejected seek");
     }

@@ -9,17 +9,37 @@ pub struct SeekReadback {
     pub track_id: u32,
     pub request_id: Option<u64>,
     previous_stamp: Option<i64>,
+    previous_position: Option<i64>,
     target: i64,
-    deadline: Instant,
+    deadline: Option<Instant>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum SeekUpdate { Waiting, TimedOut, Readback }
+
 impl SeekReadback {
-    pub fn new(track_id: u32, request_id: Option<u64>, previous_stamp: Option<i64>, target: i64, now: Instant) -> Self {
-        Self { track_id, request_id, previous_stamp, target, deadline: now + Duration::from_secs(2) }
+    pub fn new(track_id: u32, request_id: Option<u64>, previous_stamp: Option<i64>, previous_position: Option<i64>, target: i64, now: Instant) -> Self {
+        Self { track_id, request_id, previous_stamp, previous_position, target, deadline: Some(now + Duration::from_secs(2)) }
     }
 
-    pub fn ready(&self, stamp: Option<i64>, position: Option<i64>, now: Instant) -> bool {
-        stamp > self.previous_stamp || position == Some(self.target) || now >= self.deadline
+    pub fn awaiting_preview(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    pub fn observe(&mut self, stamp: Option<i64>, position: Option<i64>, now: Instant) -> SeekUpdate {
+        let moved = position.is_some() && position != self.previous_position;
+        let Some(deadline) = self.deadline else {
+            // A timeout releases the preview, but a late position still bypasses the drift filter.
+            return if moved { SeekUpdate::Readback } else { SeekUpdate::Waiting };
+        };
+        if position == Some(self.target) || (moved && stamp > self.previous_stamp) {
+            SeekUpdate::Readback
+        } else if now >= deadline {
+            self.deadline = None;
+            SeekUpdate::TimedOut
+        } else {
+            SeekUpdate::Waiting
+        }
     }
 
     /// A seek from the knob can advance the timeline while a popup seek is awaiting readback.
@@ -103,15 +123,28 @@ mod tests {
     }
 
     #[test]
+    fn delayed_paused_seek_still_delivers_the_next_changed_position() {
+        let now = Instant::now();
+        let old = 10_000_000;
+        let target = old + 10_000_000;
+        let mut pending = SeekReadback::new(7, Some(2), Some(100), Some(old), target, now);
+        let timeout = now + Duration::from_secs(2);
+        assert_eq!(pending.observe(Some(101), Some(old), now), SeekUpdate::Waiting);
+        assert_eq!(pending.observe(Some(100), Some(old), timeout), SeekUpdate::TimedOut);
+        assert!(!pending.awaiting_preview());
+        assert_eq!(pending.observe(Some(101), Some(old), timeout), SeekUpdate::Waiting);
+        assert_eq!(pending.observe(Some(100), Some(target - 20_000), timeout), SeekUpdate::Readback);
+    }
+
+    #[test]
     fn small_confirmed_seek_is_ready_even_below_the_drift_threshold() {
         let now = Instant::now();
         let target = 20_000_000;
-        let seek = SeekReadback::new(7, Some(2), Some(100), target, now);
-        assert!(!seek.ready(Some(100), Some(10_000_000), now));
-        assert!(seek.ready(Some(100), Some(target), now));
-        assert!(seek.ready(Some(101), Some(target - 20_000), now));
-        assert!(seek.ready(Some(100), Some(10_000_000), now + Duration::from_secs(2)));
-        let knob_seek = SeekReadback::new(7, None, Some(101), target, now).after(Some(seek));
+        let mut seek = SeekReadback::new(7, Some(2), Some(100), Some(10_000_000), target, now);
+        assert_eq!(seek.observe(Some(100), Some(10_000_000), now), SeekUpdate::Waiting);
+        assert_eq!(seek.observe(Some(100), Some(target), now), SeekUpdate::Readback);
+        assert_eq!(seek.observe(Some(101), Some(target - 20_000), now), SeekUpdate::Readback);
+        let knob_seek = SeekReadback::new(7, None, Some(101), Some(10_000_000), target, now).after(Some(seek));
         assert_eq!(knob_seek.request_id, Some(2));
     }
 }
