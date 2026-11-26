@@ -5,7 +5,6 @@ mod capture;
 mod companion;
 mod circadian;
 mod display;
-mod flow;
 mod focus;
 mod hooks;
 mod knob;
@@ -21,7 +20,7 @@ mod winutil;
 slint::include_modules!();
 
 use capture::ScreenSync;
-use flow::FlowPlayer;
+use detent::flow::{self, FlowPlayer};
 use detent::lamp::{self, Lamp, State};
 use detent::album_colour::AlbumColour;
 use detent::latest::Latest;
@@ -227,9 +226,8 @@ fn request_power(intent: Intent, with_bg: bool, persist: bool, fade_ms: u32) {
     thread::spawn(move || show_lamp_state(request, set_power(request, on, with_bg, persist, fade_ms)));
 }
 
-fn set_power(request: Request<'_>, on: bool, with_bg: bool, persist: bool, fade_ms: u32) -> Option<State> {
+fn set_power(request: Request<'static>, on: bool, with_bg: bool, persist: bool, fade_ms: u32) -> Option<State> {
     let a = app();
-    let st = settings();
     let desk = request.for_output(Output::Desk);
     let back = request.for_output(Output::Back);
     let word = if on { "on" } else { "off" };
@@ -241,9 +239,8 @@ fn set_power(request: Request<'_>, on: bool, with_bg: bool, persist: bool, fade_
     }
     let call = |guard, method| a.lamp.power_call(guard, method, json!([word, "smooth", fade_ms]), persist);
     let mut results = vec![call(desk, "set_power").is_ok()];
-    if with_bg {
-        results.push(call(back, "bg_set_power").is_ok());
-    }
+    let back_applied = with_bg.then(|| call(back, "bg_set_power").is_ok());
+    results.extend(back_applied);
     let r: Vec<_> = results.iter().map(|ok| if *ok { "ok" } else { "failed" }).collect();
     log(&format!("power {word}{}: {}", if with_bg { " (+backlight)" } else { "" }, r.join(", ")));
     let desk_applied = desk.run(|| {
@@ -252,17 +249,14 @@ fn set_power(request: Request<'_>, on: bool, with_bg: bool, persist: bool, fade_
             *a.circ_last.lock().unwrap() = (None, None);
         }
     }).is_some();
-    if on {
-        if desk_applied {
-            apply_circadian_for(desk);
-        }
-        if with_bg {
-            if let Some(f) = &st.flow {
-                back.run(|| a.flow.start(&f.colors, st.flow_speed));
-            }
-        }
+    if on && desk_applied {
+        apply_circadian_for(desk);
     }
-    refresh_state(request)
+    let state = refresh_state(request);
+    if on && with_bg && (back_applied == Some(true) || state.as_ref().is_some_and(|s| s.bg_power)) {
+        restore_flow(back);
+    }
+    state
 }
 
 fn circadian_target(st: &Settings) -> (circadian::Target, u32) {
@@ -445,9 +439,7 @@ fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
     if bg_changed {
         stop_album(ui);
         stop_sync(ui);
-        if a.flow.running() {
-            stop_flow(ui);
-        }
+        stop_flow(ui);
     }
 
     ui.set_main_on(r.power);
@@ -803,20 +795,29 @@ fn recover_settings(ui: &AppWindow, recovered: Settings) {
     }
     apply_loaded_settings(ui);
     let request = a.power_requests.current();
-    let flow = settings().flow;
     thread::spawn(move || {
-        let state = read_initial_state(request, flow.as_ref());
+        let state = read_initial_state(request);
         show_lamp_state(request, state);
         apply_circadian_for(request);
     });
 }
 
-fn read_initial_state(request: Request<'_>, flow: Option<&settings::Flow>) -> Option<State> {
+fn read_initial_state(request: Request<'static>) -> Option<State> {
     let state = refresh_state(request)?;
-    if let Some(f) = flow.filter(|_| state.bg_power) {
-        request.run(|| app().flow.start(&f.colors, settings().flow_speed));
+    if state.bg_power {
+        restore_flow(request);
     }
     Some(state)
+}
+
+fn restore_flow(request: Request<'static>) {
+    // Mode changes and flow restoration are both serialized on the UI thread.
+    ui_do(move |ui| {
+        request.for_output(Output::Back).run(|| {
+            let a = app();
+            a.flow.resume(&settings(), ui.get_mode() == 3 || a.sync.running());
+        });
+    });
 }
 
 fn show_bg_color(ui: &AppWindow, rgb: u32) {
@@ -844,9 +845,7 @@ fn begin_back_power(on: bool) -> Request<'static> {
 fn set_bg_color(ui: &AppWindow, rgb: u32, move_hue: bool) {
     stop_album(ui);
     stop_sync(ui);
-    if app().flow.running() {
-        stop_flow(ui);
-    }
+    stop_flow(ui);
     show_bg_color(ui, rgb);
     if move_hue {
         if let Some(h) = rgb_to_hue(rgb) {
@@ -886,9 +885,11 @@ fn start_flow(ui: &AppWindow, name: &str) {
 fn stop_flow(ui: &AppWindow) {
     ui.set_active_flow("".into());
     ui.set_bg_sub("Behind the monitor".into());
-    app().flow.stop();
-    if settings().flow.is_some() {
-        update_settings(true, |s| s.flow = None);
+    let a = app();
+    a.flow.stop();
+    let mut st = a.settings.lock().unwrap();
+    if st.clear_flow() {
+        persist_settings(&st, Duration::ZERO);
     }
 }
 
@@ -898,9 +899,7 @@ fn start_sync(ui: &AppWindow) {
     if a.sync.running() {
         return;
     }
-    if a.flow.running() {
-        stop_flow(ui);
-    }
+    stop_flow(ui);
     ui.set_mode(2);
     ensure_bg_on(ui);
     a.sync.start(a.lamp.clone(), a.dry_run, |run, f| {
@@ -1232,7 +1231,6 @@ fn main() {
 
     let sync = ScreenSync::new(st.sync_smoothing);
     let flow = FlowPlayer::new(lamp.clone());
-    let resume_flow = st.flow.clone();
     let (on_at_login, start_hidden, backlight_with_main) = (st.on_at_login, st.start_hidden, st.backlight_with_main);
     let _ = APP.set(App {
         settings: Mutex::new(settings::Live::new(st, err.is_some())),
@@ -1293,7 +1291,7 @@ fn main() {
         let s = if at_login && on_at_login {
             set_power(startup_request, true, backlight_with_main, true, FADE_ON_MS)
         } else {
-            read_initial_state(startup_request, resume_flow.as_ref())
+            read_initial_state(startup_request)
         };
         if let Some(s) = s {
             ui_do(move |ui| { startup_request.run(|| apply_state(ui, &s)); });

@@ -256,6 +256,15 @@ impl Live {
         }
     }
 
+    /// Keep the explicit mode change even if the saved flow is still unreadable.
+    pub fn clear_flow(&mut self) -> bool {
+        if self.settings.flow.is_none() && !self.recovering() {
+            return false;
+        }
+        self.edit(true, |s| Some(s.flow = None));
+        true
+    }
+
     pub fn writable(&self) -> Option<&Settings> {
         self.recovery.is_none().then_some(&self.settings)
     }

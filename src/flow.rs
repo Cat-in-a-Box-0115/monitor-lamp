@@ -3,7 +3,8 @@
 // along the hue wheel with easing and streamed ~20 times a second.
 
 use crate::lamp::Lamp;
-use detent::capture_run::{CaptureRuns, Run};
+use crate::capture_run::{CaptureRuns, Run};
+use crate::settings::Settings;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -70,6 +71,15 @@ impl FlowPlayer {
         self.runs.active()
     }
 
+    pub fn resume(self: &Arc<Self>, settings: &Settings, backlight_overridden: bool) {
+        if backlight_overridden || self.running() {
+            return;
+        }
+        if let Some(flow) = &settings.flow {
+            self.start(&flow.colors, settings.flow_speed);
+        }
+    }
+
     pub fn start(self: &Arc<Self>, colors: &[u32], speed: u32) {
         if colors.is_empty() {
             return;
@@ -116,5 +126,30 @@ impl FlowPlayer {
         if let Some(rgb) = rgb {
             self.lamp.stream_for(run, rgb, TICK.as_millis() as u32 * 2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Flow, Live};
+
+    #[test]
+    fn delayed_restore_respects_the_current_owner_and_edits_made_during_recovery() {
+        let lamp = Lamp::new(Box::new(|_, _| {}), Box::new(|_| {}));
+        let player = FlowPlayer::new(lamp);
+        let saved = Settings { flow: Some(Flow { name: "Ocean".into(), colors: vec![0x224488] }), ..Settings::default() };
+        player.resume(&saved, true);
+        assert!(!player.running());
+
+        let mut live = Live::new(Settings::default(), true);
+        assert!(live.clear_flow()); // Album was picked before recovery found the saved flow.
+        assert_eq!(live.recover(saved.clone()), Some(true));
+        player.resume(&live, false);
+        assert!(!player.running());
+
+        player.resume(&saved, false);
+        assert!(player.running());
+        player.stop();
     }
 }
