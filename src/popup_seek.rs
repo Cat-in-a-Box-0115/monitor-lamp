@@ -19,9 +19,9 @@ impl TimelineSpan {
 
     pub fn matches_track(self, other: Self) -> bool {
         if let Some(((start, end), (next_start, next_end))) = self.bounds.zip(other.bounds) {
-            if next_start < start { return false; }
+            if next_start < start || next_start >= end { return false; }
             // A live window can advance its start while keeping or advancing its end.
-            if next_start > start && next_start < end && next_end >= end { return true; }
+            if next_start > start && next_end >= end { return true; }
         }
         self.duration_ms == 0 || other.duration_ms == 0 || self.duration_ms.abs_diff(other.duration_ms) <= 3_000
     }
@@ -266,6 +266,26 @@ mod tests {
             scrubber.update(Some(Timeline { track_id, range: reset, ..initial }), None);
             assert_eq!(scrubber.release(25_000, now), None, "reset to 0-{end} ms");
             assert!(!previous.matches_track(current));
+        }
+    }
+
+    #[test]
+    fn disjoint_forward_windows_discard_the_drag_even_with_the_same_duration() {
+        let now = Instant::now();
+        let ticks = |ms: i64| ms * TICKS_PER_MS;
+        let previous = TimelineSpan::new(Some(ticks(10_000)), Some(ticks(50_000)));
+        let original = SeekRange::new(ticks(10_000), ticks(50_000), ticks(10_000), ticks(50_000)).unwrap();
+        let initial = Timeline { track_id: 1, range: original, position_ms: 4000, playing: false, measured_at: now };
+        for start in [60_000, 50_000] {
+            let (first, last) = (ticks(start), ticks(start + 40_000));
+            let current = TimelineSpan::new(Some(first), Some(last));
+            let range = SeekRange::new(first, last, first, last).unwrap();
+            let mut scrubber = Scrubber::default();
+            scrubber.update(Some(initial), None);
+            scrubber.start();
+            let track_id = if previous.matches_track(current) { 1 } else { 2 };
+            scrubber.update(Some(Timeline { track_id, range, ..initial }), None);
+            assert_eq!(scrubber.release(25_000, now), None, "replacement starts at {start} ms");
         }
     }
 
