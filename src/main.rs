@@ -433,7 +433,8 @@ fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
     if r.changed & CHANGED_BRIGHT != 0 {
         set_user_brightness(r.bright as u32, settings::SLIDER_SAVE_DELAY);
     }
-    if main_changed && settings().circadian.active(unix_now()) {
+    let take_manual_control = main_changed && a.settings.lock().unwrap().record_knob_takeover(unix_now());
+    if take_manual_control {
         set_circadian_enabled(ui, false);
     }
     if bg_changed {

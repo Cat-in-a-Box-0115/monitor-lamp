@@ -300,7 +300,10 @@ fn publish_new(staged: &Path, path: &Path) -> io::Result<()> {
     }
 }
 
-type Edit = Box<dyn FnOnce(&mut Settings) + Send>;
+enum Edit {
+    Change(Box<dyn FnOnce(&mut Settings) + Send>),
+    KnobTakeover(u64),
+}
 
 #[derive(Default)]
 struct Recovery {
@@ -326,7 +329,7 @@ impl Live {
     pub fn edit<R>(&mut self, remember: bool, change: impl Fn(&mut Settings) -> Option<R> + Send + 'static) -> Option<R> {
         let result = change(&mut self.settings)?;
         if let Some(recovery) = self.recovery.as_mut().filter(|_| remember) {
-            recovery.edits.push(Box::new(move |s| { change(s); }));
+            recovery.edits.push(Edit::Change(Box::new(move |s| { change(s); })));
         }
         Some(result)
     }
@@ -336,6 +339,20 @@ impl Live {
         if let Some(recovery) = &mut self.recovery {
             recovery.brightness = Some(brightness);
         }
+    }
+
+    /// Record a knob adjustment for recovery and return whether Auto is active now.
+    pub fn record_knob_takeover(&mut self, now: u64) -> bool {
+        if let Some(recovery) = &mut self.recovery {
+            // Consecutive turns share the same schedule. Keep the latest time so
+            // an adjustment after a pause expires can still take over.
+            if let Some(Edit::KnobTakeover(previous)) = recovery.edits.last_mut() {
+                *previous = (*previous).max(now);
+            } else {
+                recovery.edits.push(Edit::KnobTakeover(now));
+            }
+        }
+        self.settings.circadian.active(now)
     }
 
     /// Keep the explicit mode change even if the saved flow is still unreadable.
@@ -363,9 +380,19 @@ impl Live {
     /// Returns whether the recovered settings have edits to save.
     pub fn recover(&mut self, mut original: Settings) -> Option<bool> {
         let recovery = self.recovery.take()?;
-        let changed = !recovery.edits.is_empty() || recovery.brightness.is_some();
+        let mut changed = recovery.brightness.is_some();
         for edit in recovery.edits {
-            edit(&mut original);
+            match edit {
+                Edit::Change(change) => {
+                    change(&mut original);
+                    changed = true;
+                }
+                Edit::KnobTakeover(now) if original.circadian.active(now) => {
+                    original.circadian.set_enabled(false);
+                    changed = true;
+                }
+                Edit::KnobTakeover(_) => {}
+            }
         }
         if let Some(brightness) = recovery.brightness {
             original.user_brightness = Some(brightness);
@@ -607,6 +634,42 @@ mod tests {
         assert_eq!(saved.user_brightness, Some(36));
         assert_eq!(live.recover(restored), None);
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn knob_takeover_is_replayed_against_the_recovered_auto_setting() {
+        let mut live = Live::new(Settings::default(), true);
+        live.set_brightness(31);
+        assert!(!live.record_knob_takeover(100));
+        let mut original = Settings { token: "original".into(), ..Settings::default() };
+        original.circadian.enabled = true;
+        assert_eq!(live.recover(original), Some(true));
+        assert!(!live.circadian.enabled);
+        assert_eq!(live.user_brightness, Some(31));
+        assert_eq!(live.token, "original");
+    }
+
+    #[test]
+    fn recovery_uses_the_takeover_time_and_keeps_later_explicit_auto_edits() {
+        let mut original = Settings::default();
+        original.circadian.enabled = true;
+        original.circadian.pause_until = Some(110);
+        let mut live = Live::new(Settings::default(), true);
+        live.record_knob_takeover(100);
+        assert_eq!(live.recover(original.clone()), Some(false));
+        assert_eq!(live.circadian.pause_until, Some(110));
+
+        let mut live = Live::new(Settings::default(), true);
+        live.record_knob_takeover(100);
+        live.record_knob_takeover(120);
+        assert_eq!(live.recover(original.clone()), Some(true));
+        assert!(!live.circadian.enabled);
+
+        let mut live = Live::new(Settings::default(), true);
+        live.record_knob_takeover(120);
+        live.edit(true, |s| Some(s.circadian.set_enabled(true)));
+        assert_eq!(live.recover(original), Some(true));
+        assert!(live.circadian.enabled);
     }
 
     #[test]
