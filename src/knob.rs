@@ -104,6 +104,9 @@ fn open_wired(endpoint: &Endpoint) -> io::Result<WiredIo> {
         return Ok(Box::new(open_tcp(addr)?));
     }
     let mut port = serialport::new(&endpoint.name, 115_200).timeout(Duration::from_secs(2)).open()?;
+    if endpoint.serial.is_some() && !usb_mapping_is_current(endpoint) {
+        return Err(io::Error::new(io::ErrorKind::NotConnected, "USB device changed while opening the COM port"));
+    }
     // TinyUSB's CDC only sends once the host raises DTR.
     port.write_data_terminal_ready(true)
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("couldn't raise DTR: {e}")))?;
@@ -168,16 +171,32 @@ fn find_ports(target: Option<&Endpoint>) -> Vec<Endpoint> {
         let endpoint = Endpoint { name, serial: None };
         return target.is_none_or(|t| t.matches(&endpoint)).then_some(endpoint).into_iter().collect();
     }
-    serialport::available_ports().unwrap_or_default().into_iter().filter_map(|p| match p.port_type {
-        serialport::SerialPortType::UsbPort(u) if u.vid == VID && u.pid == PID => {
-            // The knob uses a 12-digit hex USB serial. Windows may expose only the composite
-            // interface instance instead. The COM fallback is only for reconnecting.
-            let serial = u.serial_number.as_deref().and_then(Serial::parse);
-            let endpoint = Endpoint { name: p.port_name, serial };
-            target.is_none_or(|t| t.matches(&endpoint)).then_some(endpoint)
-        }
-        _ => None,
+    serialport::available_ports().unwrap_or_default().into_iter().filter_map(|p| {
+        let serial = usb_serial(knob_usb_info(&p.port_type)?);
+        let endpoint = Endpoint { name: p.port_name, serial };
+        target.is_none_or(|t| t.matches(&endpoint)).then_some(endpoint)
     }).collect()
+}
+
+fn knob_usb_info(port: &serialport::SerialPortType) -> Option<&serialport::UsbPortInfo> {
+    match port {
+        serialport::SerialPortType::UsbPort(u) if u.vid == VID && u.pid == PID => Some(u),
+        _ => None,
+    }
+}
+
+fn usb_serial(info: &serialport::UsbPortInfo) -> Option<Serial> {
+    // Windows can expose a composite interface instance instead of the knob's
+    // hardware serial. Such ports can still be used without OTA confirmation.
+    info.serial_number.as_deref().and_then(Serial::parse)
+}
+
+fn usb_mapping_is_current(endpoint: &Endpoint) -> bool {
+    let Ok(ports) = serialport::available_ports() else { return false };
+    endpoint.still_maps_to(ports.into_iter().map(|p| Endpoint {
+        name: p.port_name,
+        serial: knob_usb_info(&p.port_type).and_then(usb_serial),
+    }))
 }
 
 #[cfg(feature = "experimental-ble")]
@@ -202,12 +221,17 @@ impl BleEnvironment {
 struct WindowsRuntime<'a> {
     wake: &'a Wake,
     keep_running: Option<&'a dyn Fn() -> bool>,
+    usb_endpoint: Option<&'a Endpoint>,
 }
 
 impl Runtime for WindowsRuntime<'_> {
     fn now(&self) -> Instant { Instant::now() }
 
     fn keep_running(&self) -> bool { self.keep_running.is_none_or(|check| check()) }
+
+    fn usb_identity_current(&self) -> bool {
+        self.usb_endpoint.is_some_and(usb_mapping_is_current)
+    }
 
     fn receive(&self, rx: &Receiver<Out>, transport: Transport, art_pending: bool) -> Result<Out, TryRecvError> {
         let result = rx.try_recv();
@@ -233,7 +257,7 @@ pub fn start(
     let wake = Arc::new(Wake::default());
     let out = Outbox { tx, wake: wake.clone() };
     thread::spawn(move || {
-        let runtime = WindowsRuntime { wake: &wake, keep_running: None };
+        let runtime = WindowsRuntime { wake: &wake, keep_running: None, usb_endpoint: None };
         let mut pending: Option<Confirmation> = None;
         let mut target = None;
         let mut generation = 0u64;
@@ -293,7 +317,8 @@ pub fn start(
             });
             match attempt {
                 Attempt::Usb(Wired { endpoint, link }) => {
-                    let result = run_connection(&runtime, link, Transport::Usb, endpoint.serial.as_ref(), &snap, &rx, &on_msg, &on_conn,
+                    let usb_runtime = WindowsRuntime { usb_endpoint: Some(&endpoint), ..runtime };
+                    let result = run_connection(&usb_runtime, link, Transport::Usb, endpoint.serial.as_ref(), &snap, &rx, &on_msg, &on_conn,
                                                 &mut generation, &mut pending, &mut || None::<Wired>);
                     let resumed = result.as_ref().is_err_and(|error| {
                         error.get_ref().is_some_and(|inner| inner.is::<UsbResumed>() || inner.is::<SetupTimedOut>())
@@ -340,7 +365,7 @@ pub fn start(
                         Ok(link) => {
                             status("Bluetooth knob connected.".into());
                             crate::winutil::log(&format!("knob: Bluetooth HELLO after {} ms", started.elapsed().as_millis()));
-                            let bluetooth_runtime = WindowsRuntime { wake: &wake, keep_running: Some(&keep_running) };
+                            let bluetooth_runtime = WindowsRuntime { keep_running: Some(&keep_running), ..runtime };
                             match run_connection(&bluetooth_runtime, link, Transport::Bluetooth, None, &snap, &rx, &on_msg,
                                                  &on_conn, &mut generation, &mut pending,
                                                  &mut || probe.promote(runtime.now(), || start_usb_probe(&backoff, &wake))) {

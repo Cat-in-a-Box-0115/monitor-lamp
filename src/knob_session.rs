@@ -17,6 +17,7 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
 pub trait Runtime {
     fn now(&self) -> Instant;
     fn keep_running(&self) -> bool { true }
+    fn usb_identity_current(&self) -> bool;
     fn receive(&self, rx: &Receiver<Out>, transport: Transport, art_pending: bool) -> Result<Out, TryRecvError>;
     fn log(&self, message: &str);
 }
@@ -317,7 +318,9 @@ fn serve<T: Read + Write, W>(
         for m in s.poll()? {
             if let Msg::FwBuildDigest { request_id, elf_sha256 } = m {
                 expire_confirmation(runtime, pending);
-                if pending.as_mut().is_some_and(|p| p.is_same_knob(transport, serial) && p.observe_digest(request_id, &elf_sha256)) {
+                if pending.as_mut().is_some_and(|p| {
+                    p.is_same_knob(transport, serial) && runtime.usb_identity_current() && p.observe_digest(request_id, &elf_sha256)
+                }) {
                     let p = pending.take().unwrap();
                     runtime.log(&format!("knob: reboot confirmed, build digest matches {}", p.expected.version));
                     (p.report)(FwEvent::BuildConfirmed);
@@ -376,6 +379,7 @@ fn serve<T: Read + Write, W>(
                         continue;
                     }
                 };
+                let serial = serial.filter(|_| runtime.usb_identity_current());
                 runtime.log(&format!("knob: updating firmware to {} ({} bytes)", info.version, image.len()));
                 on_conn(None, generation);
                 report(FwEvent::Preparing);
@@ -424,7 +428,7 @@ pub fn run_connection<T: Read + Write, W>(
     if transport == Transport::Bluetooth { current.time = None; }
     *generation = generation.wrapping_add(1);
     expire_confirmation(runtime, pending);
-    if let Some(p) = pending.as_mut().filter(|p| p.is_same_knob(transport, serial)) {
+    if let Some(p) = pending.as_mut().filter(|p| p.is_same_knob(transport, serial) && runtime.usb_identity_current()) {
         if caps & CAP_FW_BUILD_DIGEST != 0 {
             // Tie the reply to this USB session, including when the port reopens before reboot.
             let request_id = *generation as u32;
@@ -462,11 +466,12 @@ mod tests {
     struct TestRuntime {
         now: Cell<Instant>,
         log: RefCell<Vec<String>>,
+        valid_identity_checks: Cell<usize>,
     }
 
     impl TestRuntime {
         fn new() -> Self {
-            Self { now: Cell::new(Instant::now()), log: RefCell::new(Vec::new()) }
+            Self { now: Cell::new(Instant::now()), log: RefCell::new(Vec::new()), valid_identity_checks: Cell::new(usize::MAX) }
         }
 
         fn advance(&self, duration: Duration) {
@@ -476,6 +481,12 @@ mod tests {
 
     impl Runtime for TestRuntime {
         fn now(&self) -> Instant { self.now.get() }
+
+        fn usb_identity_current(&self) -> bool {
+            let checks = self.valid_identity_checks.get();
+            self.valid_identity_checks.set(checks.saturating_sub(1));
+            checks > 0
+        }
 
         fn receive(&self, rx: &Receiver<Out>, _: Transport, _: bool) -> Result<Out, TryRecvError> {
             rx.try_recv()
@@ -602,9 +613,15 @@ mod tests {
     }
 
     fn check_reconnect_with_serial(
-        mut pending: Confirmation, transport: Transport, serial: Option<&Serial>, version: &str, caps: u32, replies: &[Msg],
+        pending: Confirmation, transport: Transport, serial: Option<&Serial>, version: &str, caps: u32, replies: &[Msg],
     ) -> (Vec<FwEvent>, Vec<Msg>) {
-        let runtime = TestRuntime::new();
+        check_reconnect_with_runtime(&TestRuntime::new(), pending, transport, serial, version, caps, replies)
+    }
+
+    fn check_reconnect_with_runtime(
+        runtime: &TestRuntime, mut pending: Confirmation, transport: Transport, serial: Option<&Serial>,
+        version: &str, caps: u32, replies: &[Msg],
+    ) -> (Vec<FwEvent>, Vec<Msg>) {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let mut messages = vec![Msg::Hello { proto: crate::protocol::PROTO_VER, version: version.into(), caps }];
         messages.extend_from_slice(replies);
@@ -617,10 +634,10 @@ mod tests {
         pending.report = Box::new(move |event| report.send(event).unwrap());
         pending.deadline = runtime.now() + CONFIRM_TIMEOUT;
         let mut pending = Some(pending);
-        run_connection::<_, ()>(&runtime, link, transport, serial, &Mutex::new(Snapshot::default()),
+        run_connection::<_, ()>(runtime, link, transport, serial, &Mutex::new(Snapshot::default()),
             &rx, &|_| {}, &|_, _| {}, &mut 1, &mut pending, &mut || None).unwrap();
         runtime.advance(CONFIRM_TIMEOUT);
-        expire_confirmation(&runtime, &mut pending);
+        expire_confirmation(runtime, &mut pending);
         let sent = crate::protocol::Decoder::new().push(&bytes.lock().unwrap());
         (events.try_iter().collect(), sent)
     }
@@ -634,6 +651,21 @@ mod tests {
             assert!(matches!(events.as_slice(), [FwEvent::BuildConfirmed]));
             assert!(matches!(sent[0], Msg::Hello { caps, .. } if caps & CAP_FW_BUILD_DIGEST != 0));
             assert!(sent.contains(&Msg::FwGetBuildDigest { request_id: 2 }));
+        }
+    }
+
+    #[test]
+    fn ota_rechecks_a_stale_com_mapping_before_confirming_version_or_digest() {
+        let serial = Serial::parse("00112233aabb").unwrap();
+        let request = Msg::FwGetBuildDigest { request_id: 2 };
+        for (caps, valid_checks) in [(0, 0), (CAP_FW_BUILD_DIGEST, 0), (CAP_FW_BUILD_DIGEST, 1)] {
+            let runtime = TestRuntime::new();
+            runtime.valid_identity_checks.set(valid_checks);
+            let pending = confirmation("old", "new");
+            let reply = Msg::FwBuildDigest { request_id: 2, elf_sha256: pending.expected.elf_sha256 };
+            let (events, sent) = check_reconnect_with_runtime(&runtime, pending, Transport::Usb, Some(&serial), "new", caps, &[reply]);
+            assert!(matches!(events.as_slice(), [FwEvent::Unconfirmed(_)]));
+            assert_eq!(sent.contains(&request), valid_checks == 1);
         }
     }
 

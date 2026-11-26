@@ -27,6 +27,19 @@ impl Identity {
             None => candidate.name == self.name,
         }
     }
+
+    /// Recheck the exact COM name used to open the live handle.
+    pub fn still_maps_to(&self, ports: impl IntoIterator<Item = Self>) -> bool {
+        let Some(serial) = &self.serial else { return false };
+        let mut found = false;
+        for port in ports.into_iter().filter(|p| self.name.eq_ignore_ascii_case(&p.name)) {
+            if port.serial.as_ref() != Some(serial) {
+                return false;
+            }
+            found = true;
+        }
+        found
+    }
 }
 
 #[derive(Default)]
@@ -68,6 +81,19 @@ mod tests {
         let target = Identity { name: "COM1".into(), serial: None };
         assert!(!target.matches(&Identity { name: "COM2".into(), serial: None }));
         assert!(target.matches(&Identity { name: "COM1".into(), serial: None }));
+    }
+
+    #[test]
+    fn open_port_check_requires_the_same_name_and_serial_without_conflicts() {
+        let endpoint = |name: &str, serial| Identity { name: name.into(), serial: Serial::parse(serial) };
+        let original = "00112233aabb";
+        let other = "00112233aabc";
+        let expected = endpoint("COM1", original);
+        assert!(expected.still_maps_to([endpoint("com1", original)]));
+        assert!(!expected.still_maps_to([endpoint("COM1", other), endpoint("COM2", original)]));
+        assert!(!expected.still_maps_to([endpoint("COM1", original), endpoint("COM1", "")]));
+        assert!(!expected.still_maps_to([endpoint("COM2", original)]));
+        assert!(!endpoint("COM1", "").still_maps_to([endpoint("COM1", original)]));
     }
 
     #[test]
