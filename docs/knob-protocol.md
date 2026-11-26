@@ -163,7 +163,8 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
      `esp_rom_crc32_le`), marks the new slot to boot, answers FW_STATUS done and reboots.
   4. FW_STATUS error (with `text`) at any point stops the update; the knob keeps running its old firmware.
   - After FW_STATUS done or a missing FW_END reply, Detent waits up to 60 s to confirm the running firmware
-    on a new USB session with the same knob. HELLO capability bit 13 (`0x00002000`) advertises FW_BUILD_DIGEST
+    on a new USB session with the same factory USB serial. If Windows cannot report that serial before
+    the transfer, Detent reports the update as unconfirmed. HELLO capability bit 13 (`0x00002000`) advertises FW_BUILD_DIGEST
     support. If both USB peers advertise it, Detent sends a request and the knob replies with
     `esp_app_get_description()->app_elf_sha256` after any pending OTA boot validation has passed.
     Detent checks the reply's request ID and compares the digest to the selected image's

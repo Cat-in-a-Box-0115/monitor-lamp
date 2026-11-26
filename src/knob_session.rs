@@ -4,6 +4,7 @@ use crate::fw::{app_info, AppInfo};
 use crate::link::{Background, Cover, FwTimeouts, Session, Snapshot};
 use crate::protocol::{Msg, BLE_BACKGROUND_EDGE, CAP_FW_BUILD_DIGEST, COVER_CHUNK, MAX_VERSION, MEDIA_BACKGROUND_EDGE};
 use crate::setup::{SetupKind, SetupReply, SetupResult};
+use crate::usb_discovery::Serial;
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Mutex;
@@ -100,6 +101,7 @@ type Report = Box<dyn Fn(FwEvent) + Send>;
 
 pub struct Confirmation {
     report: Report,
+    serial: Serial,
     previous: String,
     expected: AppInfo,
     last_seen: Option<(String, BuildCheck)>,
@@ -115,6 +117,23 @@ enum BuildCheck {
 }
 
 impl Confirmation {
+    fn after_transfer(
+        report: Report, serial: Option<&Serial>, previous: &str, expected: AppInfo, now: Instant, acknowledged: bool,
+    ) -> Option<Self> {
+        let Some(serial) = serial else {
+            let result = if acknowledged { "The knob acknowledged the transfer" } else { "The final transfer reply was lost" };
+            report(FwEvent::Unconfirmed(format!("{result}, but Windows did not provide a stable USB serial.")));
+            return None;
+        };
+        report(FwEvent::Rebooting { acknowledged });
+        Some(Self { report, serial: serial.clone(), previous: previous.into(), expected,
+            last_seen: None, deadline: now + CONFIRM_TIMEOUT })
+    }
+
+    fn is_same_knob(&self, transport: Transport, serial: Option<&Serial>) -> bool {
+        transport == Transport::Usb && serial == Some(&self.serial)
+    }
+
     fn observe_version(&mut self, version: &str) -> bool {
         self.last_seen = Some((version.into(), BuildCheck::Version));
         let expected = &self.expected.version;
@@ -153,7 +172,7 @@ impl Confirmation {
             }
             Some((version, BuildCheck::Version)) if !version.is_empty() && version == &self.previous => FwEvent::RolledBack(version.clone()),
             Some((version, BuildCheck::Version)) if !version.is_empty() => FwEvent::Unconfirmed(format!("the knob reported {version}")),
-            _ => FwEvent::Unconfirmed("no compatible firmware version received after reconnecting".into()),
+            _ => FwEvent::Unconfirmed("no compatible firmware version received from the original USB knob".into()),
         }
     }
 }
@@ -277,6 +296,7 @@ fn serve<T: Read + Write, W>(
     version_before: &str,
     generation: u64,
     transport: Transport,
+    serial: Option<&Serial>,
     on_conn: &impl Fn(Option<Transport>, u64),
     pending: &mut Option<Confirmation>,
     promote: &mut impl FnMut() -> Option<W>,
@@ -297,7 +317,7 @@ fn serve<T: Read + Write, W>(
         for m in s.poll()? {
             if let Msg::FwBuildDigest { request_id, elf_sha256 } = m {
                 expire_confirmation(runtime, pending);
-                if transport == Transport::Usb && pending.as_mut().is_some_and(|p| p.observe_digest(request_id, &elf_sha256)) {
+                if pending.as_mut().is_some_and(|p| p.is_same_knob(transport, serial) && p.observe_digest(request_id, &elf_sha256)) {
                     let p = pending.take().unwrap();
                     runtime.log(&format!("knob: reboot confirmed, build digest matches {}", p.expected.version));
                     (p.report)(FwEvent::BuildConfirmed);
@@ -369,16 +389,7 @@ fn serve<T: Read + Write, W>(
                 }
                 match transfer {
                     Err(e) if !e.unconfirmed => report(FwEvent::Failed(e.text)),
-                    result => {
-                        report(FwEvent::Rebooting { acknowledged: result.is_ok() });
-                        *pending = Some(Confirmation {
-                            report,
-                            previous: version_before.into(),
-                            expected: info,
-                            last_seen: None,
-                            deadline: runtime.now() + CONFIRM_TIMEOUT,
-                        });
-                    }
+                    result => *pending = Confirmation::after_transfer(report, serial, version_before, info, runtime.now(), result.is_ok()),
                 }
                 return Ok(None);
             }
@@ -397,6 +408,7 @@ pub fn run_connection<T: Read + Write, W>(
     runtime: &impl Runtime,
     mut link: Verified<T>,
     transport: Transport,
+    serial: Option<&Serial>,
     snap: &Mutex<Snapshot>,
     rx: &Receiver<Out>,
     on_msg: &impl Fn(Msg),
@@ -412,18 +424,16 @@ pub fn run_connection<T: Read + Write, W>(
     if transport == Transport::Bluetooth { current.time = None; }
     *generation = generation.wrapping_add(1);
     expire_confirmation(runtime, pending);
-    if transport == Transport::Usb {
-        if let Some(p) = pending {
-            if caps & CAP_FW_BUILD_DIGEST != 0 {
-                // Tie the reply to this USB session, including when the port reopens before reboot.
-                let request_id = *generation as u32;
-                p.last_seen = Some((version.clone(), BuildCheck::DigestPending(request_id)));
-                link.session.send(&Msg::FwGetBuildDigest { request_id })?;
-            } else if p.observe_version(version) {
-                let p = pending.take().unwrap();
-                runtime.log(&format!("knob: reboot confirmed by version, firmware {version}"));
-                (p.report)(FwEvent::Updated);
-            }
+    if let Some(p) = pending.as_mut().filter(|p| p.is_same_knob(transport, serial)) {
+        if caps & CAP_FW_BUILD_DIGEST != 0 {
+            // Tie the reply to this USB session, including when the port reopens before reboot.
+            let request_id = *generation as u32;
+            p.last_seen = Some((version.clone(), BuildCheck::DigestPending(request_id)));
+            link.session.send(&Msg::FwGetBuildDigest { request_id })?;
+        } else if p.observe_version(version) {
+            let p = pending.take().unwrap();
+            runtime.log(&format!("knob: reboot confirmed by version, firmware {version}"));
+            (p.report)(FwEvent::Updated);
         }
     }
     link.session.send_snapshot(&current)?;
@@ -436,7 +446,7 @@ pub fn run_connection<T: Read + Write, W>(
             transport);
     }
     let result = serve(runtime, &mut link.session, rx, on_msg, version, *generation,
-                       transport, on_conn, pending, promote, artwork);
+                       transport, serial, on_conn, pending, promote, artwork);
     runtime.log(&format!("knob: disconnected from {}", transport.label()));
     on_conn(None, *generation);
     result
@@ -517,6 +527,7 @@ mod tests {
     fn confirmation(previous: &str, expected: &str) -> Confirmation {
         Confirmation {
             report: Box::new(|_| {}),
+            serial: Serial::parse("00112233aabb").unwrap(),
             previous: previous.into(),
             expected: app_info(&crate::fw::fake_image(expected, "knob_v0", 1024)).unwrap(),
             last_seen: None,
@@ -543,7 +554,7 @@ mod tests {
             }).unwrap();
             let mut iteration = 0;
             let exit = serve::<_, ()>(&runtime, &mut session, &rx, &|_| {}, "test", 2,
-                Transport::Usb, &|_, _| {}, &mut None, &mut || {
+                Transport::Usb, None, &|_, _| {}, &mut None, &mut || {
                     iteration += 1;
                     if iteration == 2 {
                         if timeout { runtime.advance(Duration::from_secs(5)); }
@@ -585,7 +596,13 @@ mod tests {
     }
 
     fn check_reconnect(
-        mut pending: Confirmation, transport: Transport, version: &str, caps: u32, replies: &[Msg],
+        pending: Confirmation, transport: Transport, version: &str, caps: u32, replies: &[Msg],
+    ) -> (Vec<FwEvent>, Vec<Msg>) {
+        check_reconnect_with_serial(pending, transport, Serial::parse("00112233aabb").as_ref(), version, caps, replies)
+    }
+
+    fn check_reconnect_with_serial(
+        mut pending: Confirmation, transport: Transport, serial: Option<&Serial>, version: &str, caps: u32, replies: &[Msg],
     ) -> (Vec<FwEvent>, Vec<Msg>) {
         let runtime = TestRuntime::new();
         let bytes = Arc::new(Mutex::new(Vec::new()));
@@ -600,7 +617,7 @@ mod tests {
         pending.report = Box::new(move |event| report.send(event).unwrap());
         pending.deadline = runtime.now() + CONFIRM_TIMEOUT;
         let mut pending = Some(pending);
-        run_connection::<_, ()>(&runtime, link, transport, &Mutex::new(Snapshot::default()),
+        run_connection::<_, ()>(&runtime, link, transport, serial, &Mutex::new(Snapshot::default()),
             &rx, &|_| {}, &|_, _| {}, &mut 1, &mut pending, &mut || None).unwrap();
         runtime.advance(CONFIRM_TIMEOUT);
         expire_confirmation(&runtime, &mut pending);
@@ -618,6 +635,26 @@ mod tests {
             assert!(matches!(sent[0], Msg::Hello { caps, .. } if caps & CAP_FW_BUILD_DIGEST != 0));
             assert!(sent.contains(&Msg::FwGetBuildDigest { request_id: 2 }));
         }
+    }
+
+    #[test]
+    fn ota_cannot_confirm_a_reused_port_or_an_update_started_without_a_serial() {
+        let other = Serial::parse("00112233AABC").unwrap();
+        for serial in [None, Some(&other)] {
+            for caps in [0, CAP_FW_BUILD_DIGEST] {
+                let mut pending = confirmation("old", "new");
+                let reply = Msg::FwBuildDigest { request_id: 2, elf_sha256: pending.expected.elf_sha256 };
+                pending.last_seen = Some(("new".into(), BuildCheck::DigestPending(2)));
+                let (events, sent) = check_reconnect_with_serial(pending, Transport::Usb, serial, "new", caps, &[reply]);
+                assert!(matches!(events.as_slice(), [FwEvent::Unconfirmed(_)]));
+                assert!(!sent.iter().any(|msg| matches!(msg, Msg::FwGetBuildDigest { .. })));
+            }
+        }
+        let (report, events) = mpsc::channel();
+        let pending = Confirmation::after_transfer(Box::new(move |event| report.send(event).unwrap()), None,
+            "old", confirmation("old", "new").expected, Instant::now(), true);
+        assert!(pending.is_none());
+        assert!(matches!(events.try_recv().unwrap(), FwEvent::Unconfirmed(reason) if reason.contains("stable USB serial")));
     }
 
     #[test]
@@ -680,7 +717,7 @@ mod tests {
         tx.send(Out::Firmware { image: vec![], generation: 1,
             report: Box::new(move |event| *reported.lock().unwrap() = Some(event)) }).unwrap();
         drop(tx);
-        serve::<_, ()>(&TestRuntime::new(), &mut session, &rx, &|_| {}, "old", 2, Transport::Usb, &|_, _| {}, &mut None, &mut || None, Artwork::default()).unwrap();
+        serve::<_, ()>(&TestRuntime::new(), &mut session, &rx, &|_| {}, "old", 2, Transport::Usb, None, &|_, _| {}, &mut None, &mut || None, Artwork::default()).unwrap();
         assert!(bytes.lock().unwrap().is_empty());
         assert!(matches!(&*result.lock().unwrap(), Some(FwEvent::Failed(reason)) if reason.contains("connection changed")));
     }
@@ -736,7 +773,7 @@ mod tests {
         let mut switched = false;
         let mut remaining_polls = 150;
         let decode = || crate::protocol::Decoder::new().push(&bytes.lock().unwrap());
-        run_connection::<_, ()>(&TestRuntime::new(), link, transport, &snapshot, &rx, &|_| {}, &|connected, _| {
+        run_connection::<_, ()>(&TestRuntime::new(), link, transport, None, &snapshot, &rx, &|_| {}, &|connected, _| {
             if connected.is_some() {
                 let messages = decode();
                 assert!(messages.contains(&focus) && messages.contains(&dial));
@@ -799,7 +836,7 @@ mod tests {
         let io = ScriptedIo::with_messages(&[hello.clone(), hello]);
         let mut link = Verified::open(io, Instant::now() + Duration::from_secs(1)).unwrap();
         let (_tx, rx) = mpsc::channel();
-        let error = serve::<_, ()>(&TestRuntime::new(), &mut link.session, &rx, &|_| {}, "test", 1, Transport::Usb,
+        let error = serve::<_, ()>(&TestRuntime::new(), &mut link.session, &rx, &|_| {}, "test", 1, Transport::Usb, None,
                           &|_, _| {}, &mut None, &mut || None, Artwork::default())
             .err().expect("the resumed wired session must reopen");
         assert!(error.get_ref().is_some_and(|inner| inner.is::<UsbResumed>()));
@@ -819,7 +856,7 @@ mod tests {
         drop(tx);
         let seen = Mutex::new(Vec::new());
         serve::<_, ()>(&TestRuntime::new(), &mut link.session, &rx, &|msg| seen.lock().unwrap().push(msg), "test", 1,
-              Transport::Bluetooth, &|_, _| {}, &mut None, &mut || None, Artwork::default()).unwrap();
+              Transport::Bluetooth, None, &|_, _| {}, &mut None, &mut || None, Artwork::default()).unwrap();
         assert_eq!(*seen.lock().unwrap(), [live_turn]);
     }
 

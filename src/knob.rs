@@ -12,7 +12,7 @@ use detent::knob_transport::UsbProbe;
 use detent::ble_selection::{preference, Preference};
 use detent::link::{Snapshot, UsbResumed};
 use detent::protocol::{Msg, PID, VID};
-use detent::usb_discovery::{Identity as Endpoint, PortBackoff};
+use detent::usb_discovery::{Identity as Endpoint, PortBackoff, Serial};
 use detent::wake::Wake;
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{self, Receiver, SendError, Sender, TryRecvError};
@@ -165,15 +165,14 @@ fn find_ports(target: Option<&Endpoint>) -> Vec<Endpoint> {
     // For testing with tools/fake_knob.py: a virtual COM port (which has no VID/PID), or tcp:host:port
     if let Some(p) = std::env::var_os("DETENT_KNOB_PORT") {
         let name = p.to_string_lossy().into_owned();
-        return target.is_none_or(|t| t.name == name).then_some(Endpoint { name, serial: None }).into_iter().collect();
+        let endpoint = Endpoint { name, serial: None };
+        return target.is_none_or(|t| t.matches(&endpoint)).then_some(endpoint).into_iter().collect();
     }
     serialport::available_ports().unwrap_or_default().into_iter().filter_map(|p| match p.port_type {
         serialport::SerialPortType::UsbPort(u) if u.vid == VID && u.pid == PID => {
             // The knob uses a 12-digit hex USB serial. Windows may expose only the composite
-            // interface instance instead, in which case use the original COM name.
-            let serial = u.serial_number
-                .filter(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                .map(|s| s.to_ascii_uppercase());
+            // interface instance instead. The COM fallback is only for reconnecting.
+            let serial = u.serial_number.as_deref().and_then(Serial::parse);
             let endpoint = Endpoint { name: p.port_name, serial };
             target.is_none_or(|t| t.matches(&endpoint)).then_some(endpoint)
         }
@@ -294,7 +293,7 @@ pub fn start(
             });
             match attempt {
                 Attempt::Usb(Wired { endpoint, link }) => {
-                    let result = run_connection(&runtime, link, Transport::Usb, &snap, &rx, &on_msg, &on_conn,
+                    let result = run_connection(&runtime, link, Transport::Usb, endpoint.serial.as_ref(), &snap, &rx, &on_msg, &on_conn,
                                                 &mut generation, &mut pending, &mut || None::<Wired>);
                     let resumed = result.as_ref().is_err_and(|error| {
                         error.get_ref().is_some_and(|inner| inner.is::<UsbResumed>() || inner.is::<SetupTimedOut>())
@@ -342,7 +341,7 @@ pub fn start(
                             status("Bluetooth knob connected.".into());
                             crate::winutil::log(&format!("knob: Bluetooth HELLO after {} ms", started.elapsed().as_millis()));
                             let bluetooth_runtime = WindowsRuntime { wake: &wake, keep_running: Some(&keep_running) };
-                            match run_connection(&bluetooth_runtime, link, Transport::Bluetooth, &snap, &rx, &on_msg,
+                            match run_connection(&bluetooth_runtime, link, Transport::Bluetooth, None, &snap, &rx, &on_msg,
                                                  &on_conn, &mut generation, &mut pending,
                                                  &mut || probe.promote(runtime.now(), || start_usb_probe(&backoff, &wake))) {
                                 Ok(wired) => {

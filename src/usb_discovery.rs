@@ -5,7 +5,19 @@ const RETRY_DELAY: Duration = Duration::from_secs(5);
 
 pub struct Identity {
     pub name: String,
-    pub serial: Option<String>,
+    pub serial: Option<Serial>,
+}
+
+/// The knob firmware uses its factory MAC as its USB serial.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Serial(String);
+
+impl Serial {
+    pub fn parse(serial: &str) -> Option<Self> {
+        let serial = serial.to_ascii_uppercase();
+        (serial.len() == 12 && serial.bytes().all(|b| b.is_ascii_hexdigit())
+            && serial != "000000000000" && serial != "FFFFFFFFFFFF").then_some(Self(serial))
+    }
 }
 
 impl Identity {
@@ -50,11 +62,18 @@ mod tests {
 
     #[test]
     fn ota_target_follows_serial_to_new_port_without_accepting_a_different_knob() {
-        let target = Identity { name: "COM1".into(), serial: Some("original".into()) };
-        assert!(!target.matches(&Identity { name: "COM1".into(), serial: Some("other".into()) }));
-        assert!(target.matches(&Identity { name: "COM2".into(), serial: Some("original".into()) }));
+        let target = Identity { name: "COM1".into(), serial: Serial::parse("00112233aabb") };
+        assert!(!target.matches(&Identity { name: "COM1".into(), serial: Serial::parse("00112233aabc") }));
+        assert!(target.matches(&Identity { name: "COM2".into(), serial: Serial::parse("00112233AABB") }));
         let target = Identity { name: "COM1".into(), serial: None };
         assert!(!target.matches(&Identity { name: "COM2".into(), serial: None }));
         assert!(target.matches(&Identity { name: "COM1".into(), serial: None }));
+    }
+
+    #[test]
+    fn missing_or_placeholder_usb_serials_are_not_device_identities() {
+        for serial in ["", "0123456789", "6&2060DD35&0&0000", "000000000000", "ffffffffffff"] {
+            assert!(Serial::parse(serial).is_none());
+        }
     }
 }
