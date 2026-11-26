@@ -14,6 +14,7 @@ start Detent with DETENT_KNOB_PORT=tcp:127.0.0.1:5577 and run
 Select the HELLO capabilities with --profile legacy (default), media, or modern.
 For example, python tools/fake_knob.py --profile modern tcp:5577.
 Use --setup-result failed or --setup-result timeout to exercise setup errors.
+In TCP mode the simulator stays listening when Detent reconnects after a timeout.
 
 Prints every message Detent sends, and sends LAMP_STATE with a new brightness every 5 s, the way the
 real knob reports a change it made to the lamp. It also answers a firmware update like the real knob
@@ -23,7 +24,8 @@ real knob reports a change it made to the lamp. It also answers a firmware updat
   v  first app's volume -10          t T  turn +1 / -1 (scrolls or zooms in an app mode)
 """
 import argparse
-import struct, sys, time, zlib
+import socket
+import struct, time, zlib
 
 
 CAP_MEDIA_EXT = 1 << 8
@@ -119,44 +121,41 @@ def key():
     return msvcrt.getwch() if msvcrt.kbhit() else None
 
 class TcpPort:
-    """Listens on 127.0.0.1:<port> and waits for Detent to connect; reads and writes like pyserial"""
-    def __init__(self, tcp_port: int):
-        import socket
-        srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", tcp_port)); srv.listen(1)
-        print(f"waiting for Detent on tcp port {tcp_port}...")
-        self.sock, _ = srv.accept(); srv.close()
+    """An accepted TCP connection with the read/write interface used by pyserial."""
+    def __init__(self, client: socket.socket):
+        self.sock = client
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock.settimeout(0.05)
-        print("Detent connected")
 
     def read(self, n: int) -> bytes:
-        import socket
         try:
             data = self.sock.recv(n)
         except socket.timeout:
             return b""
         if not data:
-            sys.exit("Detent closed the connection")
+            raise ConnectionAbortedError("Detent closed the connection")
         return data
 
     def write(self, data: bytes):
         self.sock.sendall(data)
 
-def main():
-    parser = argparse.ArgumentParser(description="Simulate a Detent knob over serial or TCP.")
-    parser.add_argument("port", help="serial port (e.g. COM11) or tcp:PORT")
-    parser.add_argument("--profile", choices=PROFILES, default="legacy",
-                        help="HELLO capability profile (default: legacy)")
-    parser.add_argument("--setup-result", choices=("saved", "failed", "timeout"), default="saved",
-                        help="result for Wi-Fi and weather setup")
-    args = parser.parse_args()
-    caps = PROFILES[args.profile]
-    if args.port.startswith("tcp:"):
-        port = TcpPort(int(args.port[4:]))
-    else:
-        import serial  # pyserial
-        port = serial.Serial(args.port, 115200, timeout=0.05)
+def serve_tcp(tcp_port: int, caps: int, setup_result: str):
+    with socket.socket() as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", tcp_port))
+        server.listen(1)
+        print(f"waiting for Detent on tcp port {server.getsockname()[1]}...")
+        while True:
+            client, _ = server.accept()
+            with client:
+                print("Detent connected")
+                try:
+                    serve_link(TcpPort(client), caps, setup_result)
+                except (ConnectionError, socket.timeout) as error:
+                    print(f"Detent disconnected: {error}")
+
+
+def serve_link(port, caps: int, setup_result: str):
     port.write(frame(0x01, struct.pack("<BI", 2, caps) + s("fake-0.2")))
     buf, bright, next_state = bytearray(), 30, time.time() + 5
     apps, mic, monitor, fw, mode = [], False, 50, None, 0
@@ -170,8 +169,8 @@ def main():
                 d = cobs_decode(raw); ty, n = d[0], struct.unpack("<H", d[1:3])[0]
                 if n != len(d) - 3: print("bad length"); continue
                 p = d[3:]
-                if ty in (0x20, 0x22) and args.setup_result != "timeout":
-                    saved = args.setup_result == "saved"
+                if ty in (0x20, 0x22) and setup_result != "timeout":
+                    saved = setup_result == "saved"
                     reply = ("Provisioning saved" if saved else "Provisioning failed") if ty == 0x20 else (
                         "Weather location saved" if saved else "Weather location save failed")
                     port.write(frame(0x31, s(reply)))
@@ -200,6 +199,8 @@ def main():
                     print("firmware received:", "ok, saved as fake_knob_fw.bin" if good else "CRC MISMATCH")
                 if ty != 0x11 or p[8:10] == b"\0\0":  # print the first chunk of each cover only
                     print(describe(ty, p))
+            except (ConnectionError, socket.timeout):
+                raise
             except Exception as e:
                 print("bad frame:", e)
         if time.time() > next_state:
@@ -226,6 +227,23 @@ def main():
             else:
                 port.write(frame(0x35, struct.pack("<Bb", mode, steps)))
                 print(f"-> TURN {steps} in mode {mode}")
+
+def main():
+    parser = argparse.ArgumentParser(description="Simulate a Detent knob over serial or TCP.")
+    parser.add_argument("port", help="serial port (e.g. COM11) or tcp:PORT")
+    parser.add_argument("--profile", choices=PROFILES, default="legacy",
+                        help="HELLO capability profile (default: legacy)")
+    parser.add_argument("--setup-result", choices=("saved", "failed", "timeout"), default="saved",
+                        help="result for Wi-Fi and weather setup")
+    args = parser.parse_args()
+    caps = PROFILES[args.profile]
+    if args.port.startswith("tcp:"):
+        serve_tcp(int(args.port[4:]), caps, args.setup_result)
+    else:
+        import serial  # pyserial
+        with serial.Serial(args.port, 115200, timeout=0.05) as port:
+            serve_link(port, caps, args.setup_result)
+
 
 if __name__ == "__main__":
     main()
