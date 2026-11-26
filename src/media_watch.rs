@@ -62,6 +62,8 @@ impl SeekReadback {
         }
         if self.deadline.is_some_and(|deadline| now >= deadline) {
             self.deadline = None;
+            // The watcher publishes this position when it releases the preview.
+            self.previous_position = position;
             SeekUpdate::TimedOut
         } else {
             update
@@ -236,6 +238,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_timed_out_seek_can_correct_back_to_its_initial_position() {
+        let now = Instant::now();
+        let timeout = now + Duration::from_secs(2);
+        let initial = 11 * TICKS_PER_SECOND;
+        let rounded = 12 * TICKS_PER_SECOND;
+        let first = SeekReadback::new(7, Some(1), Some(100), Some(initial), 118_000_000, now);
+        let mut pending = SeekReadback::new(7, Some(2), Some(100), Some(initial), 112_000_000, now)
+            .after(Some(first));
+
+        assert_eq!(pending.observe(Some(100), Some(rounded), timeout), SeekUpdate::TimedOut);
+        assert_eq!(pending.observe(Some(101), Some(initial), timeout), SeekUpdate::Intermediate);
+        assert_eq!(pending.observe(Some(101), Some(initial), timeout), SeekUpdate::Waiting);
     }
 
     #[test]
