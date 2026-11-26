@@ -1,13 +1,13 @@
 use std::fs::{self, File};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{LocalFree, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION_1,
     SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
@@ -17,7 +17,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, MoveFileExW, ReplaceFileW, CREATE_NEW, FILE_ATTRIBUTE_ENCRYPTED,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
 };
 
 struct Descriptor(PSECURITY_DESCRIPTOR);
@@ -60,6 +60,26 @@ pub(super) struct Destination {
 }
 
 impl Destination {
+    pub(super) fn from_source(source: &File) -> io::Result<Self> {
+        let metadata = source.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::other("Legacy settings must be a regular file"));
+        }
+        let mut descriptor = Descriptor(null_mut());
+        let mut dacl = null_mut();
+        let error = unsafe {
+            GetSecurityInfo(source.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                null_mut(), null_mut(), &mut dacl, null_mut(), &mut descriptor.0)
+        };
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+        Ok(Self {
+            existing: Some((descriptor, dacl)),
+            encrypted: metadata.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0,
+        })
+    }
+
     pub(super) fn inspect(path: &Path, dir: &Path) -> io::Result<Self> {
         match fs::symlink_metadata(path) {
             Ok(metadata) => {
@@ -162,6 +182,11 @@ impl Destination {
     }
 }
 
+pub(super) fn open_source(path: &Path) -> io::Result<File> {
+    // Keep the bytes and protection metadata tied to the same stable file.
+    fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
+}
+
 pub(super) fn publish_new(staged: &Path, path: &Path) -> io::Result<()> {
     let staged = wide_path(staged)?;
     let path = wide_path(path)?;
@@ -206,6 +231,24 @@ mod tests {
         let text = unsafe { std::slice::from_raw_parts(sddl, size as usize).to_vec() };
         unsafe { LocalFree(sddl.cast()) };
         text
+    }
+
+    #[test]
+    fn migration_keeps_the_legacy_files_restrictive_dacl() {
+        let dir = tmp("windows-migration-acl");
+        let legacy = dir.join("legacy.json");
+        let target = dir.join("Detent").join("settings.json");
+        let protection = Destination::inspect(&legacy, &dir).unwrap();
+        let descriptor = Descriptor::from_sddl(windows_sys::w!("D:P(D;;FR;;;AN)(A;;FA;;;OW)")).unwrap();
+        let mut file = protection.stage_file(&legacy, descriptor.0).unwrap();
+        let bytes = br#"{"token":"original"}"#;
+        file.write_all(bytes).unwrap();
+        drop(file);
+
+        assert!(crate::settings::migrate_from(&legacy, &target).unwrap());
+        assert_eq!(dacl(&target), dacl(&legacy));
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

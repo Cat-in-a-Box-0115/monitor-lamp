@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -172,25 +172,27 @@ pub fn migrate_from(old: &std::path::Path, new: &std::path::Path) -> std::io::Re
     if file_present(new)? || replacement_backup(new)?.is_some() {
         return Ok(false);
     }
-    let mut source = match std::fs::File::open(old) {
+    #[cfg(windows)]
+    let opened = windows_save::open_source(old);
+    #[cfg(not(windows))]
+    let opened = std::fs::File::open(old);
+    let mut source = match opened {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound && !file_present(old)? => return Ok(false),
         Err(e) => return Err(e),
     };
-    if let Some(dir) = new.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut target = match std::fs::OpenOptions::new().write(true).create_new(true).open(new) {
-        Ok(file) => file,
+    #[cfg(windows)]
+    let protection = windows_save::Destination::from_source(&source)?;
+    let mut bytes = Vec::new();
+    source.read_to_end(&mut bytes)?;
+    parse_json(&bytes)?;
+    let dir = settings_parent(new);
+    std::fs::create_dir_all(dir)?;
+    match write_staged(dir, #[cfg(windows)] &protection, &bytes, |temp| publish_new(temp, new)) {
+        Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    if let Err(e) = io::copy(&mut source, &mut target) {
-        drop(target);
-        let _ = std::fs::remove_file(new);
-        return Err(e);
+        Err(e) => Err(e),
     }
-    Ok(true)
 }
 
 pub fn file() -> PathBuf {
@@ -235,8 +237,11 @@ pub fn read_existing(path: &Path) -> io::Result<Settings> {
 }
 
 fn read_json(path: &Path) -> io::Result<Settings> {
-    let text = std::fs::read_to_string(path)?;
-    serde_json::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    parse_json(&std::fs::read(path)?)
+}
+
+fn parse_json(bytes: &[u8]) -> io::Result<Settings> {
+    serde_json::from_slice(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 fn file_present(path: &Path) -> io::Result<bool> {
@@ -391,13 +396,24 @@ fn save_to(path: &Path, s: &Settings) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(windows)]
     let destination = windows_save::Destination::inspect(path, dir)?;
+    #[cfg(windows)]
+    return write_staged(dir, &destination, &bytes, |temp| destination.replace(temp, path));
+    #[cfg(not(windows))]
+    write_staged(dir, &bytes, |temp| std::fs::rename(temp, path))
+}
 
+fn write_staged(
+    dir: &Path,
+    #[cfg(windows)] protection: &windows_save::Destination,
+    bytes: &[u8],
+    publish: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let (temp, mut file) = loop {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let temp = dir.join(format!(".detent-settings-{}-{id}.tmp", std::process::id()));
         #[cfg(windows)]
-        let stage = destination.stage(&temp);
+        let stage = protection.stage(&temp);
         #[cfg(not(windows))]
         let stage = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp);
         match stage {
@@ -406,12 +422,9 @@ fn save_to(path: &Path, s: &Settings) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     };
-    let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    #[cfg(windows)]
-    let result = written.and_then(|()| destination.replace(&temp, path));
-    #[cfg(not(windows))]
-    let result = written.and_then(|()| std::fs::rename(&temp, path));
+    let result = written.and_then(|()| publish(&temp));
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -645,6 +658,23 @@ mod tests {
         let saved = read_existing(&path).unwrap();
         assert_eq!(saved.token, "legacy");
         assert_eq!(saved.user_brightness, Some(45));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn migration_publishes_only_a_complete_legacy_profile() {
+        let dir = tmp("migration-staging");
+        let old = dir.join("legacy.json");
+        let new = dir.join("Detent").join("settings.json");
+        std::fs::write(&old, "{").unwrap();
+        assert!(migrate_from(&old, &new).is_err());
+        assert!(!new.exists());
+
+        let original = r#"{"token":"original","futureSetting":true}"#;
+        std::fs::write(&old, original).unwrap();
+        assert!(migrate_from(&old, &new).unwrap());
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), original);
+        assert_eq!(std::fs::read_dir(new.parent().unwrap()).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
