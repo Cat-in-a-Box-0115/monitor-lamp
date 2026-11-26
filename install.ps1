@@ -29,18 +29,6 @@ function Remove-MonitorLamp {
     Remove-ItemProperty $runKey 'Monitor Lamp' -ErrorAction SilentlyContinue
 }
 
-function Wait-RestartWindow($process) {
-    # The previous app starts in the foreground and synchronizes autostart before showing its window.
-    $elapsed = [Diagnostics.Stopwatch]::StartNew()
-    while ($elapsed.ElapsedMilliseconds -lt 15000) {
-        $process.Refresh()
-        if ($process.HasExited) { throw "Previous app exited during startup (exit code $($process.ExitCode))" }
-        if ($process.MainWindowHandle -ne [IntPtr]::Zero) { return }
-        Start-Sleep -Milliseconds 100
-    }
-    throw 'Previous app did not show its window during rollback'
-}
-
 if ($Uninstall) {
     Get-Process 'Detent', 'detent', 'Monitor Lamp', 'monitor-lamp' -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Milliseconds 500
@@ -157,7 +145,6 @@ try {
     $restartAttempted = $false
     if ($executableRestored -and $null -ne $previousProcess -and $previousProcess.HasExited -and $previousPath) {
         $restartAttempted = $true
-        $restarted = $null
         try {
             $restartPath = $previousPath
             if ([IO.Path]::GetFileName($previousPath) -ieq 'Detent.exe' -and
@@ -170,18 +157,11 @@ try {
                 $restartPath = $rollbackExe
             }
             $restarted = Start-Process $restartPath -PassThru
-            Wait-RestartWindow $restarted
+            if ($restarted.WaitForExit(1000)) {
+                throw "Previous app exited during startup (exit code $($restarted.ExitCode))"
+            }
         } catch {
             Write-Warning "Couldn't restart $previousPath. $_"
-            if ($null -ne $restarted -and -not $restarted.HasExited) {
-                try {
-                    # Prevent a late startup write after the Run value is restored.
-                    $restarted | Stop-Process -Force
-                    if (-not $restarted.WaitForExit(5000)) { throw 'Previous app did not exit' }
-                } catch {
-                    Write-Warning "Couldn't stop the incomplete restart. It may still change the Run value. $_"
-                }
-            }
         }
     }
     if ($runCaptured -and ($registrationTouched -or $restartAttempted)) {
