@@ -1,9 +1,9 @@
 // High-level wrapper around the miIO client for the Yeelight Screen Light Bar (lamp15).
 
-use detent::miio::{Error, Guard, Miio};
-use detent::capture_run::Run;
-use detent::latest::Latest;
-use detent::power_request::Request;
+use crate::miio::{Error, Guard, Miio};
+use crate::capture_run::Run;
+use crate::latest::Latest;
+use crate::power_request::Request;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -29,6 +29,7 @@ type LogFn = Box<dyn Fn(String) + Send + Sync>;
 #[derive(Default)]
 struct Connection {
     miio: Option<Arc<Miio>>,
+    generation: u64,
     creds: (String, String),
     online: Option<bool>,
     failures: u32,
@@ -82,6 +83,7 @@ impl Lamp {
         let mut connection = self.connection.lock().unwrap();
         *connection = Connection {
             miio: miio.map(Arc::new),
+            generation: connection.generation.wrapping_add(1),
             creds: (ip.to_string(), token.to_string()),
             online,
             failures: 0,
@@ -109,14 +111,37 @@ impl Lamp {
         self.call_guarded(method, params, timeout_ms, retries, None)
     }
 
-    pub(crate) fn call_guarded(
+    pub fn call_guarded(
         &self, method: &str, params: Value, timeout_ms: u64, retries: u32, request: Option<Guard<'_>>,
     ) -> Result<Value, Error> {
-        let miio = self.connection.lock().unwrap().miio.clone().ok_or(Error::NotSetUp)?;
+        self.call_on(method, params, timeout_ms, retries, request, None)
+    }
+
+    fn call_on(
+        &self, method: &str, params: Value, timeout_ms: u64, retries: u32, request: Option<Guard<'_>>,
+        generation: Option<u64>,
+    ) -> Result<Value, Error> {
+        let (miio, generation) = {
+            let connection = self.connection.lock().unwrap();
+            if generation.is_some_and(|generation| connection.generation != generation) {
+                return Err(Error::Superseded);
+            }
+            (connection.miio.clone().ok_or(Error::NotSetUp)?, connection.generation)
+        };
         let result = miio.call(method, params, Duration::from_millis(timeout_ms), retries, request);
+        self.finish_call(&miio, generation, result)
+    }
+
+    fn finish_call(&self, miio: &Arc<Miio>, generation: u64, result: Result<Value, Error>) -> Result<Value, Error> {
         let mut connection = self.connection.lock().unwrap();
-        if connection.miio.as_ref().is_none_or(|active| !Arc::ptr_eq(active, &miio)) {
+        if connection.generation != generation {
             return Err(Error::Superseded);
+        }
+        if connection.miio.as_ref().is_none_or(|active| !Arc::ptr_eq(active, miio)) {
+            return match result {
+                Err(Error::Timeout(_)) => Err(Error::SocketReplaced),
+                result => result,
+            };
         }
         match &result {
             Ok(_) => {
@@ -156,12 +181,16 @@ impl Lamp {
         if !persist {
             return self.call_guarded(method, params, 800, 2, Some(Guard::Power(request)));
         }
+        let generation = self.connection.lock().unwrap().generation;
         let until = Instant::now() + Duration::from_secs(180);
         loop {
-            match self.call_guarded(method, params.clone(), 1000, 0, Some(Guard::Power(request))) {
+            if !request.is_current() {
+                return Err(Error::Superseded);
+            }
+            match self.call_on(method, params.clone(), 1000, 0, Some(Guard::Power(request)), Some(generation)) {
                 Ok(v) => return Ok(v),
-                Err(e @ (Error::Lamp(_) | Error::NotSetUp | Error::Superseded)) => return Err(e),
-                Err(e) if Instant::now() > until => return Err(e),
+                Err(e) if !e.retryable() || Instant::now() >= until => return Err(e),
+                Err(Error::SocketReplaced) => {}
                 Err(_) => thread::sleep(Duration::from_secs(2)),
             }
         }
@@ -185,6 +214,38 @@ impl Lamp {
 
     pub fn stream_for(&self, run: &Run, rgb: u32, transition_ms: u32) {
         run.run(|| self.stream.push((rgb, transition_ms, run.clone())));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_retry_survives_socket_replacement_but_ends_on_cancellation_or_reconfigure() {
+        let lamp = Lamp::new(Box::new(|_, _| {}), Box::new(|_| {}));
+        let configure = || lamp.configure("127.0.0.1", "00000000000000000000000000000000");
+        configure();
+        let (original, generation) = {
+            let connection = lamp.connection.lock().unwrap();
+            (connection.miio.clone().unwrap(), connection.generation)
+        };
+        let timeout = || Err(Error::Timeout("offline".into()));
+        for _ in 0..3 {
+            assert!(lamp.finish_call(&original, generation, timeout()).unwrap_err().retryable());
+        }
+        let replaced = lamp.finish_call(&original, generation, timeout()).unwrap_err();
+        assert!(matches!(replaced, Error::SocketReplaced));
+        assert!(replaced.retryable());
+        let cancelled = lamp.finish_call(&original, generation, Err(Error::Superseded)).unwrap_err();
+        assert!(!cancelled.retryable());
+
+        configure();
+        assert!(!lamp.finish_call(&original, generation, timeout()).unwrap_err().retryable());
+        assert!(matches!(
+            lamp.call_on("set_power", json!([]), 0, 0, None, Some(generation)),
+            Err(Error::Superseded),
+        ));
     }
 }
 

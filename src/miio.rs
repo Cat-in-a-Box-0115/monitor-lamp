@@ -27,6 +27,13 @@ pub enum Error {
     Lamp(String),
     NotSetUp,
     Superseded,
+    SocketReplaced,
+}
+
+impl Error {
+    pub(crate) fn retryable(&self) -> bool {
+        matches!(self, Self::Timeout(_) | Self::SocketReplaced)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +58,7 @@ impl fmt::Display for Error {
         match self {
             Error::Timeout(m) | Error::Lamp(m) => f.write_str(m),
             Error::Superseded => f.write_str("Lamp command superseded"),
+            Error::SocketReplaced => f.write_str("Lamp socket was replaced"),
             Error::NotSetUp => f.write_str("Lamp not set up — add its IP and token in Settings"),
         }
     }

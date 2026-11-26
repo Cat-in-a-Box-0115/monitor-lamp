@@ -11,7 +11,6 @@ mod hooks;
 mod knob;
 #[cfg(feature = "experimental-ble")]
 mod knob_ble;
-mod lamp;
 mod media;
 mod popup;
 mod stats;
@@ -23,7 +22,7 @@ slint::include_modules!();
 
 use capture::ScreenSync;
 use flow::FlowPlayer;
-use lamp::{Lamp, State};
+use detent::lamp::{self, Lamp, State};
 use detent::album_colour::AlbumColour;
 use detent::latest::Latest;
 use detent::power_request::{Intent, Output, PowerRequests, Request};
