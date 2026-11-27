@@ -556,12 +556,13 @@ mod tests {
 
     #[test]
     fn migration_keeps_the_legacy_files_restrictive_dacl() {
-        let dir = tmp("windows-migration-acl");
+        let dir = plain_tmp("windows-migration-acl");
         let legacy = dir.join("legacy.json");
         let target = dir.join("Detent").join("settings.json");
         let protection = Destination::inspect(&legacy, &dir).unwrap();
         let descriptor = Descriptor::from_sddl(windows_sys::w!("D:P(D;;FR;;;AN)(A;;FA;;;OW)")).unwrap();
         let mut file = protection.stage_file(&legacy, descriptor.0, 0).unwrap();
+        assert_eq!(file.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_ENCRYPTED, 0);
         let bytes = br#"{"token":"original"}"#;
         file.write_all(bytes).unwrap();
         drop(file);
