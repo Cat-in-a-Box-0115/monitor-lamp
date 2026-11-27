@@ -55,16 +55,7 @@ pub fn mirror(p: &Popup, ui: &AppWindow) {
     p.set_auto_resume(ui.get_auto_resume());
     p.set_desk_dot(ui.get_main_tint());
     p.set_bg_dot(ui.get_bg_color());
-    let state = if ui.get_mode() == 2 && ui.get_sync_running() {
-        "sync"
-    } else if ui.get_mode() == 1 && !ui.get_active_flow().is_empty() {
-        "flow"
-    } else if ui.get_mode() == 3 {
-        "album"
-    } else {
-        "on"
-    };
-    p.set_bg_state(state.into());
+    p.set_bg_state(ui.get_bg_state());
     // Don't move a slider under the user's finger
     if app().last_input.lock().unwrap().elapsed() > Duration::from_secs(1) {
         p.set_bright(ui.get_main_bright());

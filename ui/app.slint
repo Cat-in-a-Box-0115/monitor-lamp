@@ -560,28 +560,23 @@ export component AppWindow inherits Window {
 
     // main light
     in property <bool> main-on;
-    in property <string> main-sub;
     in property <color> main-tint: #ffd9a8;
     in-out property <float> main-bright: 60;
     in-out property <float> main-temp: 4000;
-    in property <string> bright-label: "60%";
     in property <bool> auto-active;
     in property <string> auto-resume;
 
     // backlight
     in property <bool> bg-on;
     in property <color> bg-color: #ffb340;
-    in property <brush> bg-fill: #ffb340;
-    in property <string> bg-sub;
+    out property <string> bg-state: root.mode == 3 ? "album" : root.mode == 2 && root.sync-running ? "sync" : root.mode == 1 && root.active-flow != "" ? "flow" : "on";
     in property <string> bg-hex: "#FFB340";
     in-out property <float> bg-bright: 100;
-    in-out property <float> hue: 36;
-    in-out property <int> mode: 0; // 0 solid, 1 flow, 2 screen sync
+    in-out property <int> mode: 0; // 0 solid, 1 flow, 2 screen sync, 3 album
     in property <[color]> swatches;
     in property <[FlowItem]> flows;
     in property <string> active-flow;
     in-out property <float> flow-speed: 4;
-    property <string> custom-hex-text;
 
     // screen sync
     in property <bool> sync-running;
@@ -658,7 +653,6 @@ export component AppWindow inherits Window {
     callback auto-pause();
     callback bg-toggled(bool);
     callback bg-bright-moved(float);
-    callback hue-moved(float);
     callback pick-color(color);
     callback custom-hex(string);
     callback mode-selected(int);
@@ -758,7 +752,7 @@ export component AppWindow inherits Window {
                 bg-on: root.bg-on;
                 auto-on: root.auto-active;
                 auto-resume: root.auto-resume;
-                bg-state: root.mode == 3 ? "album" : root.mode == 2 && root.sync-running ? "sync" : root.mode == 1 && root.active-flow != "" ? "flow" : "on";
+                bg-state: root.bg-state;
                 desk-dot: root.main-tint;
                 bg-dot: root.bg-color;
                 bright <=> root.main-bright;

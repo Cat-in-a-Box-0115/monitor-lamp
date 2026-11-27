@@ -80,7 +80,6 @@ $installed = $false
 $registrationTouched = $false
 $keepShortcutBackup = $false
 $run = $null
-$runCaptured = $false
 $rawValue = [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames
 $previousProcess = $null
 $previousPath = $null
@@ -109,7 +108,6 @@ try {
         if ($null -eq $previousRun) { throw "Couldn't capture the Detent Run value" }
         $previousRunKind = $run.GetValueKind('Detent')
     }
-    $runCaptured = $true
 
     $running = @(Get-Process 'Detent', 'Monitor Lamp', 'monitor-lamp' -ErrorAction SilentlyContinue)
     $previousProcess = $running | Select-Object -First 1
@@ -214,7 +212,7 @@ try {
             Write-Warning "The verified rollback executable was retained at $rollbackExe."
         }
     }
-    if ($runCaptured -and ($registrationTouched -or $restartAttempted)) {
+    if ($registrationTouched -or $restartAttempted) {
         try {
             if ($hadRun) {
                 $run.SetValue('Detent', $previousRun, $previousRunKind)

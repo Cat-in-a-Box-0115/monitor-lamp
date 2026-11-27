@@ -20,7 +20,6 @@ pub struct State {
     pub bg_power: bool,
     pub bg_bright: u32,
     pub bg_rgb: u32,
-    pub bg_flowing: bool,
 }
 
 type StatusFn = Box<dyn Fn(Option<bool>, Option<String>) + Send + Sync>;
@@ -283,6 +282,5 @@ fn parse_state(value: &Value) -> Option<State> {
         bg_power: power(3).unwrap_or(false),
         bg_bright: number(4).unwrap_or(0),
         bg_rgb: number(5).unwrap_or(0),
-        bg_flowing: number(6) == Some(1),
     })
 }

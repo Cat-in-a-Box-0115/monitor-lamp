@@ -1,7 +1,7 @@
 use crate::{
     app, apply_circadian, apply_state, begin_back_power, begin_power, circadian, companion,
-    hue_to_rgb, is_installed, kelvin_color, media, persist_settings, poll_state, popup, publish_rules, quit,
-    refresh_album_power, rgb_of, set_bg_color, set_circadian_enabled, set_power, settings, show_bright_label, show_circadian,
+    is_installed, kelvin_color, media, persist_settings, poll_state, popup, publish_rules, quit,
+    refresh_album_power, rgb_of, set_bg_color, set_circadian_enabled, set_power, settings, show_circadian,
     show_curve, show_mixer_pins, show_settings, show_turn_overrides, show_window, start_album, start_flow, start_sync,
     stop_album, stop_flow, stop_sync,
     test_lamp_settings, toggle_circadian_pause, touched, ui_do, unix_now, update_firmware, update_settings, winutil, AppWindow,
@@ -139,12 +139,10 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
         });
     });
 
-    let u = w.clone();
-    ui.on_main_bright_moved(move |v| {
+    ui.on_main_bright_moved(|v| {
         touched();
         let bright = v.round() as u32;
         crate::set_user_brightness(bright, settings::SLIDER_SAVE_DELAY);
-        show_bright_label(&u.unwrap());
         app().send_bright.push(bright);
     });
 
@@ -195,15 +193,9 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
     });
 
     let u = w.clone();
-    ui.on_hue_moved(move |h| {
-        touched();
-        set_bg_color(&u.unwrap(), hue_to_rgb(h as f64), false);
-    });
-
-    let u = w.clone();
     ui.on_pick_color(move |c| {
         touched();
-        set_bg_color(&u.unwrap(), rgb_of(c), true);
+        set_bg_color(&u.unwrap(), rgb_of(c));
     });
 
     let u = w.clone();
@@ -211,7 +203,7 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
         let hex = t.trim().trim_start_matches('#');
         if let (6, Ok(rgb)) = (hex.len(), u32::from_str_radix(hex, 16)) {
             touched();
-            set_bg_color(&u.unwrap(), rgb, true);
+            set_bg_color(&u.unwrap(), rgb);
         }
     });
 

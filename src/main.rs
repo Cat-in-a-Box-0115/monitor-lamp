@@ -106,24 +106,6 @@ fn kelvin_color(k: u32) -> Color {
     Color::from_rgb_u8(r, g, b)
 }
 
-fn hue_to_rgb(h: f64) -> u32 {
-    let x = (255.0 * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs())).round() as u32;
-    let (r, g, b) = match (h / 60.0).floor() as u32 % 6 {
-        0 => (255, x, 0),
-        1 => (x, 255, 0),
-        2 => (0, 255, x),
-        3 => (0, x, 255),
-        4 => (x, 0, 255),
-        _ => (255, 0, x),
-    };
-    (r << 16) | (g << 8) | b
-}
-
-fn rgb_to_hue(rgb: u32) -> Option<f64> {
-    let (h, s, _) = flow::to_hsv(rgb);
-    (s > 0.0).then_some(h)
-}
-
 /// Run on the UI thread, from any thread
 fn ui_do(f: impl FnOnce(&AppWindow) + Send + 'static) {
     if let Some(a) = APP.get() {
@@ -449,13 +431,9 @@ fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
         ui.set_main_temp(r.ct as f32);
         ui.set_main_tint(kelvin_color(r.ct as u32));
     }
-    show_bright_label(ui);
     ui.set_bg_on(r.bg_power);
     if !a.sync.running() && !a.flow.running() {
         show_bg_color(ui, r.bg_rgb);
-        if let Some(h) = rgb_to_hue(r.bg_rgb) {
-            ui.set_hue(h as f32);
-        }
     }
     poll_state();
 }
@@ -624,17 +602,10 @@ fn apply_state(ui: &AppWindow, s: &State) {
         ui.set_main_temp(s.ct as f32);
         ui.set_main_tint(kelvin_color(s.ct));
     }
-    show_bright_label(ui);
     ui.set_bg_on(s.bg_power);
     ui.set_bg_bright(s.bg_bright as f32);
     if !a.sync.running() && !a.flow.running() && !a.album.lock().unwrap().running() {
         show_bg_color(ui, s.bg_rgb);
-        if let Some(h) = rgb_to_hue(s.bg_rgb) {
-            ui.set_hue(h as f32);
-        }
-        if s.bg_flowing {
-            ui.set_bg_sub("Colour flow running".into());
-        }
     }
     refresh_album_power(ui);
 }
@@ -676,18 +647,6 @@ fn show_status(ui: &AppWindow) {
     });
 }
 
-fn show_bright_label(ui: &AppWindow) {
-    let st = settings();
-    let v = ui.get_main_bright().round() as u32;
-    let label = if st.circadian.active(unix_now()) && st.circadian.dim {
-        let (_, b) = circadian_target(&st);
-        if b != v { format!("{v}% → {b}%") } else { format!("{v}%") }
-    } else {
-        format!("{v}%")
-    };
-    ui.set_bright_label(label.into());
-}
-
 fn show_circadian(ui: &AppWindow) {
     let st = settings();
     let now = unix_now();
@@ -697,11 +656,7 @@ fn show_circadian(ui: &AppWindow) {
         let (t, _) = circadian_target(&st);
         ui.set_main_temp(t.ct as f32);
         ui.set_main_tint(kelvin_color(t.ct));
-        ui.set_main_sub(t.phase.into());
-    } else {
-        ui.set_main_sub("Shines on the desk".into());
     }
-    show_bright_label(ui);
     show_curve(ui, &st.circadian);
 }
 
@@ -776,7 +731,6 @@ fn apply_loaded_settings(ui: &AppWindow) {
     show_status(ui);
     if let Some(f) = &st.flow {
         ui.set_active_flow(f.name.clone().into());
-        ui.set_bg_sub(format!("{} flow", f.name).into());
         ui.set_mode(1);
     }
 }
@@ -823,7 +777,6 @@ fn restore_flow(request: Request<'static>) {
 fn show_bg_color(ui: &AppWindow, rgb: u32) {
     app().bg_rgb.store(rgb, Ordering::Relaxed);
     ui.set_bg_color(color(rgb));
-    ui.set_bg_fill(color(rgb).into());
     ui.set_bg_hex(hex6(rgb).into());
 }
 
@@ -842,16 +795,11 @@ fn begin_back_power(on: bool) -> Request<'static> {
     app().power_requests.begin(Output::Back, if on { Intent::On } else { Intent::Off }).for_output(Output::Back)
 }
 
-fn set_bg_color(ui: &AppWindow, rgb: u32, move_hue: bool) {
+fn set_bg_color(ui: &AppWindow, rgb: u32) {
     stop_album(ui);
     stop_sync(ui);
     stop_flow(ui);
     show_bg_color(ui, rgb);
-    if move_hue {
-        if let Some(h) = rgb_to_hue(rgb) {
-            ui.set_hue(h as f32);
-        }
-    }
     ensure_bg_on(ui);
     app().send_bg_rgb.push(rgb);
 }
@@ -873,10 +821,8 @@ fn start_flow(ui: &AppWindow, name: &str) {
     stop_sync(ui);
     ui.set_mode(1);
     ui.set_active_flow((*name).into());
-    ui.set_bg_sub(format!("{name} flow").into());
     let mid = flow::mix(colors[0], colors[colors.len() / 2], 0.5);
     ui.set_bg_color(color(mid));
-    ui.set_bg_fill(color(mid).into());
     ensure_bg_on(ui);
     let st = update_settings(true, move |s| s.flow = Some(settings::Flow { name: name.to_string(), colors: colors.to_vec() }));
     app().flow.start(colors, st.flow_speed);
@@ -884,7 +830,6 @@ fn start_flow(ui: &AppWindow, name: &str) {
 
 fn stop_flow(ui: &AppWindow) {
     ui.set_active_flow("".into());
-    ui.set_bg_sub("Behind the monitor".into());
     let a = app();
     a.flow.stop();
     let mut st = a.settings.lock().unwrap();
@@ -907,14 +852,12 @@ fn start_sync(ui: &AppWindow) {
             run.run(|| {
                 ui.set_sync_color(color(f.rgb));
                 ui.set_bg_color(color(f.rgb));
-                ui.set_bg_fill(color(f.rgb).into());
                 ui.set_sync_hex(hex6(f.rgb).into());
                 ui.set_sync_rate(format!("{} updates/s", f.rate).into());
             });
         });
     });
     ui.set_sync_running(true);
-    ui.set_bg_sub("Matching your screen".into());
 }
 
 fn stop_sync(ui: &AppWindow) {
@@ -926,7 +869,6 @@ fn stop_sync(ui: &AppWindow) {
     ui.set_sync_running(false);
     ui.set_sync_hex("not running".into());
     ui.set_sync_rate(SYNC_IDLE.into());
-    ui.set_bg_sub("Behind the monitor".into());
     show_bg_color(ui, a.bg_rgb.load(Ordering::Relaxed));
 }
 
@@ -934,7 +876,6 @@ fn start_album(ui: &AppWindow) {
     stop_sync(ui);
     stop_flow(ui);
     ui.set_mode(3);
-    ui.set_bg_sub("Album colour".into());
     refresh_album_power(ui);
 }
 
@@ -942,7 +883,6 @@ fn stop_album(ui: &AppWindow) {
     app().album.lock().unwrap().stop();
     if ui.get_mode() == 3 {
         ui.set_mode(0);
-        ui.set_bg_sub("Behind the monitor".into());
     }
 }
 
@@ -1219,7 +1159,6 @@ fn main() {
         let bright = if st.circadian.active(unix_now()) && st.circadian.dim { circadian_target(&st).1 } else { v };
         app().circ_last.lock().unwrap().1 = Some(bright);
         let _ = l.call("set_bright", json!([bright, "smooth", 200]));
-        ui_do(show_bright_label);
     });
     let l = lamp.clone();
     let send_temp = Latest::new(move |k: u32| {

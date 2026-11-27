@@ -292,15 +292,8 @@ impl Destination {
             if reader_certificates(&final_path(&guard)?)? != expected_readers {
                 return Err(io::Error::other("Staged settings have different EFS readers"));
             }
-            let (mut file, rename) = stage.open_writer(guard)?;
-            // Acquire the write and rename rights while the stage is private. The
-            // legacy DACL may allow the importing user to read but forbid writes.
-            set_dacl(&file, legacy_dacl)?;
-            verify_security(&file, legacy_dacl, Some(legacy))?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            // Keep writer exclusion in effect until the rename completes.
-            publish_by_handle(rename, path)
+            let (file, rename) = stage.open_writer(guard)?;
+            publish_migration(&file, rename, path, bytes, legacy, legacy_dacl)
         })();
         if result.is_ok() || stage.discard(private_dacl).is_ok() {
             *pending = None;
@@ -310,7 +303,7 @@ impl Destination {
 
     fn migrate_plain(&self, dir: &Path, path: &Path, bytes: &[u8], legacy: &Descriptor, dacl: *const ACL) -> io::Result<()> {
         let private = Descriptor::from_sddl(PRIVATE_DACL)?;
-        let mut file = loop {
+        let file = loop {
             let temp = super::next_stage_path(dir);
             match self.stage_file(&temp, private.0, READ_CONTROL | WRITE_DAC | DELETE) {
                 Ok(file) => break file,
@@ -318,16 +311,11 @@ impl Destination {
                 Err(e) => return Err(e),
             }
         };
-        // Keep the write and delete rights from the private stage through publication.
         let result = (|| {
             if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0 {
                 return Err(io::Error::other("Staged plain settings inherited EFS encryption"));
             }
-            set_dacl(&file, dacl)?;
-            verify_security(&file, dacl, Some(legacy))?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            publish_by_handle(&file, path)
+            publish_migration(&file, &file, path, bytes, legacy, dacl)
         })();
         if result.is_err() {
             let _ = delete_by_handle(&file);
@@ -359,6 +347,18 @@ impl Destination {
         }
         result
     }
+}
+
+fn publish_migration(
+    mut writer: &File, rename: &File, path: &Path, bytes: &[u8], legacy: &Descriptor, dacl: *const ACL,
+) -> io::Result<()> {
+    // Both handles were acquired while the stage was private. Keep writer
+    // exclusion through publication after applying the legacy access rules.
+    set_dacl(writer, dacl)?;
+    verify_security(writer, dacl, Some(legacy))?;
+    writer.write_all(bytes)?;
+    writer.sync_all()?;
+    publish_by_handle(rename, path)
 }
 
 fn empty_encrypted_file(file: &File) -> io::Result<bool> {
