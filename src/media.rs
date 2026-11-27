@@ -1,7 +1,9 @@
 // Now playing from Windows' media controls (SMTC): Melodia, browsers (YouTube), Spotify and anything else that
 // publishes a media session. Event-driven, with a 1 s resync while playing.
 
-use detent::media_watch::{rescan_delay, SeekReadback, SeekReadbacks, SeekUpdate, Subscriptions, TimelineSpan, TrackSelection, INITIAL_ART_WAIT};
+use detent::media_watch::{
+    position_changed, rescan_delay, SeekPreview, Subscriptions, TimelineSpan, TrackSelection, INITIAL_ART_WAIT,
+};
 use detent::popup_seek::{Seek, SeekRange};
 use detent::wake::Wake;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -423,7 +425,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
         let mut art_pending_until = None;
         let mut thumbnail = ThumbnailCache::default();
         let mut opaque_sources = std::collections::HashMap::new();
-        let mut readback = SeekReadbacks::default();
+        let mut preview = None::<SeekPreview>;
         loop {
             // Observe and dispatch on this thread so every command sees a fresh selection
             // and successive reads contribute evidence in order.
@@ -460,7 +462,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
             match chosen {
                 None => {
                     selection.clear();
-                    readback.reset();
+                    preview = None;
                     if let Some(command) = command { command.reject(); }
                     retry_art_at = None;
                     art_pending_until = None;
@@ -475,20 +477,19 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     let track_id = selection.observe(&s, &basic.title, &basic.artist, basic.span);
                     let same_track = last.as_ref().is_some_and(|m| m.track_id == track_id);
                     if !same_track {
+                        preview = None;
                         retry_art_at = None;
                         art_pending_until = Some(Instant::now() + INITIAL_ART_WAIT);
                     }
-                    let (seek_update, seek_readback) =
-                        readback.observe(track_id, basic.timeline_stamp, basic.position_ticks, Instant::now());
+                    let finished = preview.take_if(|seek| {
+                        seek.ready(basic.playing, basic.timeline_stamp, basic.position_ticks, Instant::now())
+                    });
                     if let Some(command) = command {
-                        // Session/metadata notifications during the read make this sample
-                        // unsafe for dispatch. The next turn resolves the selection again.
-                        let accepted = (selection.allows(command.expected_track()) && Instant::now() < deadline
-                            && events.selection_revision.load(Ordering::Acquire) == revision)
-                            .then(|| dispatch_command(&s, &basic, track_id, command)).flatten();
-                        if let Some(accepted) = accepted {
-                            readback.accept(accepted);
-                        } else {
+                        // A notification during the read can make this sample stale.
+                        if !selection.allows(command.expected_track()) || Instant::now() >= deadline
+                            || events.selection_revision.load(Ordering::Acquire) != revision
+                            || !dispatch_command(&s, &basic, command, &mut preview)
+                        {
                             command.reject();
                         }
                     }
@@ -528,12 +529,12 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     } else {
                         (0, None, None, None, None, 0xe0a126)
                     };
+                    let seek_readback = finished.as_ref().and_then(|seek| seek.request_id);
                     let m = Media { playing, title, artist, source, seek_range, track_id, seek_readback,
                         accent, background, pos_ms, dur_ms: span.duration_ms(),
                         at: measured_at, art_id, art_key, art_rgba, art_rgb565 };
-                    // Report real changes only: state, track, cover, or the position jumping (a seek).
-                    // Compared with what was last *reported*, so small seeks add up and get reported too.
-                    let changed = seek_update != SeekUpdate::Waiting || match &delivered {
+                    // Compare with the last published sample so playing drift can accumulate.
+                    let changed = finished.is_some() || match &delivered {
                         None => true,
                         Some(l) => {
                             l.playing != m.playing
@@ -543,7 +544,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                                 || !same_popup_art(&l.art_rgba, &m.art_rgba)
                                 || l.seek_range != m.seek_range
                                 || l.dur_ms != m.dur_ms
-                                || (l.pos_now() as i64 - m.pos_now() as i64).abs() > 1500
+                                || position_changed(m.playing, l.pos_now(), m.pos_now())
                         }
                     };
                     sent_none = false;
@@ -558,7 +559,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
             if command.is_some() { continue; }
             let playing = last.as_ref().is_some_and(|m| m.playing);
             let mut delay = rescan_delay(Instant::now(), playing, art_pending_until, retry_art_at);
-            if readback.awaiting_preview() { delay = delay.min(Duration::from_millis(100)); }
+            if preview.is_some() { delay = delay.min(Duration::from_millis(100)); }
             events.wake.wait(delay);
         }
     });
@@ -598,20 +599,19 @@ fn queue_command(command: MediaCommand) -> bool {
     }
 }
 
-fn dispatch_command(s: &Session, reading: &Reading, track_id: u32, command: MediaCommand) -> Option<SeekReadback> {
+fn dispatch_command(s: &Session, reading: &Reading, command: MediaCommand, preview: &mut Option<SeekPreview>) -> bool {
     let deadline = Instant::now() + SMTC_WAIT;
-    let seek = match command {
+    let (target, request_id) = match command {
         MediaCommand::Key(key, _) => {
             let operation = match key {
                 MediaKey::PlayPause => s.TryTogglePlayPauseAsync(),
                 MediaKey::Next => s.TrySkipNextAsync(),
                 MediaKey::Prev => s.TrySkipPreviousAsync(),
             };
-            if let Ok(operation) = operation { wait_smtc(operation, deadline); }
-            return None;
+            return operation.ok().and_then(|op| wait_smtc(op, deadline)) == Some(true);
         }
         MediaCommand::Seek { target, request_id, .. } => {
-            let range = reading.seek_range?;
+            let Some(range) = reading.seek_range else { return false; };
             let target = match target {
                 SeekTarget::RelativeMs(ms) => range.target(ms),
                 SeekTarget::AbsoluteTicks(ticks) => range.clamp_target(ticks),
@@ -619,11 +619,13 @@ fn dispatch_command(s: &Session, reading: &Reading, track_id: u32, command: Medi
             (target, request_id)
         }
     };
-    if s.TryChangePlaybackPositionAsync(seek.0).ok().and_then(|op| wait_smtc(op, deadline)) == Some(true) {
-        Some(SeekReadback::new(track_id, seek.1, reading.timeline_stamp, reading.position_ticks, seek.0, Instant::now()))
+    if s.TryChangePlaybackPositionAsync(target).ok().and_then(|op| wait_smtc(op, deadline)) == Some(true) {
+        *preview = Some(SeekPreview::new(preview.as_ref(), request_id, target,
+            reading.timeline_stamp, reading.position_ticks, Instant::now()));
+        true
     } else {
         crate::winutil::log("media: selected player did not accept seek");
-        None
+        false
     }
 }
 
