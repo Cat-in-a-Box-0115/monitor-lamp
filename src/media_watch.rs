@@ -14,7 +14,7 @@ pub struct SeekReadback {
     last_published_position: Option<i64>,
     target: i64,
     superseded: Vec<SupersededSeek>,
-    accepted_at: Instant,
+    first_accepted_at: Instant,
     deadline: Option<Instant>,
 }
 
@@ -34,8 +34,8 @@ pub struct SeekReadbacks {
 
 impl SeekReadbacks {
     pub fn accept(&mut self, seek: SeekReadback) {
-        // The watcher may confirm one seek while the command thread is accepting the next.
-        if self.confirmed_at.take().is_some_and(|at| seek.accepted_at.saturating_duration_since(at) > SEEK_TIMEOUT) {
+        // A merged group can begin while confirmed history is still recent.
+        if self.confirmed_at.take().is_some_and(|at| seek.first_accepted_at.saturating_duration_since(at) > SEEK_TIMEOUT) {
             self.latest = None;
         }
         self.latest = Some(seek.after(self.latest.take()));
@@ -77,7 +77,7 @@ fn readback_distance(position: i64, reference: i64) -> u64 {
 impl SeekReadback {
     pub fn new(track_id: u32, request_id: Option<u64>, previous_stamp: Option<i64>, initial_position: Option<i64>, target: i64, now: Instant) -> Self {
         Self { track_id, request_id, previous_stamp, initial_position, last_published_position: initial_position,
-            target, superseded: Vec::new(), accepted_at: now, deadline: Some(now + SEEK_TIMEOUT) }
+            target, superseded: Vec::new(), first_accepted_at: now, deadline: Some(now + SEEK_TIMEOUT) }
     }
 
     pub fn awaiting_preview(&self) -> bool {
@@ -123,6 +123,7 @@ impl SeekReadback {
     pub fn after(mut self, previous: Option<Self>) -> Self {
         if let Some(mut previous) = previous.filter(|p| p.track_id == self.track_id) {
             self.request_id = self.request_id.or(previous.request_id);
+            self.first_accepted_at = self.first_accepted_at.min(previous.first_accepted_at);
             previous.superseded.push(SupersededSeek {
                 target: previous.target,
                 initial_position: previous.initial_position,
@@ -354,6 +355,35 @@ mod tests {
         assert_eq!(readbacks.observe(7, Some(101), Some(ms(13_000)), timeout), (SeekUpdate::TimedOut, Some(2)));
         assert_eq!(readbacks.observe(7, Some(102), Some(ms(11_000)), timeout), (SeekUpdate::Intermediate, None));
         assert_eq!(readbacks.observe(7, Some(103), Some(ms(11_800)), timeout), (SeekUpdate::Readback, None));
+    }
+
+    #[test]
+    fn merged_seeks_overlap_confirmed_history_from_the_first_acceptance() {
+        let confirmed_at = Instant::now();
+        let second_at = confirmed_at + Duration::from_millis(1_900);
+        let third_at = confirmed_at + Duration::from_millis(2_100);
+        let echo_at = second_at + SEEK_TIMEOUT;
+        let ms = |ms: i64| ms * 10_000;
+
+        for merged in [false, true] {
+            let mut readbacks = SeekReadbacks::default();
+            readbacks.accept(SeekReadback::new(7, Some(1), Some(100), Some(ms(11_000)), ms(12_800), confirmed_at));
+            assert_eq!(readbacks.observe(7, Some(101), Some(ms(13_000)), confirmed_at), (SeekUpdate::Readback, Some(1)));
+
+            let second = SeekReadback::new(7, Some(2), Some(101), Some(ms(13_000)), ms(13_800), second_at);
+            let third = SeekReadback::new(7, Some(3), Some(101), Some(ms(13_000)), ms(11_800), third_at);
+            if merged {
+                readbacks.accept(third.after(Some(second)));
+            } else {
+                readbacks.accept(second);
+                assert_eq!(readbacks.observe(7, Some(101), Some(ms(13_000)), second_at), (SeekUpdate::Waiting, None));
+                readbacks.accept(third);
+            }
+
+            assert_eq!(readbacks.observe(7, Some(102), Some(ms(11_000)), echo_at), (SeekUpdate::Intermediate, None), "merged={merged}");
+            assert!(readbacks.awaiting_preview());
+            assert_eq!(readbacks.observe(7, Some(103), Some(ms(11_800)), echo_at), (SeekUpdate::Readback, Some(3)));
+        }
     }
 
     #[test]
