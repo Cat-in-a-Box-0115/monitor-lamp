@@ -89,6 +89,32 @@ impl<S: Clone + Eq> TrackSelection<S> {
     }
 }
 
+/// Re-read a timeline once if a notification arrived during the first read.
+/// The caller checks the returned revision again immediately before dispatch.
+pub fn read_current_timeline<T>(revision: impl Fn() -> u64, mut read: impl FnMut() -> T) -> (T, u64) {
+    let mut before = revision();
+    let mut value = read();
+    let after = revision();
+    if before != after {
+        before = after;
+        value = read();
+    }
+    (value, before)
+}
+
+/// Resume an interrupted scan at the first candidate it did not get to read.
+pub fn scan_candidates<T>(
+    candidates: &[T], cursor: &mut usize, mut expired: impl FnMut() -> bool,
+    mut found: impl FnMut(&T) -> bool,
+) {
+    for _ in 0..candidates.len() {
+        if expired() { break; }
+        let index = *cursor % candidates.len();
+        if found(&candidates[index]) { break; }
+        *cursor = (index + 1) % candidates.len();
+    }
+}
+
 pub struct SeekPreview {
     pub request_id: Option<u64>,
     target: i64,
@@ -231,17 +257,56 @@ mod tests {
     #[test]
     fn missing_bounds_preserve_evidence_for_disjoint_or_touching_windows() {
         for missing in [bounds(None, None), bounds(None, Some(50)), bounds(Some(10), None), full(0, 0)] {
-            for replacement in [full(50, 90), full(60, 100)] {
+            for (next, same) in [(full(15, 50), true), (full(50, 90), false), (full(60, 100), false)] {
                 let mut selection = TrackSelection::default();
                 let queued = watch(&mut selection, full(10, 50));
                 watch(&mut selection, missing);
                 assert!(selection.allows(Some(queued)));
-                watch(&mut selection, full(15, 50));
-                assert!(selection.allows(Some(queued)));
-                watch(&mut selection, replacement);
-                assert!(!selection.allows(Some(queued)));
+                watch(&mut selection, next);
+                assert_eq!(selection.allows(Some(queued)), same);
             }
         }
+    }
+
+    #[test]
+    fn timeline_notification_gets_one_revalidation_before_a_queued_command() {
+        use std::cell::Cell;
+
+        for (next, valid) in [(full(11, 51), true), (bounds(None, Some(8)), false)] {
+            for changes_again in [false, true] {
+                let revision = Cell::new(0);
+                let mut selection = TrackSelection::default();
+                let queued = watch(&mut selection, full(10, 50));
+                let mut samples = [full(10, 50), next].into_iter();
+                let (_, before) = read_current_timeline(|| revision.get(), || {
+                    let sample = samples.next().unwrap();
+                    if revision.get() == 0 || changes_again { revision.set(revision.get() + 1); }
+                    watch(&mut selection, sample)
+                });
+                assert_eq!(before == revision.get() && selection.allows(Some(queued)), valid && !changes_again);
+                assert!(samples.next().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_scan_resumes_after_a_slow_session() {
+        use std::cell::Cell;
+
+        let mut cursor = 0;
+        let expired = Cell::new(false);
+        let mut tried = Vec::new();
+        scan_candidates(&[1, 2, 3], &mut cursor, || expired.get(), |candidate| {
+            tried.push(*candidate);
+            expired.set(true);
+            false
+        });
+        assert_eq!(tried, [1]);
+        scan_candidates(&[1, 2, 3], &mut cursor, || false, |candidate| {
+            tried.push(*candidate);
+            *candidate == 3
+        });
+        assert_eq!(tried, [1, 2, 3]);
     }
 
     #[test]

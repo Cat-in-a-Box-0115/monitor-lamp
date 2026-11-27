@@ -2,7 +2,8 @@
 // publishes a media session. Event-driven, with a 1 s resync while playing.
 
 use detent::media_watch::{
-    position_changed, rescan_delay, SeekPreview, Subscriptions, TimelineSpan, TrackSelection, INITIAL_ART_WAIT,
+    position_changed, read_current_timeline, rescan_delay, scan_candidates, SeekPreview, Subscriptions,
+    TimelineSpan, TrackSelection, INITIAL_ART_WAIT,
 };
 use detent::popup_seek::{Seek, SeekRange};
 use detent::wake::Wake;
@@ -151,8 +152,8 @@ fn registered_source_name(id: &str) -> Option<String> {
     }
 }
 
-fn allow_media(kind: SourceKind, video: bool, prefs: &detent::settings::Settings) -> bool {
-    !video && (kind != SourceKind::Browser || prefs.show_browser_media)
+fn allow_media(kind: SourceKind, video: bool, show_browser: bool) -> bool {
+    !video && (kind != SourceKind::Browser || show_browser)
 }
 
 fn fnv(h: u32, bytes: &[u8]) -> u32 {
@@ -260,19 +261,23 @@ fn now_ticks() -> i64 {
 
 struct Reading {
     playing: bool,
+    can_seek: bool,
     title: String,
     artist: String,
     source: String,
+    props: Properties,
+}
+
+struct TimelineReading {
     pos_ms: u32,
     measured_at: Instant,
     span: TimelineSpan,
     seek_range: Option<SeekRange>,
     position_ticks: Option<i64>,
     timeline_stamp: Option<i64>,
-    props: Properties,
 }
 
-fn read_basic(s: &Session, prefs: &detent::settings::Settings,
+fn read_basic(s: &Session, show_browser: bool,
               opaque_sources: &mut std::collections::HashMap<String, (SourceKind, String)>,
               deadline: Instant) -> Option<Reading> {
     let props = wait_smtc(s.TryGetMediaPropertiesAsync().ok()?, deadline)?;
@@ -286,6 +291,18 @@ fn read_basic(s: &Session, prefs: &detent::settings::Settings,
     let can_seek = playback.as_ref().and_then(|p| p.Controls().and_then(|c| c.IsPlaybackPositionEnabled()).ok()) == Some(true);
     let video = props.PlaybackType().and_then(|p| p.Value()).ok() == Some(MediaPlaybackType::Video)
         || playback.as_ref().and_then(|p| p.PlaybackType().and_then(|p| p.Value()).ok()) == Some(MediaPlaybackType::Video);
+    let id = s.SourceAppUserModelId().map(|id| id.to_string()).unwrap_or_default();
+    let (kind, source) = if opaque_source_id(&id) {
+        opaque_sources.entry(id.clone()).or_insert_with(|| {
+            registered_source_name(&id).map_or_else(|| source_info(&id), |name| source_info(&name))
+        }).clone()
+    } else {
+        source_info(&id)
+    };
+    allow_media(kind, video, show_browser).then_some(Reading { playing, can_seek, title, artist, source, props })
+}
+
+fn read_timeline(s: &Session, playing: bool, can_seek: bool) -> TimelineReading {
     let measured_at = Instant::now();
     let mut pos_ms = 0;
     let mut span = TimelineSpan::new(None, None);
@@ -314,16 +331,7 @@ fn read_basic(s: &Session, prefs: &detent::settings::Settings,
         let duration = span.duration_ms();
         if duration > 0 { pos_ms = pos_ms.min(duration); }
     }
-    let id = s.SourceAppUserModelId().map(|id| id.to_string()).unwrap_or_default();
-    let (kind, source) = if opaque_source_id(&id) {
-        opaque_sources.entry(id.clone()).or_insert_with(|| {
-            registered_source_name(&id).map_or_else(|| source_info(&id), |name| source_info(&name))
-        }).clone()
-    } else {
-        source_info(&id)
-    };
-    allow_media(kind, video, prefs)
-        .then_some(Reading { playing, title, artist, source, pos_ms, measured_at, span, seek_range, position_ticks, timeline_stamp, props })
+    TimelineReading { pos_ms, measured_at, span, seek_range, position_ticks, timeline_stamp }
 }
 
 fn timeline_bounds(t: &TimelineProperties) -> (Option<i64>, Option<i64>) {
@@ -339,6 +347,8 @@ struct MediaEvents {
     wake: Wake,
     properties_changed: AtomicBool,
     selection_revision: AtomicU64,
+    timeline_revision: AtomicU64,
+    manager_revision: AtomicU64,
 }
 
 impl MediaEvents {
@@ -350,8 +360,8 @@ impl MediaEvents {
         self.wake.signal();
     }
 
-    fn selection_changed(&self) {
-        self.selection_revision.fetch_add(1, Ordering::AcqRel);
+    fn manager_changed(&self) {
+        self.manager_revision.fetch_add(1, Ordering::AcqRel);
         self.signal(false);
     }
 }
@@ -376,7 +386,12 @@ fn session_wake<A>(
 fn subscribe(session: Session, events: &Arc<MediaEvents>) -> Subscriptions<Session, EventRegistrationToken> {
     let a = session.MediaPropertiesChanged(&TypedEventHandler::new(session_wake(events.clone(), true)));
     let b = session.PlaybackInfoChanged(&TypedEventHandler::new(session_wake(events.clone(), false)));
-    let c = session.TimelinePropertiesChanged(&TypedEventHandler::new(session_wake(events.clone(), false)));
+    let timeline = events.clone();
+    let c = session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+        timeline.timeline_revision.fetch_add(1, Ordering::AcqRel);
+        timeline.signal(false);
+        Ok(())
+    }));
     let mut handlers = Subscriptions::new(session);
     handlers.keep(a.ok(), |s, token| { let _ = s.RemoveMediaPropertiesChanged(token); });
     handlers.keep(b.ok(), |s, token| { let _ = s.RemovePlaybackInfoChanged(token); });
@@ -402,12 +417,12 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
         };
         let event = events.clone();
         let current = mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-            event.selection_changed();
+            event.manager_changed();
             Ok(())
         }));
         let event = events.clone();
         let list = mgr.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-            event.selection_changed();
+            event.manager_changed();
             Ok(())
         }));
         let mut manager_handlers = Subscriptions::new(mgr.clone());
@@ -426,33 +441,48 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
         let mut thumbnail = ThumbnailCache::default();
         let mut opaque_sources = std::collections::HashMap::new();
         let mut preview = None::<SeekPreview>;
+        let mut fallback_cursor = 0;
+        let mut discovered_revision = None;
+        let mut queued = None;
         loop {
             // Observe and dispatch on this thread so every command sees a fresh selection
             // and successive reads contribute evidence in order.
-            let command = commands.try_recv().ok();
+            let manager_revision = events.manager_revision.load(Ordering::Acquire);
+            if queued.is_none() { queued = commands.try_recv().ok(); }
+            let command = if discovered_revision == Some(manager_revision) { queued.take() } else { None };
             let revision = events.selection_revision.load(Ordering::Acquire);
             let properties_changed = command.is_none() && events.properties_changed.swap(false, Ordering::AcqRel);
-            let prefs = crate::settings();
-            let current = mgr.GetCurrentSession().ok();
+            let show_browser = crate::app().settings.lock().unwrap().show_browser_media;
+            let current = command.and_then(|_| session.as_ref().map(|s| s.source().clone()))
+                .or_else(|| mgr.GetCurrentSession().ok());
             let deadline = Instant::now() + SMTC_WAIT;
             let mut chosen = current.clone().and_then(|s| {
-                read_basic(&s, &prefs, &mut opaque_sources, deadline).map(|basic| (s, basic))
+                read_basic(&s, show_browser, &mut opaque_sources, deadline).map(|basic| (s, basic))
             });
-            if !chosen.as_ref().is_some_and(|(_, basic)| basic.playing) {
+            if command.is_none() && !chosen.as_ref().is_some_and(|(_, basic)| basic.playing) {
                 if let Ok(sessions) = mgr.GetSessions() {
-                    for candidate in sessions {
-                        if Instant::now() >= deadline { break; }
-                        if current.as_ref() == Some(&candidate) { continue; }
-                        if let Some(basic) = read_basic(&candidate, &prefs, &mut opaque_sources, deadline) {
+                    let candidates: Vec<_> = sessions.into_iter().filter(|s| current.as_ref() != Some(s)).collect();
+                    let deadline = Instant::now() + SMTC_WAIT;
+                    scan_candidates(&candidates, &mut fallback_cursor, || Instant::now() >= deadline, |candidate| {
+                        if let Some(basic) = read_basic(candidate, show_browser, &mut opaque_sources, deadline) {
                             if basic.playing || chosen.is_none() {
                                 let playing = basic.playing;
-                                chosen = Some((candidate, basic));
-                                if playing { break; }
+                                chosen = Some((candidate.clone(), basic));
+                                return playing;
                             }
                         }
-                    }
+                        false
+                    });
                 }
             }
+            if let Some(command) = command.filter(|_| chosen.is_none()) {
+                // A failed metadata read cannot authorize a command. Let discovery
+                // recover the selection without clearing its retained timeline evidence.
+                command.reject();
+                discovered_revision = None;
+                continue;
+            }
+            if command.is_none() { discovered_revision = Some(manager_revision); }
             let cur = chosen.as_ref().map(|(s, _)| s);
             if cur != session.as_ref().map(Subscriptions::source) {
                 drop(session.take());
@@ -474,7 +504,12 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     }
                 }
                 Some((s, basic)) => {
-                    let track_id = selection.observe(&s, &basic.title, &basic.artist, basic.span);
+                    let timeline_revision = || events.timeline_revision.load(Ordering::Acquire);
+                    let ((timeline, track_id), timeline_before) = read_current_timeline(timeline_revision, || {
+                        let timeline = read_timeline(&s, basic.playing, basic.can_seek);
+                        let track_id = selection.observe(&s, &basic.title, &basic.artist, timeline.span);
+                        (timeline, track_id)
+                    });
                     let same_track = last.as_ref().is_some_and(|m| m.track_id == track_id);
                     if !same_track {
                         preview = None;
@@ -482,18 +517,21 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         art_pending_until = Some(Instant::now() + INITIAL_ART_WAIT);
                     }
                     let finished = preview.take_if(|seek| {
-                        seek.ready(basic.playing, basic.timeline_stamp, basic.position_ticks, Instant::now())
+                        seek.ready(basic.playing, timeline.timeline_stamp, timeline.position_ticks, Instant::now())
                     });
                     if let Some(command) = command {
                         // A notification during the read can make this sample stale.
                         if !selection.allows(command.expected_track()) || Instant::now() >= deadline
+                            || events.manager_revision.load(Ordering::Acquire) != manager_revision
                             || events.selection_revision.load(Ordering::Acquire) != revision
-                            || !dispatch_command(&s, &basic, command, &mut preview)
+                            || timeline_revision() != timeline_before
+                            || !dispatch_command(&s, &timeline, command, &mut preview)
                         {
                             command.reject();
                         }
                     }
-                    let Reading { playing, title, artist, source, pos_ms, measured_at, span, seek_range, props, .. } = basic;
+                    let Reading { playing, title, artist, source, props, .. } = basic;
+                    let TimelineReading { pos_ms, measured_at, span, seek_range, .. } = timeline;
                     // A player can replace a placeholder thumbnail without changing tracks.
                     let cached_art = last.as_ref().filter(|l| same_track && l.art_id != 0);
                     if properties_changed && cached_art.is_none() {
@@ -556,6 +594,15 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                 }
             }
 
+            if let Some(pending) = queued {
+                if events.manager_revision.load(Ordering::Acquire) != manager_revision {
+                    // A command waiting on discovery gets one pass, even if the
+                    // manager keeps switching sessions.
+                    pending.reject();
+                    queued = None;
+                }
+                continue;
+            }
             if command.is_some() { continue; }
             let playing = last.as_ref().is_some_and(|m| m.playing);
             let mut delay = rescan_delay(Instant::now(), playing, art_pending_until, retry_art_at);
@@ -599,7 +646,7 @@ fn queue_command(command: MediaCommand) -> bool {
     }
 }
 
-fn dispatch_command(s: &Session, reading: &Reading, command: MediaCommand, preview: &mut Option<SeekPreview>) -> bool {
+fn dispatch_command(s: &Session, reading: &TimelineReading, command: MediaCommand, preview: &mut Option<SeekPreview>) -> bool {
     let deadline = Instant::now() + SMTC_WAIT;
     let (target, request_id) = match command {
         MediaCommand::Key(key, _) => {
@@ -676,18 +723,13 @@ mod tests {
 
     #[test]
     fn browser_policy_keeps_music_apps_and_rejects_video() {
-        let mut prefs = detent::settings::Settings::default();
-        let check = |id: &str, video, prefs: &detent::settings::Settings| {
-            allow_media(source_info(id).0, video, prefs)
-        };
-        assert!(check("C:\\Apps\\Melodia.exe", false, &prefs));
-        assert!(!check("Spotify.exe", true, &prefs));
+        let check = |id, video, show_browser| allow_media(source_info(id).0, video, show_browser);
+        assert!(check("C:\\Apps\\Melodia.exe", false, false));
+        assert!(!check("Spotify.exe", true, false));
         for browser in ["Chrome", "msedge", "Firefox", "Opera", "Brave"] {
-            prefs.show_browser_media = false;
-            assert!(!check(browser, false, &prefs));
-            prefs.show_browser_media = true;
-            assert!(check(browser, false, &prefs));
-            assert!(!check(browser, true, &prefs));
+            assert!(!check(browser, false, false));
+            assert!(check(browser, false, true));
+            assert!(!check(browser, true, true));
         }
     }
 }
