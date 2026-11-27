@@ -202,7 +202,7 @@ impl Destination {
             None => {
                 // A protected DACL grants access to the file owner for a new settings file.
                 let private = Descriptor::from_sddl(PRIVATE_DACL)?;
-                self.stage_file(path, private.0)?
+                self.stage_file(path, private.0, 0)?
             }
         };
         if self.encrypted {
@@ -227,10 +227,10 @@ impl Destination {
             check(SetSecurityDescriptorDacl(security, 1, dacl, 0))?;
             check(SetSecurityDescriptorControl(security, SE_DACL_PROTECTED, SE_DACL_PROTECTED))?;
         }
-        self.stage_file(path, security)
+        self.stage_file(path, security, 0)
     }
 
-    fn stage_file(&self, path: &Path, descriptor: PSECURITY_DESCRIPTOR) -> io::Result<File> {
+    fn stage_file(&self, path: &Path, descriptor: PSECURITY_DESCRIPTOR, extra_access: u32) -> io::Result<File> {
         let attributes = if self.encrypted { FILE_ATTRIBUTE_ENCRYPTED } else { FILE_ATTRIBUTE_NORMAL };
         let security = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -239,7 +239,8 @@ impl Destination {
         };
         let wide = wide_path(path)?;
         let handle = unsafe {
-            CreateFileW(wide.as_ptr(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, &security, CREATE_NEW, attributes, null_mut())
+            CreateFileW(wide.as_ptr(), GENERIC_WRITE | FILE_READ_ATTRIBUTES | extra_access,
+                0, &security, CREATE_NEW, attributes, null_mut())
         };
         if handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
@@ -248,12 +249,12 @@ impl Destination {
     }
 
     pub(super) fn migrate(&self, dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let Some(source) = &self.legacy_efs_path else {
-            return super::write_staged(dir, self, bytes, |temp| publish_new(temp, path));
-        };
         let (legacy, legacy_dacl) = self.existing.as_ref()
             .ok_or_else(|| io::Error::other("Missing legacy settings security descriptor"))?;
         let legacy_dacl = *legacy_dacl;
+        let Some(source) = &self.legacy_efs_path else {
+            return self.migrate_plain(dir, path, bytes, legacy, legacy_dacl);
+        };
         let expected_readers = reader_certificates(source)?;
         let private = Descriptor::from_sddl(PRIVATE_DACL)?;
         let private_dacl = private.dacl()?;
@@ -303,6 +304,30 @@ impl Destination {
         })();
         if result.is_ok() || stage.discard(private_dacl).is_ok() {
             *pending = None;
+        }
+        result
+    }
+
+    fn migrate_plain(&self, dir: &Path, path: &Path, bytes: &[u8], legacy: &Descriptor, dacl: *const ACL) -> io::Result<()> {
+        let private = Descriptor::from_sddl(PRIVATE_DACL)?;
+        let mut file = loop {
+            let temp = super::next_stage_path(dir);
+            match self.stage_file(&temp, private.0, READ_CONTROL | WRITE_DAC | DELETE) {
+                Ok(file) => break file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        // Keep the write and delete rights from the private stage through publication.
+        let result = (|| {
+            set_dacl(&file, dacl)?;
+            verify_security(&file, dacl, Some(legacy))?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            publish_by_handle(&file, path)
+        })();
+        if result.is_err() {
+            let _ = delete_by_handle(&file);
         }
         result
     }
@@ -522,14 +547,42 @@ mod tests {
         let target = dir.join("Detent").join("settings.json");
         let protection = Destination::inspect(&legacy, &dir).unwrap();
         let descriptor = Descriptor::from_sddl(windows_sys::w!("D:P(D;;FR;;;AN)(A;;FA;;;OW)")).unwrap();
-        let mut file = protection.stage_file(&legacy, descriptor.0).unwrap();
+        let mut file = protection.stage_file(&legacy, descriptor.0, 0).unwrap();
         let bytes = br#"{"token":"original"}"#;
         file.write_all(bytes).unwrap();
         drop(file);
 
         assert!(crate::settings::migrate_from(&legacy, &target).unwrap());
         assert_eq!(dacl(&target), dacl(&legacy));
+        let (source_security, source_dacl) = Descriptor::from_file(&File::open(&legacy).unwrap()).unwrap();
+        verify_security(&File::open(&target).unwrap(), source_dacl, Some(&source_security)).unwrap();
         assert_eq!(fs::read(&target).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a readable, unencrypted legacy JSON fixture owned by another Windows account"]
+    fn migration_rejects_an_unencrypted_legacy_file_with_a_different_owner() {
+        let legacy = PathBuf::from(std::env::var_os("DETENT_PLAIN_TEST_SOURCE").unwrap());
+        let source = open_source(&legacy).unwrap();
+        assert_eq!(source.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_ENCRYPTED, 0);
+        let (source_security, source_dacl) = Descriptor::from_file(&source).unwrap();
+        assert!(!source_dacl.is_null());
+        let bytes = fs::read(&legacy).unwrap();
+
+        let dir = tmp("windows-migration-owner");
+        let probe = dir.join("probe");
+        drop(File::create(&probe).unwrap());
+        let (probe_security, _) = Descriptor::from_file(&File::open(&probe).unwrap()).unwrap();
+        assert_eq!(unsafe { EqualSid(probe_security.owner().unwrap(), source_security.owner().unwrap()) }, 0);
+        fs::remove_file(probe).unwrap();
+        drop(source);
+
+        let target = dir.join("settings.json");
+        let error = crate::settings::migrate_from(&legacy, &target).unwrap_err();
+        assert!(error.to_string().contains("different owner"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert_eq!(fs::read(&legacy).unwrap(), bytes);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -686,7 +739,7 @@ mod tests {
         let path = dir.join("settings.json");
         let first = Destination::inspect(&path, &dir).unwrap();
         let descriptor = Descriptor::from_sddl(windows_sys::w!("D:P(D;;FR;;;AN)(A;;FA;;;OW)")).unwrap();
-        let mut file = first.stage_file(&path, descriptor.0).unwrap();
+        let mut file = first.stage_file(&path, descriptor.0, 0).unwrap();
         file.write_all(b"{}").unwrap();
         drop(file);
         let original_dacl = dacl(&path);
