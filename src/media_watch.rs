@@ -6,6 +6,89 @@ const SEEK_TIMEOUT: Duration = Duration::from_secs(2);
 const TICKS_PER_SECOND: i64 = 10_000_000;
 pub const INITIAL_ART_WAIT: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy)]
+pub struct TimelineSpan {
+    start: Option<i64>,
+    end: Option<i64>,
+}
+
+impl TimelineSpan {
+    pub fn new(start: Option<i64>, end: Option<i64>) -> Self {
+        match (start, end) {
+            (Some(start), Some(end)) if start >= end => Self { start: None, end: None },
+            _ => Self { start, end },
+        }
+    }
+
+    pub fn duration_ms(self) -> u32 {
+        let ticks = self.end.unwrap_or(0).saturating_sub(self.start.unwrap_or(0)).max(0);
+        u32::try_from(ticks / 10_000).unwrap_or(u32::MAX)
+    }
+
+    fn complete(self) -> Option<(i64, i64)> { self.start.zip(self.end) }
+}
+
+struct Track<S> {
+    session: S,
+    title: String,
+    artist: String,
+    bounds: TimelineSpan,
+    complete: Option<(i64, i64)>,
+}
+
+impl<S> Track<S> {
+    fn observe_bounds(&mut self, sample: TimelineSpan) -> bool {
+        let previous = self.bounds;
+        if sample.start.zip(previous.start).is_some_and(|(new, old)| new < old)
+            || sample.start.zip(previous.end).is_some_and(|(start, end)| start >= end)
+            || previous.start.zip(sample.end).is_some_and(|(start, end)| start >= end)
+        {
+            return false;
+        }
+        if let (Some((start, end)), Some((new_start, new_end))) = (self.complete, sample.complete()) {
+            // A live window can advance its start while keeping or advancing its end.
+            let sliding = new_start > start && new_end >= end;
+            if !sliding && end.abs_diff(start).abs_diff(new_end.abs_diff(new_start)) > 3 * TICKS_PER_SECOND as u64 {
+                return false;
+            }
+        }
+        self.bounds.start = sample.start.or(previous.start);
+        self.bounds.end = sample.end.or(previous.end);
+        self.complete = sample.complete().or(self.complete);
+        true
+    }
+}
+
+/// The watcher applies every observation here, in read order, before dispatching a command.
+pub struct TrackSelection<S> {
+    generation: u32,
+    current: Option<Track<S>>,
+}
+
+impl<S> Default for TrackSelection<S> {
+    fn default() -> Self { Self { generation: 0, current: None } }
+}
+
+impl<S: Clone + Eq> TrackSelection<S> {
+    pub fn observe(&mut self, session: &S, title: &str, artist: &str, span: TimelineSpan) -> u32 {
+        let same = self.current.as_mut().is_some_and(|track| {
+            &track.session == session && track.title == title && track.artist == artist && track.observe_bounds(span)
+        });
+        if !same {
+            self.generation = self.generation.wrapping_add(1).max(1);
+            self.current = Some(Track { session: session.clone(), title: title.into(), artist: artist.into(),
+                bounds: span, complete: span.complete() });
+        }
+        self.generation
+    }
+
+    pub fn clear(&mut self) { self.current = None; }
+
+    pub fn allows(&self, expected: Option<u32>) -> bool {
+        self.current.is_some() && expected.is_none_or(|id| id == self.generation)
+    }
+}
+
 pub struct SeekReadback {
     pub track_id: u32,
     pub request_id: Option<u64>,
@@ -207,6 +290,119 @@ mod tests {
         assert_eq!(rescan_delay(initial_art, false, Some(initial_art), None), IDLE_RESCAN);
         let retry = Duration::from_millis(350);
         assert_eq!(rescan_delay(now, false, None, Some(now + retry)), retry);
+    }
+
+    fn bounds(start: Option<i64>, end: Option<i64>) -> TimelineSpan {
+        TimelineSpan::new(start.map(|s| s * TICKS_PER_SECOND), end.map(|s| s * TICKS_PER_SECOND))
+    }
+
+    fn full(start: i64, end: i64) -> TimelineSpan { bounds(Some(start), Some(end)) }
+
+    fn watch(selection: &mut TrackSelection<u8>, span: TimelineSpan) -> u32 {
+        selection.observe(&1, "Song", "Artist", span)
+    }
+
+    #[test]
+    fn session_or_metadata_replacement_invalidates_queued_commands_even_with_the_same_bounds() {
+        let span = full(10, 50);
+        for (session, title, artist) in [(2, "Song", "Artist"), (1, "New song", "Artist"), (1, "Song", "New artist")] {
+            let mut selection = TrackSelection::default();
+            let queued = watch(&mut selection, span);
+            let replacement = selection.observe(&session, title, artist, span);
+            assert!(!selection.allows(Some(queued)));
+            assert!(selection.allows(Some(replacement)));
+            selection.clear();
+            assert!(!selection.allows(None));
+            assert_ne!(watch(&mut selection, span), replacement);
+        }
+    }
+
+    #[test]
+    fn sliding_windows_keep_queued_commands_valid_across_repeated_observations() {
+        let mut selection = TrackSelection::default();
+        let queued = watch(&mut selection, full(10, 50));
+        watch(&mut selection, full(15, 50));
+        assert!(selection.allows(Some(queued)));
+        for shift in 1..=64 {
+            watch(&mut selection, full(15 + shift, 50 + shift));
+            assert!(selection.allows(Some(queued)));
+        }
+    }
+
+    #[test]
+    fn missing_bounds_preserve_evidence_for_disjoint_or_touching_windows() {
+        for missing in [bounds(None, None), bounds(None, Some(50)), bounds(Some(10), None), full(0, 0)] {
+            for replacement in [full(50, 90), full(60, 100)] {
+                let mut selection = TrackSelection::default();
+                let queued = watch(&mut selection, full(10, 50));
+                watch(&mut selection, missing);
+                assert!(selection.allows(Some(queued)));
+                watch(&mut selection, full(15, 50));
+                assert!(selection.allows(Some(queued)));
+                watch(&mut selection, replacement);
+                assert!(!selection.allows(Some(queued)));
+            }
+        }
+    }
+
+    #[test]
+    fn an_incompatible_partial_read_retires_the_generation_for_the_whole_queue() {
+        for before in [full(10, 50), full(11, 51)] {
+            for replacement in [bounds(None, Some(8)), bounds(None, Some(10)), bounds(Some(51), None)] {
+                let mut selection = TrackSelection::default();
+                let queued = watch(&mut selection, full(10, 50));
+                watch(&mut selection, before);
+                watch(&mut selection, replacement);
+                assert!(!selection.allows(Some(queued)));
+                // The second command can't revive that generation when its read has no bounds.
+                watch(&mut selection, bounds(None, None));
+                assert!(!selection.allows(Some(queued)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_partial_start_rules_out_both_a_disjoint_end_and_a_backward_complete_window() {
+        for replacement in [bounds(None, Some(20)), bounds(Some(10), None), full(10, 50)] {
+            let mut selection = TrackSelection::default();
+            let queued = watch(&mut selection, full(10, 50));
+            watch(&mut selection, bounds(Some(30), None));
+            assert!(selection.allows(Some(queued)));
+            watch(&mut selection, replacement);
+            assert!(!selection.allows(Some(queued)));
+        }
+    }
+
+    #[test]
+    fn backward_origins_retire_the_generation_with_or_without_an_end() {
+        for reset in [bounds(Some(0), None), full(0, 40), full(0, 180)] {
+            let mut selection = TrackSelection::default();
+            let queued = watch(&mut selection, full(10, 50));
+            watch(&mut selection, reset);
+            assert!(!selection.allows(Some(queued)));
+            watch(&mut selection, bounds(None, Some(8)));
+            assert!(!selection.allows(Some(queued)));
+        }
+    }
+
+    #[test]
+    fn a_new_partial_end_replaces_older_evidence() {
+        let mut selection = TrackSelection::default();
+        let queued = watch(&mut selection, bounds(None, Some(50)));
+        watch(&mut selection, bounds(None, Some(90)));
+        watch(&mut selection, full(60, 100));
+        assert!(selection.allows(Some(queued)));
+    }
+
+    #[test]
+    fn complete_windows_still_detect_duration_changes_after_partial_reads() {
+        for (end, compatible) in [(53, true), (54, false)] {
+            let mut selection = TrackSelection::default();
+            let queued = watch(&mut selection, full(10, 50));
+            watch(&mut selection, bounds(None, Some(53)));
+            watch(&mut selection, full(10, end));
+            assert_eq!(selection.allows(Some(queued)), compatible);
+        }
     }
 
     #[test]

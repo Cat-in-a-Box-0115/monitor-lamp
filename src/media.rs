@@ -1,15 +1,18 @@
 // Now playing from Windows' media controls (SMTC): Melodia, browsers (YouTube), Spotify and anything else that
 // publishes a media session. Event-driven, with a 1 s resync while playing.
 
-use detent::media_watch::{rescan_delay, SeekReadback, SeekReadbacks, SeekUpdate, Subscriptions, INITIAL_ART_WAIT};
-use detent::popup_seek::{CommandTimeline, Seek, SeekRange, SelectedTrack, TimelineSpan};
+use detent::media_watch::{rescan_delay, SeekReadback, SeekReadbacks, SeekUpdate, Subscriptions, TimelineSpan, TrackSelection, INITIAL_ART_WAIT};
+use detent::popup_seek::{Seek, SeekRange};
 use detent::wake::Wake;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
+use windows::core::Interface;
+use windows::Foundation::{
+    AsyncOperationCompletedHandler, AsyncStatus, EventRegistrationToken, IAsyncOperation, TypedEventHandler,
+};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionMediaProperties as Properties,
@@ -65,12 +68,25 @@ pub enum MediaKey {
     Prev,
 }
 
-static SELECTED: Mutex<Option<SelectedTrack<Session>>> = Mutex::new(None);
-
 #[derive(Clone, Copy)]
 enum MediaCommand {
     Key(MediaKey, Option<u32>),
     Seek { target: SeekTarget, track_id: u32, request_id: Option<u64> },
+}
+
+impl MediaCommand {
+    fn expected_track(self) -> Option<u32> {
+        match self {
+            Self::Key(_, expected) => expected,
+            Self::Seek { track_id, .. } => Some(track_id),
+        }
+    }
+
+    fn reject(self) {
+        if let Self::Seek { request_id: Some(id), .. } = self {
+            crate::ui_do(move |_| crate::popup::reject_seek(id));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -200,15 +216,35 @@ impl ThumbnailCache {
     }
 }
 
+const SMTC_WAIT: Duration = Duration::from_millis(750);
+
+fn wait_smtc<T: windows_core::RuntimeType + 'static>(
+    operation: IAsyncOperation<T>, deadline: Instant,
+) -> Option<T> {
+    if operation.Status().ok()? == AsyncStatus::Started {
+        let (tx, rx) = mpsc::channel();
+        operation.SetCompleted(&AsyncOperationCompletedHandler::new(move |_, _| {
+            let _ = tx.send(());
+            Ok(())
+        })).ok()?;
+        if rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_err() {
+            let _ = operation.Cancel();
+            return None;
+        }
+    }
+    operation.GetResults().ok()
+}
+
 fn read_thumbnail(props: &Properties) -> Option<Vec<u8>> {
-    let stream = props.Thumbnail().ok()?.OpenReadAsync().ok()?.get().ok()?;
+    let deadline = Instant::now() + SMTC_WAIT;
+    let stream = wait_smtc(props.Thumbnail().ok()?.OpenReadAsync().ok()?, deadline)?;
     let size = stream.Size().ok()?;
     if size == 0 || size > 8 << 20 {
         return None;
     }
     let size = size as u32;
     let reader = DataReader::CreateDataReader(&stream).ok()?;
-    reader.LoadAsync(size).ok()?.get().ok()?;
+    wait_smtc(reader.LoadAsync(size).ok()?.cast::<IAsyncOperation<u32>>().ok()?, deadline)?;
     let mut buf = vec![0u8; size as usize];
     reader.ReadBytes(&mut buf).ok()?;
     Some(buf)
@@ -226,6 +262,7 @@ struct Reading {
     artist: String,
     source: String,
     pos_ms: u32,
+    measured_at: Instant,
     span: TimelineSpan,
     seek_range: Option<SeekRange>,
     position_ticks: Option<i64>,
@@ -234,9 +271,9 @@ struct Reading {
 }
 
 fn read_basic(s: &Session, prefs: &detent::settings::Settings,
-              opaque_sources: &mut std::collections::HashMap<String, (SourceKind, String)>)
-    -> Option<Reading> {
-    let props = s.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
+              opaque_sources: &mut std::collections::HashMap<String, (SourceKind, String)>,
+              deadline: Instant) -> Option<Reading> {
+    let props = wait_smtc(s.TryGetMediaPropertiesAsync().ok()?, deadline)?;
     let title = props.Title().map(|t| t.to_string()).unwrap_or_default();
     let artist = props.Artist().map(|t| t.to_string()).unwrap_or_default();
     if title.is_empty() {
@@ -247,6 +284,7 @@ fn read_basic(s: &Session, prefs: &detent::settings::Settings,
     let can_seek = playback.as_ref().and_then(|p| p.Controls().and_then(|c| c.IsPlaybackPositionEnabled()).ok()) == Some(true);
     let video = props.PlaybackType().and_then(|p| p.Value()).ok() == Some(MediaPlaybackType::Video)
         || playback.as_ref().and_then(|p| p.PlaybackType().and_then(|p| p.Value()).ok()) == Some(MediaPlaybackType::Video);
+    let measured_at = Instant::now();
     let mut pos_ms = 0;
     let mut span = TimelineSpan::new(None, None);
     let (mut position_ticks, mut timeline_stamp, mut seek_range) = (None, None, None);
@@ -271,9 +309,8 @@ fn read_basic(s: &Session, prefs: &detent::settings::Settings,
             }
         }
         pos_ms = u32::try_from(pos.max(0) / 10_000).unwrap_or(u32::MAX);
-        if span.duration_ms > 0 {
-            pos_ms = pos_ms.min(span.duration_ms);
-        }
+        let duration = span.duration_ms();
+        if duration > 0 { pos_ms = pos_ms.min(duration); }
     }
     let id = s.SourceAppUserModelId().map(|id| id.to_string()).unwrap_or_default();
     let (kind, source) = if opaque_source_id(&id) {
@@ -284,7 +321,7 @@ fn read_basic(s: &Session, prefs: &detent::settings::Settings,
         source_info(&id)
     };
     allow_media(kind, video, prefs)
-        .then_some(Reading { playing, title, artist, source, pos_ms, span, seek_range, position_ticks, timeline_stamp, props })
+        .then_some(Reading { playing, title, artist, source, pos_ms, measured_at, span, seek_range, position_ticks, timeline_stamp, props })
 }
 
 fn timeline_bounds(t: &TimelineProperties) -> (Option<i64>, Option<i64>) {
@@ -299,21 +336,21 @@ fn available_seek_range(t: &TimelineProperties, start: i64, end: i64) -> Option<
 struct MediaEvents {
     wake: Wake,
     properties_changed: AtomicBool,
-    seek_readback: Mutex<Option<SeekReadback>>,
+    selection_revision: AtomicU64,
 }
 
 impl MediaEvents {
     fn signal(&self, properties_changed: bool) {
         if properties_changed {
+            self.selection_revision.fetch_add(1, Ordering::AcqRel);
             self.properties_changed.store(true, Ordering::Release);
         }
         self.wake.signal();
     }
 
-    fn seek_accepted(&self, readback: SeekReadback) {
-        let mut pending = self.seek_readback.lock().unwrap();
-        *pending = Some(readback.after(pending.take()));
-        self.wake.signal();
+    fn selection_changed(&self) {
+        self.selection_revision.fetch_add(1, Ordering::AcqRel);
+        self.signal(false);
     }
 }
 
@@ -348,7 +385,6 @@ fn subscribe(session: Session, events: &Arc<MediaEvents>) -> Subscriptions<Sessi
 /// Watches the current media session on its own thread; `on_change` gets every change (None = nothing playing).
 pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
     let events = EVENTS.get_or_init(|| Arc::new(MediaEvents::default())).clone();
-    start_commands(events.clone());
     thread::spawn(move || {
         unsafe {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -364,41 +400,48 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
         };
         let event = events.clone();
         let current = mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-            event.signal(false);
+            event.selection_changed();
             Ok(())
         }));
         let event = events.clone();
         let list = mgr.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-            event.signal(false);
+            event.selection_changed();
             Ok(())
         }));
         let mut manager_handlers = Subscriptions::new(mgr.clone());
         manager_handlers.keep(current.ok(), |m, token| { let _ = m.RemoveCurrentSessionChanged(token); });
         manager_handlers.keep(list.ok(), |m, token| { let _ = m.RemoveSessionsChanged(token); });
 
+        let (tx, commands) = mpsc::sync_channel(16);
+        let _ = COMMANDS.set(tx);
+        let mut selection = TrackSelection::default();
         let mut session: Option<Subscriptions<Session, EventRegistrationToken>> = None;
         let mut last: Option<Media> = None;
         let mut delivered: Option<Media> = None;
         let mut sent_none = false;
-        let mut track_id = 0u32;
         let mut retry_art_at = None;
         let mut art_pending_until = None;
         let mut thumbnail = ThumbnailCache::default();
         let mut opaque_sources = std::collections::HashMap::new();
         let mut readback = SeekReadbacks::default();
         loop {
-            if let Some(accepted) = events.seek_readback.lock().unwrap().take() {
-                readback.accept(accepted);
-            }
-            let properties_changed = events.properties_changed.swap(false, Ordering::AcqRel);
+            // Observe and dispatch on this thread so every command sees a fresh selection
+            // and successive reads contribute evidence in order.
+            let command = commands.try_recv().ok();
+            let revision = events.selection_revision.load(Ordering::Acquire);
+            let properties_changed = command.is_none() && events.properties_changed.swap(false, Ordering::AcqRel);
             let prefs = crate::settings();
             let current = mgr.GetCurrentSession().ok();
-            let mut chosen = current.clone().and_then(|s| read_basic(&s, &prefs, &mut opaque_sources).map(|basic| (s, basic)));
+            let deadline = Instant::now() + SMTC_WAIT;
+            let mut chosen = current.clone().and_then(|s| {
+                read_basic(&s, &prefs, &mut opaque_sources, deadline).map(|basic| (s, basic))
+            });
             if !chosen.as_ref().is_some_and(|(_, basic)| basic.playing) {
                 if let Ok(sessions) = mgr.GetSessions() {
                     for candidate in sessions {
+                        if Instant::now() >= deadline { break; }
                         if current.as_ref() == Some(&candidate) { continue; }
-                        if let Some(basic) = read_basic(&candidate, &prefs, &mut opaque_sources) {
+                        if let Some(basic) = read_basic(&candidate, &prefs, &mut opaque_sources, deadline) {
                             if basic.playing || chosen.is_none() {
                                 let playing = basic.playing;
                                 chosen = Some((candidate, basic));
@@ -408,52 +451,55 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     }
                 }
             }
-            let (cur, basic) = chosen.map_or((None, None), |(s, b)| (Some(s), Some(b)));
-            let source_changed = cur.as_ref() != session.as_ref().map(Subscriptions::source);
-            if source_changed {
+            let cur = chosen.as_ref().map(|(s, _)| s);
+            if cur != session.as_ref().map(Subscriptions::source) {
                 drop(session.take());
-                session = cur.map(|s| subscribe(s, &events));
+                session = cur.map(|s| subscribe(s.clone(), &events));
             }
 
-            match basic {
+            match chosen {
                 None => {
+                    selection.clear();
                     readback.reset();
+                    if let Some(command) = command { command.reject(); }
                     retry_art_at = None;
                     art_pending_until = None;
                     if !sent_none {
-                        *SELECTED.lock().unwrap() = None;
                         last = None;
                         delivered = None;
                         sent_none = true;
                         on_change(None);
                     }
                 }
-                Some(Reading { playing, title, artist, source, pos_ms, span, seek_range, position_ticks, timeline_stamp, props }) => {
-                    let same_track = {
-                        let mut selected = SELECTED.lock().unwrap();
-                        let same_track = !source_changed && selected.as_mut().is_some_and(|track| {
-                            track.title == title && track.artist == artist && track.span.observe_track(span)
-                        });
-                        if !same_track {
-                            track_id = track_id.wrapping_add(1).max(1);
-                            *selected = session.as_ref().map(|handlers| SelectedTrack {
-                                session: handlers.source().clone(), id: track_id, title: title.clone(), artist: artist.clone(), span,
-                            });
-                        }
-                        same_track
-                    };
+                Some((s, basic)) => {
+                    let track_id = selection.observe(&s, &basic.title, &basic.artist, basic.span);
+                    let same_track = last.as_ref().is_some_and(|m| m.track_id == track_id);
                     if !same_track {
                         retry_art_at = None;
                         art_pending_until = Some(Instant::now() + INITIAL_ART_WAIT);
                     }
-                    let (seek_update, seek_readback) = readback.observe(track_id, timeline_stamp, position_ticks, Instant::now());
+                    let (seek_update, seek_readback) =
+                        readback.observe(track_id, basic.timeline_stamp, basic.position_ticks, Instant::now());
+                    if let Some(command) = command {
+                        // Session/metadata notifications during the read make this sample
+                        // unsafe for dispatch. The next turn resolves the selection again.
+                        let accepted = (selection.allows(command.expected_track()) && Instant::now() < deadline
+                            && events.selection_revision.load(Ordering::Acquire) == revision)
+                            .then(|| dispatch_command(&s, &basic, track_id, command)).flatten();
+                        if let Some(accepted) = accepted {
+                            readback.accept(accepted);
+                        } else {
+                            command.reject();
+                        }
+                    }
+                    let Reading { playing, title, artist, source, pos_ms, measured_at, span, seek_range, props, .. } = basic;
                     // A player can replace a placeholder thumbnail without changing tracks.
                     let cached_art = last.as_ref().filter(|l| same_track && l.art_id != 0);
                     if properties_changed && cached_art.is_none() {
                         art_pending_until = Some(Instant::now() + INITIAL_ART_WAIT);
                     }
-                    let retry_due = retry_art_at.is_some_and(|at| Instant::now() >= at);
-                    let new_art = if properties_changed || retry_due || cached_art.is_none() {
+                    let retry_due = command.is_none() && retry_art_at.is_some_and(|at| Instant::now() >= at);
+                    let new_art = if command.is_none() && (properties_changed || retry_due || cached_art.is_none()) {
                         read_thumbnail(&props).and_then(|bytes| thumbnail.read(&bytes))
                     } else {
                         None
@@ -483,8 +529,8 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         (0, None, None, None, None, 0xe0a126)
                     };
                     let m = Media { playing, title, artist, source, seek_range, track_id, seek_readback,
-                        accent, background, pos_ms, dur_ms: span.duration_ms,
-                        at: Instant::now(), art_id, art_key, art_rgba, art_rgb565 };
+                        accent, background, pos_ms, dur_ms: span.duration_ms(),
+                        at: measured_at, art_id, art_key, art_rgba, art_rgb565 };
                     // Report real changes only: state, track, cover, or the position jumping (a seek).
                     // Compared with what was last *reported*, so small seeks add up and get reported too.
                     let changed = seek_update != SeekUpdate::Waiting || match &delivered {
@@ -497,7 +543,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                                 || !same_popup_art(&l.art_rgba, &m.art_rgba)
                                 || l.seek_range != m.seek_range
                                 || l.dur_ms != m.dur_ms
-                                || (l.pos_now() as i64 - m.pos_ms as i64).abs() > 1500
+                                || (l.pos_now() as i64 - m.pos_now() as i64).abs() > 1500
                         }
                     };
                     sent_none = false;
@@ -509,6 +555,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                 }
             }
 
+            if command.is_some() { continue; }
             let playing = last.as_ref().is_some_and(|m| m.playing);
             let mut delay = rescan_delay(Instant::now(), playing, art_pending_until, retry_art_at);
             if readback.awaiting_preview() { delay = delay.min(Duration::from_millis(100)); }
@@ -543,90 +590,41 @@ pub fn seek_popup(seek: Seek) -> bool {
 }
 
 fn queue_command(command: MediaCommand) -> bool {
-    COMMANDS.get().is_some_and(|tx| tx.try_send(command).is_ok())
+    if COMMANDS.get().is_some_and(|tx| tx.try_send(command).is_ok()) {
+        refresh();
+        true
+    } else {
+        false
+    }
 }
 
-fn start_commands(events: Arc<MediaEvents>) {
-    COMMANDS.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel(16);
-        thread::spawn(move || {
-            unsafe { let _ = RoInitialize(RO_INIT_MULTITHREADED); }
-            while let Ok(command) = rx.recv() {
-                let result = dispatch_command(command);
-                if let Some(readback) = result {
-                    events.seek_accepted(readback);
-                } else {
-                    if let MediaCommand::Seek { request_id: Some(id), .. } = command {
-                        crate::ui_do(move |_| crate::popup::reject_seek(id));
-                    }
-                    events.signal(false);
-                }
-            }
-        });
-        tx
-    });
-}
-
-fn dispatch_command(command: MediaCommand) -> Option<SeekReadback> {
-    let expected = match command {
-        MediaCommand::Key(_, expected) => expected,
-        MediaCommand::Seek { track_id, .. } => Some(track_id),
-    };
-    let track = SELECTED.lock().unwrap().clone()?;
-    if expected.is_some_and(|id| id != track.id) { return None; }
-    let s = &track.session;
-    if expected.is_some() {
-        let props = s.TryGetMediaPropertiesAsync().and_then(|op| op.get()).ok()?;
-        if props.Title().map(|t| t.to_string()).as_deref() != Ok(&track.title)
-            || props.Artist().map(|a| a.to_string()).unwrap_or_default() != track.artist
-        {
+fn dispatch_command(s: &Session, reading: &Reading, track_id: u32, command: MediaCommand) -> Option<SeekReadback> {
+    let deadline = Instant::now() + SMTC_WAIT;
+    let seek = match command {
+        MediaCommand::Key(key, _) => {
+            let operation = match key {
+                MediaKey::PlayPause => s.TryTogglePlayPauseAsync(),
+                MediaKey::Next => s.TrySkipNextAsync(),
+                MediaKey::Prev => s.TrySkipPreviousAsync(),
+            };
+            if let Ok(operation) = operation { wait_smtc(operation, deadline); }
             return None;
         }
-    }
-    let seeking = matches!(command, MediaCommand::Seek { .. });
-    if seeking && s.GetPlaybackInfo().and_then(|info| info.Controls())
-        .and_then(|controls| controls.IsPlaybackPositionEnabled()) != Ok(true) {
-        return None;
-    }
-    let mut snapshot = expected.map(|_| track.span);
-    let (timeline, (start, end), selected) = loop {
-        let timeline = expected.and_then(|_| s.GetTimelineProperties().ok());
-        let (start, end) = timeline.as_ref().map(timeline_bounds).unwrap_or_default();
-        let span = timeline.as_ref().map(|_| TimelineSpan::new(start, end));
-        let mut selected = SELECTED.lock().unwrap();
-        match SelectedTrack::check_command(&mut selected, track.id, snapshot, span, seeking) {
-            CommandTimeline::Matches => break (timeline, (start, end), selected),
-            CommandTimeline::Mismatch => return None,
-            // The watcher changed the baseline during the live read. Read again against the new window.
-            CommandTimeline::Retry(current) => snapshot = Some(current),
+        MediaCommand::Seek { target, request_id, .. } => {
+            let range = reading.seek_range?;
+            let target = match target {
+                SeekTarget::RelativeMs(ms) => range.target(ms),
+                SeekTarget::AbsoluteTicks(ticks) => range.clamp_target(ticks),
+            };
+            (target, request_id)
         }
     };
-    let seek = if let MediaCommand::Seek { target, request_id, .. } = command {
-        let t = timeline.as_ref()?;
-        let range = available_seek_range(t, start?, end?)?;
-        let target = match target {
-            SeekTarget::RelativeMs(ms) => range.target(ms),
-            SeekTarget::AbsoluteTicks(ticks) => range.clamp_target(ticks),
-        };
-        Some((target, request_id, t.LastUpdatedTime().ok().map(|t| t.UniversalTime), t.Position().ok().map(|p| p.Duration)))
+    if s.TryChangePlaybackPositionAsync(seek.0).ok().and_then(|op| wait_smtc(op, deadline)) == Some(true) {
+        Some(SeekReadback::new(track_id, seek.1, reading.timeline_stamp, reading.position_ticks, seek.0, Instant::now()))
     } else {
+        crate::winutil::log("media: selected player did not accept seek");
         None
-    };
-    let operation = match command {
-        MediaCommand::Key(MediaKey::PlayPause, _) => s.TryTogglePlayPauseAsync(),
-        MediaCommand::Key(MediaKey::Next, _) => s.TrySkipNextAsync(),
-        MediaCommand::Key(MediaKey::Prev, _) => s.TrySkipPreviousAsync(),
-        MediaCommand::Seek { .. } => s.TryChangePlaybackPositionAsync(seek.unwrap().0),
-    };
-    drop(selected);
-    let accepted = operation.and_then(|op| op.get()) == Ok(true);
-    if let Some((target, request_id, stamp, position)) = seek {
-        if accepted {
-            return Some(SeekReadback::new(track.id, request_id, stamp, position, target, Instant::now()));
-        }
-        crate::winutil::log("media: selected player rejected seek");
     }
-    None
 }
 
 #[cfg(test)]
