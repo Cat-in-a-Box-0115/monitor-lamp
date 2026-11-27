@@ -525,6 +525,7 @@ mod tests {
     use crate::settings::{next_stage_path, save_to, tests::tmp, Settings};
     use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
     use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    use windows_sys::Win32::Storage::FileSystem::DecryptFileW;
 
     fn dacl(path: &Path) -> Vec<u16> {
         let (descriptor, _) = Descriptor::read(path).unwrap();
@@ -589,6 +590,11 @@ mod tests {
     #[test]
     fn migration_rejects_an_unencrypted_legacy_file_with_a_null_dacl() {
         let dir = tmp("windows-migration-null-dacl");
+        // Clear inherited encryption on this empty fixture directory before creating files.
+        if fs::metadata(&dir).unwrap().file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0 {
+            let path = wide_path(&dir).unwrap();
+            check(unsafe { DecryptFileW(path.as_ptr(), 0) }).unwrap();
+        }
         let legacy = dir.join("legacy.json");
         let target_dir = dir.join("Detent");
         let target = target_dir.join("settings.json");
