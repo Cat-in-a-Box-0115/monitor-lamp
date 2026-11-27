@@ -51,6 +51,10 @@ impl TimelineSpan {
         }
         true
     }
+
+    pub fn matches_command(self, sample: Option<Self>, seeking: bool) -> bool {
+        sample.map_or(!seeking, |sample| self.matches_track(sample))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -383,6 +387,19 @@ mod tests {
         assert!(selected.observe_track(start(20)));
         assert!(!selected.observe_track(span(10, 60)));
         assert!(selected.observe_track(span(20, 60)));
+    }
+
+    #[test]
+    fn track_bound_keys_reject_a_disjoint_live_timeline() {
+        let ticks = |seconds: i64| seconds * 1000 * TICKS_PER_MS;
+        let selected = TimelineSpan::new(Some(ticks(10)), Some(ticks(50)));
+        let replacement = TimelineSpan::new(None, Some(ticks(8)));
+        let overlap = TimelineSpan::new(None, Some(ticks(40)));
+
+        assert!(!selected.matches_command(Some(replacement), false));
+        assert!(selected.matches_command(Some(overlap), false));
+        assert!(selected.matches_command(None, false));
+        assert!(!selected.matches_command(None, true));
     }
 
     #[test]

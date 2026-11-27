@@ -263,8 +263,7 @@ fn read_basic(s: &Session, prefs: &detent::settings::Settings,
         position_ticks = t.Position().ok().map(|d| d.Duration);
         timeline_stamp = t.LastUpdatedTime().ok().map(|t| t.UniversalTime);
         let pos = position_ticks.unwrap_or(0);
-        let end = t.EndTime().ok().map(|d| d.Duration);
-        let start = t.StartTime().ok().map(|d| d.Duration);
+        let (start, end) = timeline_bounds(&t);
         span = TimelineSpan::new(start, end);
         if let (true, Some(start), Some(end)) = (can_seek, start, end) {
             seek_range = available_seek_range(&t, start, end);
@@ -295,6 +294,10 @@ fn read_basic(s: &Session, prefs: &detent::settings::Settings,
     };
     allow_media(kind, video, prefs)
         .then_some(Reading { playing, title, artist, source, pos_ms, span, seek_range, position_ticks, timeline_stamp, props })
+}
+
+fn timeline_bounds(t: &TimelineProperties) -> (Option<i64>, Option<i64>) {
+    (t.StartTime().ok().map(|d| d.Duration), t.EndTime().ok().map(|d| d.Duration))
 }
 
 fn available_seek_range(t: &TimelineProperties, start: i64, end: i64) -> Option<SeekRange> {
@@ -597,18 +600,17 @@ fn dispatch_command(command: MediaCommand) -> Option<SeekReadback> {
             return None;
         }
     }
+    let seeking = matches!(command, MediaCommand::Seek { .. });
+    if seeking && s.GetPlaybackInfo().and_then(|info| info.Controls())
+        .and_then(|controls| controls.IsPlaybackPositionEnabled()) != Ok(true) {
+        return None;
+    }
+    let timeline = expected.and_then(|_| s.GetTimelineProperties().ok());
+    let (start, end) = timeline.as_ref().map(timeline_bounds).unwrap_or_default();
+    let span = timeline.as_ref().map(|_| TimelineSpan::new(start, end));
     let seek = if let MediaCommand::Seek { target, request_id, .. } = command {
-        if s.GetPlaybackInfo().and_then(|info| info.Controls())
-            .and_then(|controls| controls.IsPlaybackPositionEnabled()) != Ok(true) {
-            return None;
-        }
-        let t = s.GetTimelineProperties().ok()?;
-        let (start, end) = (t.StartTime().ok()?, t.EndTime().ok()?);
-        let span = TimelineSpan::new(Some(start.Duration), Some(end.Duration));
-        if !track.span.matches_track(span) {
-            return None;
-        }
-        let range = available_seek_range(&t, start.Duration, end.Duration)?;
+        let t = timeline.as_ref()?;
+        let range = available_seek_range(t, start?, end?)?;
         let target = match target {
             SeekTarget::RelativeMs(ms) => range.target(ms),
             SeekTarget::AbsoluteTicks(ticks) => range.clamp_target(ticks),
@@ -618,7 +620,9 @@ fn dispatch_command(command: MediaCommand) -> Option<SeekReadback> {
         None
     };
     let selected = SELECTED.lock().unwrap();
-    if !selected.as_ref().is_some_and(|current| current.id == track.id) { return None; }
+    if !selected.as_ref().is_some_and(|current| current.id == track.id && current.span.matches_command(span, seeking)) {
+        return None;
+    }
     let operation = match command {
         MediaCommand::Key(MediaKey::PlayPause, _) => s.TryTogglePlayPauseAsync(),
         MediaCommand::Key(MediaKey::Next, _) => s.TrySkipNextAsync(),
