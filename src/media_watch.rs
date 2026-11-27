@@ -154,18 +154,17 @@ impl SeekPreview {
         })
     }
 
-    /// Release the popup independently of publishing new playing positions.
-    /// Keep the drift bypass through the first changed report after the deadline.
+    /// The popup can release before the player reports the latest target.
+    /// Until then, publish each changed playing readback, even after the deadline.
     pub fn observe(mut self, playing: bool, stamp: Option<i64>, position: Option<i64>, now: Instant)
         -> (Option<Self>, bool, Option<u64>)
     {
         let moved = position.is_some() && position != self.last_position;
-        let late = self.released && now >= self.deadline && moved;
         self.last_position = position.or(self.last_position);
         let release = !self.released && self.ready(playing, stamp, position, now);
         self.released |= release;
         let request = if release { self.request_id.take() } else { None };
-        let done = self.released && (!playing || late || position.is_some_and(|p| self.matches_target(p)));
+        let done = self.released && (!playing || position.is_some_and(|p| self.matches_target(p)));
         ((!done).then_some(self), release || (playing && moved), request)
     }
 }
@@ -536,5 +535,23 @@ mod tests {
         assert!(!position_changed(true, 13_010, 13_800));
         assert!(publish);
         assert!(finished.is_none());
+    }
+
+    #[test]
+    fn playing_seek_delivers_the_final_position_after_late_rounded_echoes() {
+        let now = Instant::now();
+        let seek = SeekPreview::new(None, Some(1), ticks(11_800), Some(100), Some(ticks(11_000)), now);
+        let deadline = now + SEEK_TIMEOUT;
+        let (mut readback, _, request) = seek.observe(true, Some(100), Some(ticks(11_000)), deadline);
+        assert_eq!(request, Some(1));
+        for (offset, ms) in [(10, 13_000), (20, 11_000), (30, 11_800)] {
+            let (remaining, publish, request) = readback.unwrap().observe(
+                true, Some(100 + offset), Some(ticks(ms)), deadline + Duration::from_millis(offset as u64),
+            );
+            assert!(publish);
+            assert_eq!(request, None);
+            readback = remaining;
+        }
+        assert!(readback.is_none());
     }
 }

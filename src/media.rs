@@ -463,7 +463,9 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     queued = commands.try_recv().ok();
                 }
             }
-            let discovery = discovered_revision != Some(manager_revision) || (!waiting && queued.is_none());
+            let awaiting_preview = preview.as_ref().is_some_and(SeekPreview::awaiting_release);
+            let discovery = discovered_revision != Some(manager_revision)
+                || (!waiting && !awaiting_preview && queued.is_none());
             let command = if !waiting && !discovery { queued.take().map(|(command, _)| command) } else { None };
             let revision = events.selection_revision.load(Ordering::Acquire);
             let refresh_art = command.is_none() && !waiting;
@@ -509,7 +511,6 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                 None => {
                     selection.clear();
                     preview = None;
-                    if let Some(command) = command { command.reject(); }
                     retry_art_at = None;
                     art_pending_until = None;
                     if !sent_none {
