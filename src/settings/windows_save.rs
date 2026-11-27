@@ -44,6 +44,16 @@ impl EfsStage {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&self.path)
     }
 
+    fn open_writer(&mut self, guard: File) -> io::Result<(File, &File)> {
+        let (file, rename) = open_migration_handles(guard)?;
+        // The read guard shares writes for the EFS query. Verify again once the
+        // writer excludes other writes, before treating the stage as ours to delete.
+        if !empty_encrypted_file(&file)? {
+            return Err(io::Error::other("Invalid encrypted settings stage"));
+        }
+        Ok((file, self.rename.insert(rename)))
+    }
+
     fn discard(&self, private_dacl: *const ACL) -> io::Result<()> {
         if let Some(rename) = &self.rename {
             return delete_by_handle(rename);
@@ -280,15 +290,14 @@ impl Destination {
             if reader_certificates(&final_path(&guard)?)? != expected_readers {
                 return Err(io::Error::other("Staged settings have different EFS readers"));
             }
-            let (mut file, rename) = open_migration_handles(guard)?;
-            let rename = stage.rename.insert(rename);
+            let (mut file, rename) = stage.open_writer(guard)?;
             // Acquire the write and rename rights while the stage is private. The
             // legacy DACL may allow the importing user to read but forbid writes.
             set_dacl(&file, legacy_dacl)?;
             verify_security(&file, legacy_dacl, Some(legacy))?;
             file.write_all(bytes)?;
             file.sync_all()?;
-            drop(file);
+            // Keep writer exclusion in effect until the rename completes.
             publish_by_handle(rename, path)
         })();
         if result.is_ok() || stage.discard(private_dacl).is_ok() {
@@ -540,8 +549,8 @@ mod tests {
         verify_security(&file, acl, None).unwrap();
         file.write_all(b"{}").unwrap();
         file.sync_all().unwrap();
-        drop(file);
         publish_by_handle(&rename, &target).unwrap();
+        drop(file);
         drop(rename);
 
         let published = File::open(&target).unwrap();
@@ -550,6 +559,28 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"{}");
         assert_eq!(fs::OpenOptions::new().write(true).open(&target).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert!(!stage.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires an EFS-enabled NTFS temp directory"]
+    fn migration_rejects_a_stage_written_after_the_read_guard_check() {
+        let dir = tmp("windows-efs-stage-write");
+        let private = Descriptor::from_sddl(PRIVATE_DACL).unwrap();
+        let encrypted = Destination { existing: None, encrypted: true, legacy_efs_path: None };
+        let mut stage = EfsStage { path: next_stage_path(&dir), rename: None };
+        drop(encrypted.stage(&stage.path).unwrap());
+        let guard = stage.read_guard().unwrap();
+        assert!(empty_encrypted_file(&guard).unwrap());
+        {
+            let mut other = fs::OpenOptions::new().write(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).open(&stage.path).unwrap();
+            other.write_all(b"sentinel").unwrap();
+        }
+
+        assert!(stage.open_writer(guard).unwrap_err().to_string().contains("Invalid encrypted settings stage"));
+        stage.discard(private.dacl().unwrap()).unwrap();
+        assert_eq!(fs::read(&stage.path).unwrap(), b"sentinel");
         fs::remove_dir_all(dir).unwrap();
     }
 
