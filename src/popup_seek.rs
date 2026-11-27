@@ -6,7 +6,7 @@ const TICKS_PER_MS: i64 = 10_000;
 pub struct TimelineSpan {
     start: Option<i64>,
     end: Option<i64>,
-    complete: bool,
+    complete: Option<(i64, i64)>,
     pub duration_ms: u32,
 }
 
@@ -20,7 +20,7 @@ impl TimelineSpan {
         Self {
             start,
             end,
-            complete: start.is_some() && end.is_some(),
+            complete: start.zip(end),
             duration_ms: u32::try_from(ticks / TICKS_PER_MS).unwrap_or(u32::MAX),
         }
     }
@@ -31,21 +31,23 @@ impl TimelineSpan {
         {
             return false;
         }
-        if !self.complete || !other.complete { return true; }
-        if other.start < self.start { return false; }
+        let (Some((start, end)), Some((other_start, other_end))) = (self.complete, other.complete) else {
+            return true;
+        };
+        if other_start < start { return false; }
         // A live window can advance its start while keeping or advancing its end.
-        if other.start > self.start && other.end >= self.end { return true; }
+        if other_start > start && other_end >= end { return true; }
         self.duration_ms == 0 || other.duration_ms == 0 || self.duration_ms.abs_diff(other.duration_ms) <= 3_000
     }
 
     pub fn observe_track(&mut self, sample: Self) -> bool {
         if !self.matches_track(sample) { return false; }
-        if sample.complete {
+        if sample.complete.is_some() {
             *self = sample;
         } else {
-            // Missing data cannot move an established endpoint or establish a duration.
-            self.start = self.start.or(sample.start);
-            self.end = self.end.or(sample.end);
+            // Compare overlap using the latest bounds and duration using the last complete sample.
+            self.start = sample.start.or(self.start);
+            self.end = sample.end.or(self.end);
         }
         true
     }
@@ -361,6 +363,26 @@ mod tests {
         assert!(selected.observe_track(TimelineSpan::new(None, Some(ticks(40)))));
         assert!(selected.observe_track(TimelineSpan::new(Some(ticks(15)), None)));
         assert!(selected.observe_track(TimelineSpan::new(Some(ticks(12)), Some(ticks(50)))));
+    }
+
+    #[test]
+    fn newer_partial_endpoints_replace_older_ones() {
+        let ticks = |seconds: i64| seconds * 1000 * TICKS_PER_MS;
+        let start = |seconds| TimelineSpan::new(Some(ticks(seconds)), None);
+        let end = |seconds| TimelineSpan::new(None, Some(ticks(seconds)));
+        let span = |first, last| TimelineSpan::new(Some(ticks(first)), Some(ticks(last)));
+        let mut selected = span(10, 50);
+        assert!(selected.observe_track(start(30)));
+        assert!(!selected.observe_track(end(20)));
+
+        let mut selected = end(50);
+        assert!(selected.observe_track(end(90)));
+        assert!(selected.observe_track(span(60, 100)));
+
+        let mut selected = span(10, 50);
+        assert!(selected.observe_track(start(20)));
+        assert!(!selected.observe_track(span(10, 60)));
+        assert!(selected.observe_track(span(20, 60)));
     }
 
     #[test]
