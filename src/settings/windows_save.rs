@@ -157,9 +157,13 @@ impl Destination {
         if !metadata.is_file() {
             return Err(io::Error::other("Legacy settings must be a regular file"));
         }
+        let existing = Descriptor::from_file(source)?;
+        if existing.1.is_null() {
+            return Err(io::Error::other("Legacy settings have a null DACL"));
+        }
         let encrypted = metadata.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0;
         Ok(Self {
-            existing: Some(Descriptor::from_file(source)?),
+            existing: Some(existing),
             encrypted,
             legacy_efs_path: encrypted.then(|| final_path(source)).transpose()?,
         })
@@ -250,9 +254,6 @@ impl Destination {
         let (legacy, legacy_dacl) = self.existing.as_ref()
             .ok_or_else(|| io::Error::other("Missing legacy settings security descriptor"))?;
         let legacy_dacl = *legacy_dacl;
-        if legacy_dacl.is_null() {
-            return Err(io::Error::other("Legacy encrypted settings have a null DACL"));
-        }
         let expected_readers = reader_certificates(source)?;
         let private = Descriptor::from_sddl(PRIVATE_DACL)?;
         let private_dacl = private.dacl()?;
@@ -529,6 +530,28 @@ mod tests {
         assert!(crate::settings::migrate_from(&legacy, &target).unwrap());
         assert_eq!(dacl(&target), dacl(&legacy));
         assert_eq!(fs::read(&target).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn migration_rejects_an_unencrypted_legacy_file_with_a_null_dacl() {
+        let dir = tmp("windows-migration-null-dacl");
+        let legacy = dir.join("legacy.json");
+        let target_dir = dir.join("Detent");
+        let target = target_dir.join("settings.json");
+        let protection = Destination::inspect(&legacy, &dir).unwrap();
+        let mut file = protection.stage_with_dacl(&legacy, null()).unwrap();
+        let bytes = b"{}";
+        file.write_all(bytes).unwrap();
+        assert_eq!(file.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_ENCRYPTED, 0);
+        drop(file);
+        assert!(Descriptor::read(&legacy).unwrap().1.is_null());
+
+        let error = crate::settings::migrate_from(&legacy, &target).unwrap_err();
+        assert!(error.to_string().contains("null DACL"));
+        assert!(!target_dir.exists());
+        assert!(Descriptor::read(&legacy).unwrap().1.is_null());
+        assert_eq!(fs::read(&legacy).unwrap(), bytes);
         fs::remove_dir_all(dir).unwrap();
     }
 
