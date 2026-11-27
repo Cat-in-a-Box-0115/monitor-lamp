@@ -35,12 +35,14 @@ function Remove-FinishedRollbacks {
         $marker = Join-Path $dir.FullName $rollbackMarker
         try {
             if (Test-Path -LiteralPath $marker -PathType Leaf) {
-                $target = Get-Item -LiteralPath (Join-Path $dir.FullName 'target') -Force -ErrorAction SilentlyContinue
-                if ($null -ne $target -and (-not $target.PSIsContainer -or
-                    ($target.Attributes -band [IO.FileAttributes]::ReparsePoint))) { continue }
-                if ($null -ne $target) {
-                    [IO.File]::Delete((Join-Path $target.FullName 'Detent.exe'))
-                    [IO.Directory]::Delete($target.FullName)
+                $target = Join-Path $dir.FullName 'target'
+                try { $attributes = [IO.File]::GetAttributes($target) }
+                catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { $attributes = $null }
+                if ($null -ne $attributes) {
+                    if (-not ($attributes -band [IO.FileAttributes]::Directory) -or
+                        ($attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                    [IO.File]::Delete((Join-Path $target 'Detent.exe'))
+                    [IO.Directory]::Delete($target)
                 }
                 [IO.File]::Delete($marker)
             }
