@@ -2,7 +2,7 @@
 // Message rules are in docs/knob-protocol.md; the session logic is in detent::link (tested on any OS).
 
 use detent::knob_session::{drain, expire_confirmation, run_connection, Confirmation, Runtime, SetupTimedOut, Verified};
-pub use detent::knob_session::{FwEvent, Out, Transport};
+pub use detent::knob_session::{FwEvent, Out, Outbox, Transport};
 use detent::knob_transport::{retry_delay, AfterUsb, Arbiter, Attempt, RECONNECT_INTERVAL};
 #[cfg(not(feature = "experimental-ble"))]
 use detent::knob_transport::ProbeResult;
@@ -15,26 +15,14 @@ use detent::protocol::{Msg, PID, VID};
 use detent::usb_discovery::{Identity as Endpoint, PortBackoff, Serial};
 use detent::wake::Wake;
 use std::io::{self, Read, Write};
-use std::sync::mpsc::{self, Receiver, SendError, Sender, TryRecvError};
+#[cfg(feature = "experimental-ble")]
+use std::sync::mpsc;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[derive(Clone)]
-pub struct Outbox {
-    tx: Sender<Out>,
-    wake: Arc<Wake>,
-}
-
-impl Outbox {
-    pub fn send(&self, out: Out) -> Result<(), SendError<Out>> {
-        self.tx.send(out)?;
-        self.wake.signal();
-        Ok(())
-    }
-}
 
 /// The serial port as the session sees it. Reads return at once when nothing is waiting (the link loop paces
 /// itself); writes may take up to the port's 2 s timeout. No FlushFileBuffers: Windows doesn't time it out.
@@ -253,9 +241,8 @@ pub fn start(
     on_conn: impl Fn(Option<Transport>, u64) + Send + 'static,
     on_ble_status: impl Fn(String) + Send + 'static,
 ) -> Outbox {
-    let (tx, rx) = mpsc::channel();
     let wake = Arc::new(Wake::default());
-    let out = Outbox { tx, wake: wake.clone() };
+    let (out, rx) = Outbox::new(wake.clone());
     thread::spawn(move || {
         let runtime = WindowsRuntime { wake: &wake, keep_running: None, usb_endpoint: None };
         let mut pending: Option<Confirmation> = None;

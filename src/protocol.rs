@@ -567,16 +567,6 @@ impl Default for Decoder {
     }
 }
 
-/// Splits an RGB565 cover into COVER messages of COVER_CHUNK bytes
-pub fn cover_chunks(art_id: u32, w: u16, h: u16, rgb565: &[u8]) -> Vec<Msg> {
-    let n = rgb565.chunks(COVER_CHUNK).count() as u16;
-    rgb565
-        .chunks(COVER_CHUNK)
-        .enumerate()
-        .map(|(i, c)| Msg::Cover { art_id, w, h, chunk: i as u16, chunks: n, data: c.to_vec() })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,19 +746,4 @@ mod tests {
         assert!(Decoder::new().push(&frame).is_empty());
     }
 
-    #[test]
-    fn cover_chunks_reassemble() {
-        let px: Vec<u8> = (0..180 * 180 * 2).map(|i| (i * 7 % 251) as u8).collect();
-        let chunks = cover_chunks(42, 180, 180, &px);
-        assert_eq!(chunks.len(), 64);
-        let mut d = Decoder::new();
-        let mut joined = vec![];
-        for (i, c) in chunks.iter().enumerate() {
-            let back = d.push(&encode(c));
-            let Msg::Cover { art_id, w, h, chunk, chunks: n, data } = &back[0] else { panic!() };
-            assert_eq!((*art_id, *w, *h, *chunk as usize, *n), (42, 180, 180, i, 64));
-            joined.extend_from_slice(data);
-        }
-        assert_eq!(joined, px);
-    }
 }

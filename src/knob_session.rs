@@ -5,15 +5,15 @@ use crate::link::{Background, Cover, FwTimeouts, Session, Snapshot};
 use crate::protocol::{Msg, BLE_BACKGROUND_EDGE, CAP_FW_BUILD_DIGEST, COVER_CHUNK, MAX_VERSION, MEDIA_BACKGROUND_EDGE};
 use crate::setup::{SetupKind, SetupReply, SetupResult};
 use crate::usb_discovery::Serial;
+use crate::wake::Wake;
 use std::io::{self, Read, Write};
-use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver, SendError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Supplies time and the backend's wait for outbound work. An empty queue
-/// lets the session service one artwork chunk before checking live traffic again.
+/// Supplies time and the backend's wait for outbound work.
 pub trait Runtime {
     fn now(&self) -> Instant;
     fn keep_running(&self) -> bool { true }
@@ -26,8 +26,50 @@ pub enum Out {
     Msg(Msg),
     Setup { msg: Msg, generation: u64, report: SetupReport },
     Media { now: Msg, source: Msg, clear_lyrics: bool, cover: Option<Cover>, background: Option<Background> },
+    Position(Arc<Mutex<Option<Msg>>>),
     /// A new knob firmware image; `report` follows the update
     Firmware { image: Vec<u8>, generation: u64, report: Report },
+}
+
+#[derive(Clone)]
+pub struct Outbox {
+    state: Arc<Mutex<Outbound>>,
+    wake: Arc<Wake>,
+}
+
+struct Outbound {
+    tx: Sender<Out>,
+    position: Option<(u32, Weak<Mutex<Option<Msg>>>)>,
+}
+
+impl Outbox {
+    pub fn new(wake: Arc<Wake>) -> (Self, Receiver<Out>) {
+        let (tx, rx) = mpsc::channel();
+        (Self { state: Arc::new(Mutex::new(Outbound { tx, position: None })), wake }, rx)
+    }
+
+    pub fn send(&self, out: Out) -> Result<(), SendError<Out>> {
+        let mut state = self.state.lock().unwrap();
+        // Keep control messages, track transitions and artwork changes in order.
+        state.position = None;
+        state.tx.send(out)?;
+        self.wake.signal();
+        Ok(())
+    }
+
+    pub fn send_position(&self, track_id: u32, now: Msg) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(slot) = state.position.as_ref().filter(|(id, _)| *id == track_id).and_then(|(_, slot)| slot.upgrade()) {
+            let mut pending = slot.lock().unwrap();
+            if pending.is_some() {
+                *pending = Some(now);
+                return;
+            }
+        }
+        let slot = Arc::new(Mutex::new(Some(now)));
+        state.position = Some((track_id, Arc::downgrade(&slot)));
+        if state.tx.send(Out::Position(slot)).is_ok() { self.wake.signal(); }
+    }
 }
 
 type SetupReport = Box<dyn FnOnce(SetupResult) + Send>;
@@ -332,7 +374,9 @@ fn serve<T: Read + Write, W>(
             }
             if transport.receives_live_message(&m) { on_msg(m); }
         }
-        match runtime.receive(rx, transport, artwork.pending().is_some()) {
+        let out = runtime.receive(rx, transport, artwork.pending().is_some());
+        let send_art = matches!(out, Ok(Out::Position(_)) | Err(TryRecvError::Empty));
+        match out {
             Ok(Out::Msg(m)) if transport.sends_live_message(&m) => s.send(&m)?,
             Ok(Out::Setup { msg, generation: target, report }) => {
                 let Some(kind) = SetupKind::of(&msg).filter(|_| transport == Transport::Usb && target == generation) else {
@@ -354,6 +398,10 @@ fn serve<T: Read + Write, W>(
                     let background = background.filter(|_| transport == Transport::Bluetooth || s.supports_media_ext());
                     artwork.queue(track_id(Some(&source)), cover, background, transport);
                 }
+            }
+            Ok(Out::Position(slot)) => {
+                let now = slot.lock().unwrap().take();
+                if let Some(now) = now { s.send(&now)?; }
             }
             Ok(Out::Firmware { image, generation: requested, report }) => {
                 if setup.is_some() {
@@ -400,12 +448,12 @@ fn serve<T: Read + Write, W>(
                 }
                 return Ok(None);
             }
-            Ok(_) => {}
+            Ok(_) | Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => return Ok(None),
-            Err(TryRecvError::Empty) => {
-                if let Some((image, background)) = artwork.pending() {
-                    image.send_chunk(runtime, s, background, transport)?;
-                }
+        }
+        if send_art {
+            if let Some((image, background)) = artwork.pending() {
+                image.send_chunk(runtime, s, background, transport)?;
             }
         }
     }
@@ -832,6 +880,7 @@ mod tests {
             Msg::MediaSource { track_id, name: "Melodia".into(), can_seek: true, accent: 0, },
         );
         let (now, source) = metadata(1);
+        let pixels: Arc<[u8]> = (0..45_000).map(|i| (i * 7 % 251) as u8).collect();
         let background = |id| Some((id, vec![42; usize::from(MEDIA_BACKGROUND_EDGE).pow(2) * 2].into()));
         let snapshot = Mutex::new(Snapshot {
             time: Some(Msg::Time { unix: 5, tz_min: 0 }), now: Some(now), media_source: Some(source),
@@ -872,7 +921,7 @@ mod tests {
                     sender.send(Out::Msg(lyric.clone())).unwrap();
                     let (now, source) = metadata(2);
                     sender.send(Out::Media { now, source, clear_lyrics: true,
-                        cover: Some((2, 150, 150, vec![0; 45_000].into())), background: background(2) }).unwrap();
+                        cover: Some((2, 150, 150, pixels.clone())), background: background(2) }).unwrap();
                     switched = true;
                 }
                 Some(Msg::Cover { art_id: 2, chunk, chunks, .. }) if *chunk + 1 == *chunks => drop(tx.take()),
@@ -898,8 +947,76 @@ mod tests {
         assert!(matches!(messages[11], Msg::MediaSource { track_id: 2, .. }));
         assert_eq!(messages[12], Msg::LyricsNone);
         assert!(messages[13..13 + chunks].iter().all(|msg| matches!(msg, Msg::MediaBackground { art_id: 2, .. })));
-        assert_eq!(messages[13 + chunks..].len(), 44);
-        assert!(messages[13 + chunks..].iter().all(|msg| matches!(msg, Msg::Cover { art_id: 2, .. })));
+        let cover = &messages[13 + chunks..];
+        assert_eq!(cover.len(), 44);
+        let mut joined = Vec::new();
+        for (i, msg) in cover.iter().enumerate() {
+            let Msg::Cover { art_id, w, h, chunk, chunks, data } = msg else { panic!("expected cover frame"); };
+            assert_eq!((*art_id, *w, *h, usize::from(*chunk), *chunks), (2, 150, 150, i, 44));
+            joined.extend_from_slice(data);
+        }
+        assert_eq!(joined.as_slice(), pixels.as_ref());
+    }
+
+    fn position_msg(pos_ms: u32) -> Msg {
+        Msg::NowPlaying { playing: false, pos_ms, dur_ms: 3000, title: "Track".into(), artist: "Artist".into() }
+    }
+
+    #[test]
+    fn position_bursts_coalesce_without_crossing_control_or_track_updates() {
+        let (tx, rx) = Outbox::new(Arc::new(Wake::default()));
+        let push = |track, positions: std::ops::RangeInclusive<u32>| {
+            for pos in positions { tx.send_position(track, position_msg(pos)); }
+        };
+        let next_position = || {
+            let Out::Position(slot) = rx.try_recv().unwrap() else { panic!("expected position"); };
+            let position = slot.lock().unwrap().take().unwrap();
+            position
+        };
+        push(1, 1..=100);
+        let volume = Msg::Volume { value: Some(48), muted: false };
+        tx.send(Out::Msg(volume.clone())).unwrap();
+        push(1, 101..=200);
+        let source = Msg::MediaSource { track_id: 2, name: "Melodia".into(), can_seek: true, accent: 0 };
+        tx.send(Out::Media { now: position_msg(0), source, clear_lyrics: true, cover: None, background: None }).unwrap();
+        push(2, 1..=100);
+        assert_eq!(next_position(), position_msg(100));
+        assert!(matches!(rx.try_recv(), Ok(Out::Msg(msg)) if msg == volume));
+        assert_eq!(next_position(), position_msg(200));
+        assert!(matches!(rx.try_recv(), Ok(Out::Media {
+            source: Msg::MediaSource { track_id: 2, .. }, clear_lyrics: true, ..
+        })));
+        assert_eq!(next_position(), position_msg(100));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+        push(2, 101..=200);
+        drain(&rx);
+        push(2, 201..=300);
+        assert_eq!(next_position(), position_msg(300));
+    }
+
+    #[test]
+    fn artwork_progresses_even_when_every_poll_has_a_position_update() {
+        let hello = Msg::Hello { proto: crate::protocol::PROTO_VER, version: "test".into(), caps: crate::protocol::CAP_BLE_ART };
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let mut io = ScriptedIo::with_messages(&[hello]);
+        let mut link = Verified::open(RecordingIo { input: &mut io.0, output: bytes.clone() },
+            Instant::now() + Duration::from_secs(1)).unwrap();
+        let mut artwork = Artwork::default();
+        artwork.queue(1, Some((1, 32, 32, vec![0; 2 * COVER_CHUNK].into())), None, Transport::Bluetooth);
+        let (tx, rx) = Outbox::new(Arc::new(Wake::default()));
+        let mut polls = 0;
+        serve(&TestRuntime::new(), &mut link.session, &rx, &|_| {}, "test", 1, Transport::Bluetooth,
+            None, &|_, _| {}, &mut None, &mut || {
+                polls += 1;
+                tx.send_position(1, position_msg(polls * 100));
+                (polls == 3).then_some(())
+            }, artwork).unwrap();
+        let messages = crate::protocol::Decoder::new().push(&bytes.lock().unwrap());
+        assert!(matches!(&messages[1..], [
+            Msg::NowPlaying { pos_ms: 100, .. }, Msg::Cover { chunk: 0, .. },
+            Msg::NowPlaying { pos_ms: 200, .. }, Msg::Cover { chunk: 1, .. },
+        ]));
     }
 
     #[test]
