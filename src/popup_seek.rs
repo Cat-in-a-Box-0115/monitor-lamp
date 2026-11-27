@@ -4,30 +4,49 @@ const TICKS_PER_MS: i64 = 10_000;
 
 #[derive(Clone, Copy, Debug)]
 pub struct TimelineSpan {
-    bounds: Option<(i64, i64)>,
+    start: Option<i64>,
+    end: Option<i64>,
+    complete: bool,
     pub duration_ms: u32,
 }
 
 impl TimelineSpan {
     pub fn new(start: Option<i64>, end: Option<i64>) -> Self {
         let ticks = end.unwrap_or(0).saturating_sub(start.unwrap_or(0)).max(0);
+        let (start, end) = match (start, end) {
+            (Some(start), Some(end)) if start >= end => (None, None),
+            bounds => bounds,
+        };
         Self {
-            bounds: start.zip(end).filter(|(start, end)| start < end),
+            start,
+            end,
+            complete: start.is_some() && end.is_some(),
             duration_ms: u32::try_from(ticks / TICKS_PER_MS).unwrap_or(u32::MAX),
         }
     }
 
     pub fn matches_track(self, other: Self) -> bool {
-        let Some(((start, end), (next_start, next_end))) = self.bounds.zip(other.bounds) else { return true; };
-        if next_start < start || next_start >= end { return false; }
+        if self.start.zip(other.end).is_some_and(|(start, end)| start >= end)
+            || other.start.zip(self.end).is_some_and(|(start, end)| start >= end)
+        {
+            return false;
+        }
+        if !self.complete || !other.complete { return true; }
+        if other.start < self.start { return false; }
         // A live window can advance its start while keeping or advancing its end.
-        if next_start > start && next_end >= end { return true; }
+        if other.start > self.start && other.end >= self.end { return true; }
         self.duration_ms == 0 || other.duration_ms == 0 || self.duration_ms.abs_diff(other.duration_ms) <= 3_000
     }
 
     pub fn observe_track(&mut self, sample: Self) -> bool {
         if !self.matches_track(sample) { return false; }
-        if sample.bounds.is_some() { *self = sample; }
+        if sample.complete {
+            *self = sample;
+        } else {
+            // Missing data cannot move an established endpoint or establish a duration.
+            self.start = self.start.or(sample.start);
+            self.end = self.end.or(sample.end);
+        }
         true
     }
 }
@@ -315,6 +334,33 @@ mod tests {
             assert!(selected.observe_track(original));
             assert!(!selected.matches_track(replacement));
         }
+    }
+
+    #[test]
+    fn partial_timeline_endpoints_can_rule_out_the_selected_track() {
+        let ticks = |seconds: i64| seconds * 1000 * TICKS_PER_MS;
+        let full = TimelineSpan::new(Some(ticks(10)), Some(ticks(50)));
+        let missing = TimelineSpan::new(None, None);
+        for partial in [
+            TimelineSpan::new(None, Some(ticks(8))),
+            TimelineSpan::new(None, Some(ticks(10))),
+            TimelineSpan::new(Some(ticks(50)), None),
+            TimelineSpan::new(Some(ticks(60)), None),
+        ] {
+            let mut selected = full;
+            assert!(selected.observe_track(missing));
+            assert!(!selected.observe_track(partial), "{partial:?}");
+
+            let mut selected = missing;
+            assert!(selected.observe_track(partial));
+            assert!(selected.observe_track(missing));
+            assert!(!selected.observe_track(full), "{partial:?}");
+        }
+
+        let mut selected = full;
+        assert!(selected.observe_track(TimelineSpan::new(None, Some(ticks(40)))));
+        assert!(selected.observe_track(TimelineSpan::new(Some(ticks(15)), None)));
+        assert!(selected.observe_track(TimelineSpan::new(Some(ticks(12)), Some(ticks(50)))));
     }
 
     #[test]
