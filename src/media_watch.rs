@@ -9,7 +9,8 @@ pub struct SeekReadback {
     pub track_id: u32,
     pub request_id: Option<u64>,
     previous_stamp: Option<i64>,
-    previous_position: Option<i64>,
+    initial_position: Option<i64>,
+    last_published_position: Option<i64>,
     target: i64,
     superseded: Vec<i64>,
     deadline: Option<Instant>,
@@ -19,8 +20,9 @@ pub struct SeekReadback {
 pub enum SeekUpdate { Waiting, Intermediate, TimedOut, Readback }
 
 impl SeekReadback {
-    pub fn new(track_id: u32, request_id: Option<u64>, previous_stamp: Option<i64>, previous_position: Option<i64>, target: i64, now: Instant) -> Self {
-        Self { track_id, request_id, previous_stamp, previous_position, target, superseded: Vec::new(),
+    pub fn new(track_id: u32, request_id: Option<u64>, previous_stamp: Option<i64>, initial_position: Option<i64>, target: i64, now: Instant) -> Self {
+        Self { track_id, request_id, previous_stamp, initial_position, last_published_position: initial_position,
+            target, superseded: Vec::new(),
             deadline: Some(now + Duration::from_secs(2)) }
     }
 
@@ -48,14 +50,14 @@ impl SeekReadback {
         if position == Some(self.target) && !fits_superseded(self.target) { return SeekUpdate::Readback; }
         // A timeout releases the preview, but a late position still bypasses the drift filter.
         let mut update = SeekUpdate::Waiting;
-        if let Some(position) = position.filter(|&p| Some(p) != self.previous_position) {
+        if let Some(position) = position.filter(|&p| Some(p) != self.last_published_position) {
             if self.deadline.is_none() || stamp > self.previous_stamp {
-                // A whole-second report may still be a rounded or truncated echo of an earlier seek.
-                if !fits_superseded(position) {
+                // The pre-seek position and echoes of superseded seeks can be displayed
+                // while we continue waiting for evidence of the latest seek.
+                if Some(position) != self.initial_position && !fits_superseded(position) {
                     return SeekUpdate::Readback;
                 }
-                // Publish the intermediate position without retiring the latest request.
-                self.previous_position = Some(position);
+                self.last_published_position = Some(position);
                 self.previous_stamp = self.previous_stamp.max(stamp);
                 update = SeekUpdate::Intermediate;
             }
@@ -63,7 +65,7 @@ impl SeekReadback {
         if self.deadline.is_some_and(|deadline| now >= deadline) {
             self.deadline = None;
             // The watcher publishes this position when it releases the preview.
-            self.previous_position = position;
+            self.last_published_position = position;
             SeekUpdate::TimedOut
         } else {
             update
@@ -253,6 +255,22 @@ mod tests {
         assert_eq!(pending.observe(Some(100), Some(rounded), timeout), SeekUpdate::TimedOut);
         assert_eq!(pending.observe(Some(101), Some(initial), timeout), SeekUpdate::Intermediate);
         assert_eq!(pending.observe(Some(101), Some(initial), timeout), SeekUpdate::Waiting);
+    }
+
+    #[test]
+    fn a_late_initial_position_does_not_retire_a_fractional_seek() {
+        let now = Instant::now();
+        let timeout = now + Duration::from_secs(2);
+        let initial = 110_000_000;
+        let target = 118_000_000;
+        let first = SeekReadback::new(7, Some(1), Some(100), Some(initial), 128_000_000, now);
+        let mut pending = SeekReadback::new(7, Some(2), Some(100), Some(initial), target, now)
+            .after(Some(first));
+
+        assert_eq!(pending.observe(Some(100), Some(130_000_000), timeout), SeekUpdate::TimedOut);
+        assert_eq!(pending.observe(Some(101), Some(initial), timeout), SeekUpdate::Intermediate);
+        assert_eq!(pending.observe(Some(101), Some(initial), timeout), SeekUpdate::Waiting);
+        assert_eq!(pending.observe(Some(102), Some(target), timeout), SeekUpdate::Readback);
     }
 
     #[test]
