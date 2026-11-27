@@ -18,12 +18,17 @@ impl TimelineSpan {
     }
 
     pub fn matches_track(self, other: Self) -> bool {
-        if let Some(((start, end), (next_start, next_end))) = self.bounds.zip(other.bounds) {
-            if next_start < start || next_start >= end { return false; }
-            // A live window can advance its start while keeping or advancing its end.
-            if next_start > start && next_end >= end { return true; }
-        }
+        let Some(((start, end), (next_start, next_end))) = self.bounds.zip(other.bounds) else { return true; };
+        if next_start < start || next_start >= end { return false; }
+        // A live window can advance its start while keeping or advancing its end.
+        if next_start > start && next_end >= end { return true; }
         self.duration_ms == 0 || other.duration_ms == 0 || self.duration_ms.abs_diff(other.duration_ms) <= 3_000
+    }
+
+    pub fn observe_track(&mut self, sample: Self) -> bool {
+        if !self.matches_track(sample) { return false; }
+        if sample.bounds.is_some() { *self = sample; }
+        true
     }
 }
 
@@ -286,6 +291,29 @@ mod tests {
             let track_id = if previous.matches_track(current) { 1 } else { 2 };
             scrubber.update(Some(Timeline { track_id, range, ..initial }), None);
             assert_eq!(scrubber.release(25_000, now), None, "replacement starts at {start} ms");
+        }
+    }
+
+    #[test]
+    fn missing_bounds_do_not_erase_the_last_known_track_window() {
+        let ticks = |seconds: i64| seconds * 1000 * TICKS_PER_MS;
+        let span = |start, end| TimelineSpan::new(Some(ticks(start)), Some(ticks(end)));
+        let original = span(10, 50);
+        let replacement = span(60, 100);
+        let overlap = span(15, 50);
+
+        for missing in [TimelineSpan::new(None, None), TimelineSpan::new(None, Some(ticks(50))),
+            TimelineSpan::new(Some(ticks(10)), None), span(0, 0)] {
+            let mut selected = original;
+            assert!(selected.observe_track(missing));
+            assert!(!selected.matches_track(replacement));
+            assert!(!selected.observe_track(replacement));
+            assert!(selected.observe_track(overlap));
+            assert!(!selected.matches_track(original));
+
+            let mut selected = missing;
+            assert!(selected.observe_track(original));
+            assert!(!selected.matches_track(replacement));
         }
     }
 

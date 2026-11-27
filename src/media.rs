@@ -37,7 +37,6 @@ pub struct Media {
     pub background: Option<std::sync::Arc<[u8]>>,
     pub pos_ms: u32,
     pub dur_ms: u32,
-    span: TimelineSpan,
     /// When pos_ms was true; while playing, the position now is pos_ms + at.elapsed()
     pub at: Instant,
     /// Changes whenever the track or its cover changes (0 = no cover)
@@ -436,20 +435,22 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     }
                 }
                 Some(Reading { playing, title, artist, source, pos_ms, span, seek_range, position_ticks, timeline_stamp, props }) => {
-                    let same_track = !source_changed && last.as_ref().is_some_and(|l| {
-                        l.title == title && l.artist == artist && l.span.matches_track(span)
-                    });
+                    let same_track = {
+                        let mut selected = SELECTED.lock().unwrap();
+                        let same_track = !source_changed && selected.as_mut().is_some_and(|track| {
+                            track.title == title && track.artist == artist && track.span.observe_track(span)
+                        });
+                        if !same_track {
+                            track_id = track_id.wrapping_add(1).max(1);
+                            *selected = session.as_ref().map(|handlers| SelectedTrack {
+                                session: handlers.source().clone(), id: track_id, title: title.clone(), artist: artist.clone(), span,
+                            });
+                        }
+                        same_track
+                    };
                     if !same_track {
                         retry_art_at = None;
                         art_pending_until = Some(Instant::now() + INITIAL_ART_WAIT);
-                        track_id = track_id.wrapping_add(1).max(1);
-                        *SELECTED.lock().unwrap() = session.as_ref().map(|handlers| SelectedTrack {
-                            session: handlers.source().clone(), id: track_id, title: title.clone(), artist: artist.clone(), span,
-                        });
-                    } else if span.duration_ms != 0 {
-                        if let Some(track) = SELECTED.lock().unwrap().as_mut() {
-                            track.span = span;
-                        }
                     }
                     readback = readback.filter(|seek: &SeekReadback| seek.track_id == track_id);
                     let seek_update = readback.as_mut().map_or(SeekUpdate::Waiting, |seek| {
@@ -496,7 +497,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         (0, None, None, None, None, 0xe0a126)
                     };
                     let m = Media { playing, title, artist, source, seek_range, track_id, seek_readback,
-                        accent, background, pos_ms, dur_ms: span.duration_ms, span,
+                        accent, background, pos_ms, dur_ms: span.duration_ms,
                         at: Instant::now(), art_id, art_key, art_rgba, art_rgb565 };
                     // Report real changes only: state, track, cover, or the position jumping (a seek).
                     // Compared with what was last *reported*, so small seeks add up and get reported too.
