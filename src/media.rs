@@ -2,7 +2,7 @@
 // publishes a media session. Event-driven, with a 1 s resync while playing.
 
 use detent::media_watch::{rescan_delay, SeekReadback, SeekReadbacks, SeekUpdate, Subscriptions, INITIAL_ART_WAIT};
-use detent::popup_seek::{Seek, SeekRange, TimelineSpan};
+use detent::popup_seek::{CommandTimeline, Seek, SeekRange, TimelineSpan};
 use detent::wake::Wake;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -597,9 +597,21 @@ fn dispatch_command(command: MediaCommand) -> Option<SeekReadback> {
         .and_then(|controls| controls.IsPlaybackPositionEnabled()) != Ok(true) {
         return None;
     }
-    let timeline = expected.and_then(|_| s.GetTimelineProperties().ok());
-    let (start, end) = timeline.as_ref().map(timeline_bounds).unwrap_or_default();
-    let span = timeline.as_ref().map(|_| TimelineSpan::new(start, end));
+    let mut snapshot = track.span;
+    let (timeline, (start, end), selected) = loop {
+        let timeline = expected.and_then(|_| s.GetTimelineProperties().ok());
+        let (start, end) = timeline.as_ref().map(timeline_bounds).unwrap_or_default();
+        let span = timeline.as_ref().map(|_| TimelineSpan::new(start, end));
+        let selected = SELECTED.lock().unwrap();
+        let current = selected.as_ref().filter(|current| current.id == track.id)?;
+        if expected.is_none() { break (timeline, (start, end), selected); }
+        match snapshot.check_command(current.span, span, seeking) {
+            CommandTimeline::Matches => break (timeline, (start, end), selected),
+            CommandTimeline::Mismatch => return None,
+            // The watcher changed the baseline during the live read. Read again against the new window.
+            CommandTimeline::Retry => snapshot = current.span,
+        }
+    };
     let seek = if let MediaCommand::Seek { target, request_id, .. } = command {
         let t = timeline.as_ref()?;
         let range = available_seek_range(t, start?, end?)?;
@@ -611,10 +623,6 @@ fn dispatch_command(command: MediaCommand) -> Option<SeekReadback> {
     } else {
         None
     };
-    let selected = SELECTED.lock().unwrap();
-    if !selected.as_ref().is_some_and(|current| current.id == track.id && current.span.matches_command(span, seeking)) {
-        return None;
-    }
     let operation = match command {
         MediaCommand::Key(MediaKey::PlayPause, _) => s.TryTogglePlayPauseAsync(),
         MediaCommand::Key(MediaKey::Next, _) => s.TrySkipNextAsync(),

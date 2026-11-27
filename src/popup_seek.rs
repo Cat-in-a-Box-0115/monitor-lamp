@@ -2,7 +2,10 @@ use std::time::Instant;
 
 const TICKS_PER_MS: i64 = 10_000;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum CommandTimeline { Matches, Mismatch, Retry }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimelineSpan {
     start: Option<i64>,
     end: Option<i64>,
@@ -52,8 +55,13 @@ impl TimelineSpan {
         true
     }
 
-    pub fn matches_command(self, sample: Option<Self>, seeking: bool) -> bool {
+    fn matches_command(self, sample: Option<Self>, seeking: bool) -> bool {
         sample.map_or(!seeking, |sample| self.matches_track(sample))
+    }
+
+    pub fn check_command(self, current: Self, sample: Option<Self>, seeking: bool) -> CommandTimeline {
+        if current != self { return CommandTimeline::Retry; }
+        if self.matches_command(sample, seeking) { CommandTimeline::Matches } else { CommandTimeline::Mismatch }
     }
 }
 
@@ -414,6 +422,21 @@ mod tests {
         assert!(selected.matches_command(Some(overlap), false));
         assert!(selected.matches_command(None, false));
         assert!(!selected.matches_command(None, true));
+    }
+
+    #[test]
+    fn commands_reread_the_timeline_if_the_watcher_advanced_it() {
+        use CommandTimeline::*;
+        let ticks = |seconds: i64| seconds * 1000 * TICKS_PER_MS;
+        let span = |start, end| TimelineSpan::new(Some(ticks(start)), Some(ticks(end)));
+        let before = span(10, 50);
+        let current = span(11, 51);
+
+        for seeking in [false, true] {
+            assert_eq!(before.check_command(current, Some(before), seeking), Retry);
+            assert_eq!(current.check_command(current, Some(span(12, 52)), seeking), Matches);
+            assert_eq!(current.check_command(current, Some(span(0, 8)), seeking), Mismatch);
+        }
     }
 
     #[test]
