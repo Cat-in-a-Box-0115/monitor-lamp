@@ -320,6 +320,9 @@ impl Destination {
         };
         // Keep the write and delete rights from the private stage through publication.
         let result = (|| {
+            if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0 {
+                return Err(io::Error::other("Staged plain settings inherited EFS encryption"));
+            }
             set_dacl(&file, dacl)?;
             verify_security(&file, dacl, Some(legacy))?;
             file.write_all(bytes)?;
@@ -525,7 +528,17 @@ mod tests {
     use crate::settings::{next_stage_path, save_to, tests::tmp, Settings};
     use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
     use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
-    use windows_sys::Win32::Storage::FileSystem::DecryptFileW;
+    use windows_sys::Win32::Storage::FileSystem::{DecryptFileW, EncryptFileW};
+
+    fn plain_tmp(name: &str) -> PathBuf {
+        let dir = tmp(name);
+        // Clear inherited encryption on the empty fixture directory before creating files.
+        if fs::metadata(&dir).unwrap().file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0 {
+            let path = wide_path(&dir).unwrap();
+            check(unsafe { DecryptFileW(path.as_ptr(), 0) }).unwrap();
+        }
+        dir
+    }
 
     fn dacl(path: &Path) -> Vec<u16> {
         let (descriptor, _) = Descriptor::read(path).unwrap();
@@ -588,13 +601,34 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an EFS-enabled NTFS temp directory"]
+    fn migration_rejects_an_encrypted_stage_for_a_plain_source() {
+        let dir = plain_tmp("windows-migration-inherited-efs");
+        let legacy = dir.join("legacy.json");
+        let target_dir = dir.join("Detent");
+        fs::create_dir(&target_dir).unwrap();
+        let wide = wide_path(&target_dir).unwrap();
+        check(unsafe { EncryptFileW(wide.as_ptr()) }).unwrap();
+        assert_ne!(fs::metadata(&target_dir).unwrap().file_attributes() & FILE_ATTRIBUTE_ENCRYPTED, 0);
+
+        let protection = Destination::inspect(&legacy, &dir).unwrap();
+        let descriptor = Descriptor::from_sddl(windows_sys::w!("D:P(A;;FA;;;OW)(A;;FR;;;BU)")).unwrap();
+        let mut file = protection.stage_file(&legacy, descriptor.0, 0).unwrap();
+        assert_eq!(file.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_ENCRYPTED, 0);
+        file.write_all(b"{}").unwrap();
+        drop(file);
+
+        let target = target_dir.join("settings.json");
+        let error = crate::settings::migrate_from(&legacy, &target).unwrap_err();
+        assert!(error.to_string().contains("inherited EFS encryption"), "{error}");
+        assert_eq!(fs::read_dir(&target_dir).unwrap().count(), 0);
+        assert_eq!(fs::read(&legacy).unwrap(), b"{}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn migration_rejects_an_unencrypted_legacy_file_with_a_null_dacl() {
-        let dir = tmp("windows-migration-null-dacl");
-        // Clear inherited encryption on this empty fixture directory before creating files.
-        if fs::metadata(&dir).unwrap().file_attributes() & FILE_ATTRIBUTE_ENCRYPTED != 0 {
-            let path = wide_path(&dir).unwrap();
-            check(unsafe { DecryptFileW(path.as_ptr(), 0) }).unwrap();
-        }
+        let dir = plain_tmp("windows-migration-null-dacl");
         let legacy = dir.join("legacy.json");
         let target_dir = dir.join("Detent");
         let target = target_dir.join("settings.json");
