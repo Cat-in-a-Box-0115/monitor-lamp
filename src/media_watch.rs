@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 const ACTIVE_RESCAN: Duration = Duration::from_secs(1);
 const IDLE_RESCAN: Duration = Duration::from_secs(5);
+const SEEK_TIMEOUT: Duration = Duration::from_secs(2);
 const TICKS_PER_SECOND: i64 = 10_000_000;
 pub const INITIAL_ART_WAIT: Duration = Duration::from_secs(5);
 
@@ -13,6 +14,7 @@ pub struct SeekReadback {
     last_published_position: Option<i64>,
     target: i64,
     superseded: Vec<SupersededSeek>,
+    accepted_at: Instant,
     deadline: Option<Instant>,
 }
 
@@ -24,11 +26,58 @@ struct SupersededSeek {
 #[derive(Debug, PartialEq, Eq)]
 pub enum SeekUpdate { Waiting, Intermediate, TimedOut, Readback }
 
+#[derive(Default)]
+pub struct SeekReadbacks {
+    latest: Option<SeekReadback>,
+    confirmed_at: Option<Instant>,
+}
+
+impl SeekReadbacks {
+    pub fn accept(&mut self, seek: SeekReadback) {
+        // The watcher may confirm one seek while the command thread is accepting the next.
+        if self.confirmed_at.take().is_some_and(|at| seek.accepted_at.saturating_duration_since(at) > SEEK_TIMEOUT) {
+            self.latest = None;
+        }
+        self.latest = Some(seek.after(self.latest.take()));
+    }
+
+    pub fn reset(&mut self) { *self = Self::default(); }
+
+    pub fn awaiting_preview(&self) -> bool {
+        self.latest.as_ref().is_some_and(SeekReadback::awaiting_preview)
+    }
+
+    pub fn observe(&mut self, track_id: u32, stamp: Option<i64>, position: Option<i64>, now: Instant) -> (SeekUpdate, Option<u64>) {
+        if self.latest.as_ref().is_some_and(|seek| seek.track_id != track_id) { self.reset(); }
+        if self.confirmed_at.is_some() { return (SeekUpdate::Waiting, None); }
+        let Some(seek) = self.latest.as_mut() else { return (SeekUpdate::Waiting, None); };
+        let update = seek.observe(stamp, position, now);
+        let request_id = match update {
+            SeekUpdate::Readback => {
+                self.confirmed_at = Some(now);
+                seek.deadline = None;
+                seek.request_id.take()
+            }
+            SeekUpdate::TimedOut => seek.request_id.take(),
+            SeekUpdate::Waiting | SeekUpdate::Intermediate => None,
+        };
+        (update, request_id)
+    }
+}
+
+// Some players truncate or round fractional positions to whole seconds.
+fn readback_distance(position: i64, reference: i64) -> u64 {
+    if position % TICKS_PER_SECOND != 0 { return position.abs_diff(reference); }
+    let second = position / TICKS_PER_SECOND;
+    let truncated = reference.div_euclid(TICKS_PER_SECOND);
+    let rounded = truncated + i64::from(reference.rem_euclid(TICKS_PER_SECOND) >= TICKS_PER_SECOND / 2);
+    second.abs_diff(truncated).min(second.abs_diff(rounded))
+}
+
 impl SeekReadback {
     pub fn new(track_id: u32, request_id: Option<u64>, previous_stamp: Option<i64>, initial_position: Option<i64>, target: i64, now: Instant) -> Self {
         Self { track_id, request_id, previous_stamp, initial_position, last_published_position: initial_position,
-            target, superseded: Vec::new(),
-            deadline: Some(now + Duration::from_secs(2)) }
+            target, superseded: Vec::new(), accepted_at: now, deadline: Some(now + SEEK_TIMEOUT) }
     }
 
     pub fn awaiting_preview(&self) -> bool {
@@ -37,20 +86,9 @@ impl SeekReadback {
 
     pub fn observe(&mut self, stamp: Option<i64>, position: Option<i64>, now: Instant) -> SeekUpdate {
         let fits_superseded = |position: i64| {
-            let whole_second = position % TICKS_PER_SECOND == 0;
-            let distance = |target: i64| {
-                if whole_second {
-                    let second = position / TICKS_PER_SECOND;
-                    let truncated = target.div_euclid(TICKS_PER_SECOND);
-                    let rounded = truncated + i64::from(target.rem_euclid(TICKS_PER_SECOND) >= TICKS_PER_SECOND / 2);
-                    second.abs_diff(truncated).min(second.abs_diff(rounded))
-                } else {
-                    position.abs_diff(target)
-                }
-            };
             self.superseded.iter().any(|old| {
-                old.target != self.target
-                    && (distance(old.target) == 0 || distance(old.target) < distance(self.target))
+                let distance = readback_distance(position, old.target);
+                old.target != self.target && (distance == 0 || distance < readback_distance(position, self.target))
             })
         };
         if position == Some(self.target) && !fits_superseded(self.target) { return SeekUpdate::Readback; }
@@ -60,8 +98,9 @@ impl SeekReadback {
             if self.deadline.is_none() || stamp > self.previous_stamp {
                 // The pre-seek position and echoes of superseded seeks can be displayed
                 // while we continue waiting for evidence of the latest seek.
-                let starting_position = Some(position) == self.initial_position
-                    || self.superseded.iter().any(|old| old.initial_position == Some(position));
+                let matches_start = |start: Option<i64>| start.is_some_and(|start| readback_distance(position, start) == 0);
+                let starting_position = matches_start(self.initial_position)
+                    || self.superseded.iter().any(|old| matches_start(old.initial_position));
                 if !starting_position && !fits_superseded(position) {
                     return SeekUpdate::Readback;
                 }
@@ -296,6 +335,53 @@ mod tests {
         assert_eq!(pending.observe(Some(101), Some(ms(13_000)), timeout), SeekUpdate::TimedOut);
         assert_eq!(pending.observe(Some(102), Some(ms(11_000)), timeout), SeekUpdate::Intermediate);
         assert_eq!(pending.observe(Some(102), Some(ms(11_000)), timeout), SeekUpdate::Waiting);
+        assert_eq!(pending.observe(Some(103), Some(ms(11_800)), timeout), SeekUpdate::Readback);
+    }
+
+    #[test]
+    fn confirmed_seeks_preserve_recent_starting_positions_for_the_next_seek() {
+        let now = Instant::now();
+        let second_accepted = now + Duration::from_millis(100);
+        let timeout = second_accepted + Duration::from_secs(2);
+        let ms = |ms: i64| ms * 10_000;
+        let mut readbacks = SeekReadbacks::default();
+        readbacks.accept(SeekReadback::new(7, Some(1), Some(100), Some(ms(11_000)), ms(12_800), now));
+        assert_eq!(readbacks.observe(7, Some(101), Some(ms(13_000)), second_accepted), (SeekUpdate::Readback, Some(1)));
+        assert!(!readbacks.awaiting_preview());
+        assert_eq!(readbacks.observe(7, Some(101), Some(ms(13_000)), second_accepted), (SeekUpdate::Waiting, None));
+
+        readbacks.accept(SeekReadback::new(7, Some(2), Some(101), Some(ms(13_000)), ms(11_800), second_accepted));
+        assert_eq!(readbacks.observe(7, Some(101), Some(ms(13_000)), timeout), (SeekUpdate::TimedOut, Some(2)));
+        assert_eq!(readbacks.observe(7, Some(102), Some(ms(11_000)), timeout), (SeekUpdate::Intermediate, None));
+        assert_eq!(readbacks.observe(7, Some(103), Some(ms(11_800)), timeout), (SeekUpdate::Readback, None));
+    }
+
+    #[test]
+    fn confirmed_seek_history_expires_and_stays_with_its_track() {
+        let now = Instant::now();
+        let ms = |ms: i64| ms * 10_000;
+        for (track_id, delay) in [(7, SEEK_TIMEOUT + Duration::from_millis(1)), (8, Duration::ZERO)] {
+            let mut readbacks = SeekReadbacks::default();
+            readbacks.accept(SeekReadback::new(7, Some(1), Some(100), Some(ms(11_000)), ms(12_800), now));
+            assert_eq!(readbacks.observe(7, Some(101), Some(ms(13_000)), now), (SeekUpdate::Readback, Some(1)));
+
+            let next = now + delay;
+            readbacks.accept(SeekReadback::new(track_id, None, Some(101), Some(ms(13_000)), ms(11_800), next));
+            assert_eq!(readbacks.observe(track_id, Some(102), Some(ms(11_000)), next), (SeekUpdate::Readback, None));
+        }
+    }
+
+    #[test]
+    fn a_rounded_starting_echo_does_not_confirm_a_merged_seek() {
+        let now = Instant::now();
+        let timeout = now + Duration::from_secs(2);
+        let ms = |ms: i64| ms * 10_000;
+        let first = SeekReadback::new(7, Some(1), Some(100), Some(ms(11_200)), ms(12_800), now);
+        let mut pending = SeekReadback::new(7, Some(2), Some(101), Some(ms(13_000)), ms(11_800), now)
+            .after(Some(first));
+
+        assert_eq!(pending.observe(Some(101), Some(ms(13_000)), timeout), SeekUpdate::TimedOut);
+        assert_eq!(pending.observe(Some(102), Some(ms(11_000)), timeout), SeekUpdate::Intermediate);
         assert_eq!(pending.observe(Some(103), Some(ms(11_800)), timeout), SeekUpdate::Readback);
     }
 

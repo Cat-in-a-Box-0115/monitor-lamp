@@ -1,7 +1,7 @@
 // Now playing from Windows' media controls (SMTC): Melodia, browsers (YouTube), Spotify and anything else that
 // publishes a media session. Event-driven, with a 1 s resync while playing.
 
-use detent::media_watch::{rescan_delay, SeekReadback, SeekUpdate, Subscriptions, INITIAL_ART_WAIT};
+use detent::media_watch::{rescan_delay, SeekReadback, SeekReadbacks, SeekUpdate, Subscriptions, INITIAL_ART_WAIT};
 use detent::popup_seek::{Seek, SeekRange, TimelineSpan};
 use detent::wake::Wake;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -394,10 +394,10 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
         let mut art_pending_until = None;
         let mut thumbnail = ThumbnailCache::default();
         let mut opaque_sources = std::collections::HashMap::new();
-        let mut readback = None;
+        let mut readback = SeekReadbacks::default();
         loop {
             if let Some(accepted) = events.seek_readback.lock().unwrap().take() {
-                readback = Some(accepted.after(readback));
+                readback.accept(accepted);
             }
             let properties_changed = events.properties_changed.swap(false, Ordering::AcqRel);
             let prefs = crate::settings();
@@ -426,7 +426,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
 
             match basic {
                 None => {
-                    readback = None;
+                    readback.reset();
                     retry_art_at = None;
                     art_pending_until = None;
                     if !sent_none {
@@ -455,15 +455,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         retry_art_at = None;
                         art_pending_until = Some(Instant::now() + INITIAL_ART_WAIT);
                     }
-                    readback = readback.filter(|seek: &SeekReadback| seek.track_id == track_id);
-                    let seek_update = readback.as_mut().map_or(SeekUpdate::Waiting, |seek| {
-                        seek.observe(timeline_stamp, position_ticks, Instant::now())
-                    });
-                    let seek_readback = match seek_update {
-                        SeekUpdate::Readback => readback.take().and_then(|seek| seek.request_id),
-                        SeekUpdate::TimedOut => readback.as_mut().and_then(|seek| seek.request_id.take()),
-                        SeekUpdate::Waiting | SeekUpdate::Intermediate => None,
-                    };
+                    let (seek_update, seek_readback) = readback.observe(track_id, timeline_stamp, position_ticks, Instant::now());
                     // A player can replace a placeholder thumbnail without changing tracks.
                     let cached_art = last.as_ref().filter(|l| same_track && l.art_id != 0);
                     if properties_changed && cached_art.is_none() {
@@ -528,7 +520,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
 
             let playing = last.as_ref().is_some_and(|m| m.playing);
             let mut delay = rescan_delay(Instant::now(), playing, art_pending_until, retry_art_at);
-            if readback.as_ref().is_some_and(|seek| seek.awaiting_preview()) { delay = delay.min(Duration::from_millis(100)); }
+            if readback.awaiting_preview() { delay = delay.min(Duration::from_millis(100)); }
             events.wake.wait(delay);
         }
     });
