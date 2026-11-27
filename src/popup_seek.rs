@@ -3,7 +3,32 @@ use std::time::Instant;
 const TICKS_PER_MS: i64 = 10_000;
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum CommandTimeline { Matches, Mismatch, Retry }
+pub enum CommandTimeline { Matches, Mismatch, Retry(TimelineSpan) }
+
+#[derive(Clone)]
+pub struct SelectedTrack<S> {
+    pub session: S,
+    pub id: u32,
+    pub title: String,
+    pub artist: String,
+    pub span: TimelineSpan,
+}
+
+impl<S> SelectedTrack<S> {
+    pub fn check_command(
+        selected: &mut Option<Self>, id: u32, snapshot: Option<TimelineSpan>, sample: Option<TimelineSpan>, seeking: bool,
+    ) -> CommandTimeline {
+        let Some(current) = selected.as_ref().filter(|track| track.id == id) else { return CommandTimeline::Mismatch; };
+        let Some(snapshot) = snapshot else { return CommandTimeline::Matches; };
+        if current.span != snapshot { return CommandTimeline::Retry(current.span); }
+        if sample.is_some_and(|span| !snapshot.matches_track(span)) {
+            // Retire this ID before another queued command can see an unavailable timeline.
+            *selected = None;
+            return CommandTimeline::Mismatch;
+        }
+        if seeking && sample.is_none() { CommandTimeline::Mismatch } else { CommandTimeline::Matches }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimelineSpan {
@@ -53,15 +78,6 @@ impl TimelineSpan {
             self.end = sample.end.or(self.end);
         }
         true
-    }
-
-    fn matches_command(self, sample: Option<Self>, seeking: bool) -> bool {
-        sample.map_or(!seeking, |sample| self.matches_track(sample))
-    }
-
-    pub fn check_command(self, current: Self, sample: Option<Self>, seeking: bool) -> CommandTimeline {
-        if current != self { return CommandTimeline::Retry; }
-        if self.matches_command(sample, seeking) { CommandTimeline::Matches } else { CommandTimeline::Mismatch }
     }
 }
 
@@ -413,15 +429,17 @@ mod tests {
 
     #[test]
     fn track_bound_keys_reject_a_disjoint_live_timeline() {
+        use CommandTimeline::*;
         let ticks = |seconds: i64| seconds * 1000 * TICKS_PER_MS;
-        let selected = TimelineSpan::new(Some(ticks(10)), Some(ticks(50)));
+        let span = TimelineSpan::new(Some(ticks(10)), Some(ticks(50)));
         let replacement = TimelineSpan::new(None, Some(ticks(8)));
         let overlap = TimelineSpan::new(None, Some(ticks(40)));
+        let mut selected = Some(selected_track(span));
 
-        assert!(!selected.matches_command(Some(replacement), false));
-        assert!(selected.matches_command(Some(overlap), false));
-        assert!(selected.matches_command(None, false));
-        assert!(!selected.matches_command(None, true));
+        assert_eq!(SelectedTrack::check_command(&mut selected, 1, Some(span), Some(overlap), false), Matches);
+        assert_eq!(SelectedTrack::check_command(&mut selected, 1, Some(span), None, false), Matches);
+        assert_eq!(SelectedTrack::check_command(&mut selected, 1, Some(span), None, true), Mismatch);
+        assert_eq!(SelectedTrack::check_command(&mut selected, 1, Some(span), Some(replacement), false), Mismatch);
     }
 
     #[test]
@@ -433,10 +451,34 @@ mod tests {
         let current = span(11, 51);
 
         for seeking in [false, true] {
-            assert_eq!(before.check_command(current, Some(before), seeking), Retry);
-            assert_eq!(current.check_command(current, Some(span(12, 52)), seeking), Matches);
-            assert_eq!(current.check_command(current, Some(span(0, 8)), seeking), Mismatch);
+            let mut selected = Some(selected_track(current));
+            assert_eq!(SelectedTrack::check_command(&mut selected, 1, Some(before), Some(before), seeking), Retry(current));
+            assert_eq!(SelectedTrack::check_command(&mut selected, 1, Some(current), Some(span(12, 52)), seeking), Matches);
+            assert_eq!(SelectedTrack::check_command(&mut selected, 1, Some(current), Some(span(0, 8)), seeking), Mismatch);
         }
+    }
+
+    #[test]
+    fn a_replaced_selection_blocks_the_next_queued_key_even_without_a_timeline() {
+        use CommandTimeline::*;
+        let ticks = |seconds: i64| seconds * 1000 * TICKS_PER_MS;
+        let snapshot = TimelineSpan::new(Some(ticks(10)), Some(ticks(50)));
+        let replacement = TimelineSpan::new(None, Some(ticks(8)));
+        let track = selected_track(snapshot);
+        let mut selected = Some(track.clone());
+
+        assert_eq!(SelectedTrack::check_command(&mut selected, 1, Some(snapshot), Some(replacement), false), Mismatch);
+        assert_eq!(SelectedTrack::check_command(&mut selected, 1, Some(snapshot), None, false), Mismatch);
+        assert!(selected.is_none());
+
+        selected = Some(SelectedTrack { id: 2, span: replacement, ..track });
+        assert_eq!(SelectedTrack::check_command(&mut selected, 1, Some(snapshot), Some(replacement), false), Mismatch);
+        assert_eq!(SelectedTrack::check_command(&mut selected, 2, Some(replacement), None, true), Mismatch);
+        assert_eq!(SelectedTrack::check_command(&mut selected, 2, Some(replacement), None, false), Matches);
+    }
+
+    fn selected_track(span: TimelineSpan) -> SelectedTrack<()> {
+        SelectedTrack { session: (), id: 1, title: "Song".into(), artist: "Artist".into(), span }
     }
 
     #[test]

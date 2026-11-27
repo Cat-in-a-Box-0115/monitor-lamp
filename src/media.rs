@@ -2,7 +2,7 @@
 // publishes a media session. Event-driven, with a 1 s resync while playing.
 
 use detent::media_watch::{rescan_delay, SeekReadback, SeekReadbacks, SeekUpdate, Subscriptions, INITIAL_ART_WAIT};
-use detent::popup_seek::{CommandTimeline, Seek, SeekRange, TimelineSpan};
+use detent::popup_seek::{CommandTimeline, Seek, SeekRange, SelectedTrack, TimelineSpan};
 use detent::wake::Wake;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,16 +65,7 @@ pub enum MediaKey {
     Prev,
 }
 
-#[derive(Clone)]
-struct SelectedTrack {
-    session: Session,
-    id: u32,
-    title: String,
-    artist: String,
-    span: TimelineSpan,
-}
-
-static SELECTED: Mutex<Option<SelectedTrack>> = Mutex::new(None);
+static SELECTED: Mutex<Option<SelectedTrack<Session>>> = Mutex::new(None);
 
 #[derive(Clone, Copy)]
 enum MediaCommand {
@@ -597,19 +588,17 @@ fn dispatch_command(command: MediaCommand) -> Option<SeekReadback> {
         .and_then(|controls| controls.IsPlaybackPositionEnabled()) != Ok(true) {
         return None;
     }
-    let mut snapshot = track.span;
+    let mut snapshot = expected.map(|_| track.span);
     let (timeline, (start, end), selected) = loop {
         let timeline = expected.and_then(|_| s.GetTimelineProperties().ok());
         let (start, end) = timeline.as_ref().map(timeline_bounds).unwrap_or_default();
         let span = timeline.as_ref().map(|_| TimelineSpan::new(start, end));
-        let selected = SELECTED.lock().unwrap();
-        let current = selected.as_ref().filter(|current| current.id == track.id)?;
-        if expected.is_none() { break (timeline, (start, end), selected); }
-        match snapshot.check_command(current.span, span, seeking) {
+        let mut selected = SELECTED.lock().unwrap();
+        match SelectedTrack::check_command(&mut selected, track.id, snapshot, span, seeking) {
             CommandTimeline::Matches => break (timeline, (start, end), selected),
             CommandTimeline::Mismatch => return None,
             // The watcher changed the baseline during the live read. Read again against the new window.
-            CommandTimeline::Retry => snapshot = current.span,
+            CommandTimeline::Retry(current) => snapshot = Some(current),
         }
     };
     let seek = if let MediaCommand::Seek { target, request_id, .. } = command {
