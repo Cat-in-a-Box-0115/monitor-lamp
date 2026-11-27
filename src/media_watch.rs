@@ -12,8 +12,13 @@ pub struct SeekReadback {
     initial_position: Option<i64>,
     last_published_position: Option<i64>,
     target: i64,
-    superseded: Vec<i64>,
+    superseded: Vec<SupersededSeek>,
     deadline: Option<Instant>,
+}
+
+struct SupersededSeek {
+    target: i64,
+    initial_position: Option<i64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -43,8 +48,9 @@ impl SeekReadback {
                     position.abs_diff(target)
                 }
             };
-            self.superseded.iter().any(|&old| {
-                old != self.target && (distance(old) == 0 || distance(old) < distance(self.target))
+            self.superseded.iter().any(|old| {
+                old.target != self.target
+                    && (distance(old.target) == 0 || distance(old.target) < distance(self.target))
             })
         };
         if position == Some(self.target) && !fits_superseded(self.target) { return SeekUpdate::Readback; }
@@ -54,7 +60,9 @@ impl SeekReadback {
             if self.deadline.is_none() || stamp > self.previous_stamp {
                 // The pre-seek position and echoes of superseded seeks can be displayed
                 // while we continue waiting for evidence of the latest seek.
-                if Some(position) != self.initial_position && !fits_superseded(position) {
+                let starting_position = Some(position) == self.initial_position
+                    || self.superseded.iter().any(|old| old.initial_position == Some(position));
+                if !starting_position && !fits_superseded(position) {
                     return SeekUpdate::Readback;
                 }
                 self.last_published_position = Some(position);
@@ -76,7 +84,10 @@ impl SeekReadback {
     pub fn after(mut self, previous: Option<Self>) -> Self {
         if let Some(mut previous) = previous.filter(|p| p.track_id == self.track_id) {
             self.request_id = self.request_id.or(previous.request_id);
-            previous.superseded.push(previous.target);
+            previous.superseded.push(SupersededSeek {
+                target: previous.target,
+                initial_position: previous.initial_position,
+            });
             previous.superseded.append(&mut self.superseded);
             // Bound the history to the size of a burst in the media command queue.
             let excess = previous.superseded.len().saturating_sub(16);
@@ -271,6 +282,21 @@ mod tests {
         assert_eq!(pending.observe(Some(101), Some(initial), timeout), SeekUpdate::Intermediate);
         assert_eq!(pending.observe(Some(101), Some(initial), timeout), SeekUpdate::Waiting);
         assert_eq!(pending.observe(Some(102), Some(target), timeout), SeekUpdate::Readback);
+    }
+
+    #[test]
+    fn merged_seeks_keep_starting_positions_from_earlier_requests() {
+        let now = Instant::now();
+        let timeout = now + Duration::from_secs(2);
+        let ms = |ms: i64| ms * 10_000;
+        let first = SeekReadback::new(7, Some(1), Some(100), Some(ms(11_000)), ms(12_800), now);
+        let mut pending = SeekReadback::new(7, Some(2), Some(101), Some(ms(13_000)), ms(11_800), now)
+            .after(Some(first));
+
+        assert_eq!(pending.observe(Some(101), Some(ms(13_000)), timeout), SeekUpdate::TimedOut);
+        assert_eq!(pending.observe(Some(102), Some(ms(11_000)), timeout), SeekUpdate::Intermediate);
+        assert_eq!(pending.observe(Some(102), Some(ms(11_000)), timeout), SeekUpdate::Waiting);
+        assert_eq!(pending.observe(Some(103), Some(ms(11_800)), timeout), SeekUpdate::Readback);
     }
 
     #[test]
