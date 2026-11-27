@@ -585,9 +585,10 @@ mod tests {
         assert!(!source_dacl.is_null());
         let bytes = fs::read(&legacy).unwrap();
 
-        let dir = tmp("windows-migration-owner");
+        let dir = plain_tmp("windows-migration-owner");
         let probe = dir.join("probe");
         drop(File::create(&probe).unwrap());
+        assert_eq!(fs::metadata(&probe).unwrap().file_attributes() & FILE_ATTRIBUTE_ENCRYPTED, 0);
         let (probe_security, _) = Descriptor::from_file(&File::open(&probe).unwrap()).unwrap();
         assert_eq!(unsafe { EqualSid(probe_security.owner().unwrap(), source_security.owner().unwrap()) }, 0);
         fs::remove_file(probe).unwrap();
