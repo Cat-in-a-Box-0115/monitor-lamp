@@ -32,7 +32,7 @@ impl TimelineSpan {
             return false;
         }
         let (Some((start, end)), Some((other_start, other_end))) = (self.complete, other.complete) else {
-            return true;
+            return !self.start.zip(other.start).is_some_and(|(start, other_start)| other_start < start);
         };
         if other_start < start { return false; }
         // A live window can advance its start while keeping or advancing its end.
@@ -45,7 +45,7 @@ impl TimelineSpan {
         if sample.complete.is_some() {
             *self = sample;
         } else {
-            // Compare overlap using the latest bounds and duration using the last complete sample.
+            // Keep the latest bounds and retain the last complete sample for full-window comparisons.
             self.start = sample.start.or(self.start);
             self.end = sample.end.or(self.end);
         }
@@ -367,6 +367,20 @@ mod tests {
         assert!(selected.observe_track(TimelineSpan::new(None, Some(ticks(40)))));
         assert!(selected.observe_track(TimelineSpan::new(Some(ticks(15)), None)));
         assert!(selected.observe_track(TimelineSpan::new(Some(ticks(12)), Some(ticks(50)))));
+    }
+
+    #[test]
+    fn a_partial_origin_reset_cannot_hide_an_incompatible_end() {
+        let ticks = |seconds: i64| seconds * 1000 * TICKS_PER_MS;
+        let mut selected = TimelineSpan::new(Some(ticks(10)), Some(ticks(50)));
+        let reset = TimelineSpan::new(Some(0), None);
+        let short = TimelineSpan::new(None, Some(ticks(8)));
+
+        assert!(!selected.observe_track(reset));
+        assert!(!selected.observe_track(short));
+
+        assert!(selected.observe_track(TimelineSpan::new(Some(ticks(20)), None)));
+        assert!(!selected.observe_track(TimelineSpan::new(Some(ticks(15)), None)));
     }
 
     #[test]
