@@ -317,8 +317,8 @@ impl SeekPreview {
         let at_target = position.is_some_and(|p| self.matches_target(p));
         let settling = !matches!(self.progress, SeekProgress::Steady);
         let fresh = stamp > self.stamp;
-        let backward = position.zip(self.last_position).is_some_and(|(new, old)| new < old);
-        let publish = release || (playing && (at_target || moved && (settling || fresh && backward)));
+        let near_target = position.is_some_and(|p| p.abs_diff(self.target) < TICKS_PER_SECOND as u64);
+        let publish = release || (playing && (at_target || moved && (settling || fresh && near_target)));
         if self.released && (!playing || at_target) { return (None, publish, request); }
         if let Some(position) = position.filter(|_| self.released && moved) {
             self.follow(position, rate, now);
@@ -898,32 +898,39 @@ mod tests {
     }
 
     #[test]
-    fn playing_seek_publishes_a_fresh_backward_correction_after_steady_progress() {
+    fn playing_seek_publishes_fresh_rounded_corrections_in_either_direction() {
         let now = Instant::now();
-        let mut readback = Some(SeekPreview::new(None, Some(1), ticks(11_800), Some(100), Some(ticks(10_000)), now));
-        for seconds in 0..=2 {
-            let (remaining, _, _) = readback.unwrap().observe(
-                true, None, Some(101 + i64::from(seconds)), Some(ticks(11_000 + seconds * 1_000)),
-                now + Duration::from_secs(seconds.into()),
+        for (target, rounded) in [(11_800, 12_000), (13_800, 14_000)] {
+            let mut readback = Some(SeekPreview::new(None, Some(1), ticks(target), Some(100), Some(ticks(10_000)), now));
+            for seconds in 0..=2 {
+                let (remaining, publish, request) = readback.unwrap().observe(
+                    true, None, Some(101 + i64::from(seconds)), Some(ticks(11_000 + seconds * 1_000)),
+                    now + Duration::from_secs(seconds.into()),
+                );
+                assert!(publish);
+                assert_eq!(request, (seconds == 0).then_some(1));
+                readback = remaining;
+            }
+            let (remaining, publish, _) = readback.unwrap().observe(
+                true, None, Some(103), Some(ticks(rounded)), now + Duration::from_millis(2_050),
             );
-            readback = remaining;
+            assert!(!publish);
+            let (remaining, publish, request) = remaining.unwrap().observe(
+                true, None, Some(104), Some(ticks(rounded)), now + Duration::from_millis(2_100),
+            );
+            assert!(!position_changed(true, 13_100, rounded));
+            assert!(publish);
+            assert_eq!(request, None);
+            let (remaining, publish, _) = remaining.unwrap().observe(
+                true, None, Some(105), Some(ticks(rounded)), now + Duration::from_millis(2_150),
+            );
+            assert!(!publish);
+            let (finished, publish, request) = remaining.unwrap().observe(
+                true, None, Some(106), Some(ticks(target)), now + Duration::from_millis(2_200),
+            );
+            assert!(publish);
+            assert!(finished.is_none());
+            assert_eq!(request, None);
         }
-        let (remaining, publish, _) = readback.unwrap().observe(
-            true, None, Some(103), Some(ticks(12_000)), now + Duration::from_millis(2_050),
-        );
-        assert!(!publish);
-        let (remaining, publish, request) = remaining.unwrap().observe(
-            true, None, Some(104), Some(ticks(12_000)), now + Duration::from_millis(2_100),
-        );
-        assert!(!position_changed(true, 13_100, 12_000));
-        assert!(publish);
-        assert_eq!(request, None);
-        let (finished, publish, request) = remaining.unwrap().observe(
-            true, None, Some(105), Some(ticks(11_800)), now + Duration::from_millis(2_200),
-        );
-        assert!(!position_changed(true, 13_100, 11_800));
-        assert!(publish);
-        assert!(finished.is_none());
-        assert_eq!(request, None);
     }
 }
