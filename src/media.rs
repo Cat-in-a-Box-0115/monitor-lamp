@@ -2,7 +2,7 @@
 // publishes a media session. Event-driven, with a 1 s resync while playing.
 
 use detent::media_watch::{
-    position_changed, read_current_timeline, rescan_delay, scan_candidates, PendingCommands,
+    position_changed, read_current_timeline, reported_playback_rate, rescan_delay, scan_candidates, PendingCommands,
     QueuedCommand, SeekPreview, Subscriptions, TimelineReading, TimelineSpan, TrackSelection, INITIAL_ART_WAIT,
 };
 pub use detent::media_watch::Media;
@@ -254,7 +254,7 @@ fn read_basic(s: &Session, show_browser: bool,
     let playback = s.GetPlaybackInfo().ok();
     let playing = playback.as_ref().and_then(|p| p.PlaybackStatus().ok()) == Some(Status::Playing);
     let rate = playback.as_ref().and_then(|p| p.PlaybackRate().and_then(|rate| rate.Value()).ok())
-        .filter(|rate| rate.is_finite() && *rate > 0.0);
+        .and_then(reported_playback_rate);
     let can_seek = playback.as_ref().and_then(|p| p.Controls().and_then(|c| c.IsPlaybackPositionEnabled()).ok()) == Some(true);
     let video = props.PlaybackType().and_then(|p| p.Value()).ok() == Some(MediaPlaybackType::Video)
         || playback.as_ref().and_then(|p| p.PlaybackType().and_then(|p| p.Value()).ok()) == Some(MediaPlaybackType::Video);
@@ -579,7 +579,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                                 || !same_popup_art(&l.art_rgba, &m.art_rgba)
                                 || l.seek_range != m.seek_range
                                 || l.dur_ms != m.dur_ms
-                                || position_changed(playing, l.pos_at(measured_at), m.pos_at(measured_at))
+                                || position_changed(rate > 0.0, l.pos_at(measured_at), m.pos_at(measured_at))
                         }
                     };
                     sent_none = false;

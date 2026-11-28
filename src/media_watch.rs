@@ -8,11 +8,15 @@ pub const SEEK_TIMEOUT: Duration = Duration::from_secs(2);
 const TICKS_PER_SECOND: i64 = 10_000_000;
 pub const INITIAL_ART_WAIT: Duration = Duration::from_secs(5);
 
+pub fn reported_playback_rate(rate: f64) -> Option<f64> {
+    (rate.is_finite() && rate >= 0.0).then_some(rate)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PlaybackClock {
     pub position_ms: u32,
     pub at: Instant,
-    /// Media milliseconds per wall-clock millisecond. Zero while paused.
+    /// Media milliseconds per wall-clock millisecond. Zero while paused or stalled.
     pub rate: f64,
 }
 
@@ -348,10 +352,9 @@ impl SeekPreview {
     }
 }
 
-/// Paused positions are observations, even when they arrive after the preview
-/// ended. Only extrapolated playing positions need a drift threshold.
-pub fn position_changed(playing: bool, previous: u32, current: u32) -> bool {
-    previous.abs_diff(current) > if playing { 1_500 } else { 0 }
+/// Only extrapolated positions need a drift threshold.
+pub fn position_changed(advancing: bool, previous: u32, current: u32) -> bool {
+    previous.abs_diff(current) > if advancing { 1_500 } else { 0 }
 }
 
 pub fn rescan_delay(
@@ -410,7 +413,11 @@ mod tests {
         let now = Instant::now();
         let span = TimelineSpan::new(Some(0), None);
         let reading = TimelineReading { elapsed_ticks: ticks(5_000), ..timeline(span, Some(ticks(10_000)), now) };
-        for (rate, position_ms) in [(0.0, 10_000), (0.5, 12_500), (1.0, 15_000), (2.0, 20_000)] {
+        for (reported, position_ms) in [
+            (0.0, 10_000), (0.5, 12_500), (1.0, 15_000), (2.0, 20_000),
+            (f64::NAN, 15_000), (f64::INFINITY, 15_000), (-1.0, 15_000),
+        ] {
+            let rate = reported_playback_rate(reported).unwrap_or(1.0);
             let clock = reading.clock(span, rate, None).playback;
             assert_eq!(clock.position_at(now), position_ms);
             let later = now + Duration::from_secs(5);
@@ -427,7 +434,10 @@ mod tests {
         let mut reading = timeline(span, Some(ticks(10_000)), now);
         reading.timeline_stamp = Some(100);
         let mut clock = reading.clock(span, 1.0, None);
-        for (elapsed, rate, expected) in [(4, 2.0, 14_000), (5, 2.0, 16_000), (6, 0.5, 18_000), (8, 0.5, 19_000)] {
+        for (elapsed, rate, expected) in [
+            (4, 2.0, 14_000), (5, 2.0, 16_000), (6, 0.5, 18_000), (8, 0.5, 19_000),
+            (8, 0.0, 19_000), (13, 0.0, 19_000), (13, 0.5, 19_000), (15, 0.5, 20_000),
+        ] {
             reading.measured_at = now + Duration::from_secs(elapsed);
             reading.elapsed_ticks = ticks(elapsed as u32 * 1_000);
             clock = reading.clock(span, rate, Some(clock));
@@ -436,7 +446,7 @@ mod tests {
         reading.position_ticks = None;
         clock = reading.clock(span, 0.5, Some(clock));
         reading.position_ticks = Some(ticks(10_000));
-        assert_eq!(reading.clock(span, 0.5, Some(clock)).playback.position_at(reading.measured_at), 19_000);
+        assert_eq!(reading.clock(span, 0.5, Some(clock)).playback.position_at(reading.measured_at), 20_000);
 
         reading.timeline_stamp = Some(101);
         reading.elapsed_ticks = ticks(1_000);
