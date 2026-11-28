@@ -143,8 +143,8 @@ impl<S: Clone + Eq> TrackSelection<S> {
         self.current.as_ref().map_or(TimelineSpan::new(None, None), |track| track.bounds)
     }
 
-    pub fn allows(&self, expected: Option<u32>) -> bool {
-        self.current.is_some() && expected.is_none_or(|id| id == self.generation)
+    pub fn allows(&self, expected: u32) -> bool {
+        self.current.is_some() && expected == self.generation
     }
 }
 
@@ -381,12 +381,13 @@ mod tests {
         let span = full(10, 50);
         for (session, title, artist) in [(2, "Song", "Artist"), (1, "New song", "Artist"), (1, "Song", "New artist")] {
             let mut selection = TrackSelection::default();
-            let queued = watch(&mut selection, span);
+            let displayed = watch(&mut selection, span);
             let replacement = selection.observe(&session, title, artist, span);
-            assert!(!selection.allows(Some(queued)));
-            assert!(selection.allows(Some(replacement)));
+            let click = QueuedCommand::new(displayed, Instant::now());
+            assert!(!selection.allows(click.command));
+            assert!(selection.allows(replacement));
             selection.clear();
-            assert!(!selection.allows(None));
+            assert!(!selection.allows(replacement));
             assert_ne!(watch(&mut selection, span), replacement);
         }
     }
@@ -415,7 +416,7 @@ mod tests {
         let queued = QueuedCommand::new(watch(&mut selection, full(10, 50)), now);
         assert!(!queued.expired(now + Duration::from_millis(1_999)));
         watch(&mut selection, full(11, 51));
-        assert!(selection.allows(Some(queued.command)));
+        assert!(selection.allows(queued.command));
         assert!(queued.expired(now + SEEK_TIMEOUT));
     }
 
@@ -424,10 +425,10 @@ mod tests {
         let mut selection = TrackSelection::default();
         let queued = watch(&mut selection, full(10, 50));
         watch(&mut selection, full(15, 50));
-        assert!(selection.allows(Some(queued)));
+        assert!(selection.allows(queued));
         for shift in 1..=64 {
             watch(&mut selection, full(15 + shift, 50 + shift));
-            assert!(selection.allows(Some(queued)));
+            assert!(selection.allows(queued));
         }
     }
 
@@ -438,9 +439,9 @@ mod tests {
                 let mut selection = TrackSelection::default();
                 let queued = watch(&mut selection, full(10, 50));
                 watch(&mut selection, missing);
-                assert!(selection.allows(Some(queued)));
+                assert!(selection.allows(queued));
                 watch(&mut selection, next);
-                assert_eq!(selection.allows(Some(queued)), same);
+                assert_eq!(selection.allows(queued), same);
             }
         }
     }
@@ -460,7 +461,7 @@ mod tests {
                     if revision.get() == 0 || changes_again { revision.set(revision.get() + 1); }
                     watch(&mut selection, sample)
                 });
-                assert_eq!(before == revision.get() && selection.allows(Some(queued)), valid && !changes_again);
+                assert_eq!(before == revision.get() && selection.allows(queued), valid && !changes_again);
                 assert!(samples.next().is_none());
             }
         }
@@ -494,10 +495,10 @@ mod tests {
                 let queued = watch(&mut selection, full(10, 50));
                 watch(&mut selection, before);
                 watch(&mut selection, replacement);
-                assert!(!selection.allows(Some(queued)));
+                assert!(!selection.allows(queued));
                 // The second command can't revive that generation when its read has no bounds.
                 watch(&mut selection, bounds(None, None));
-                assert!(!selection.allows(Some(queued)));
+                assert!(!selection.allows(queued));
             }
         }
     }
@@ -508,9 +509,9 @@ mod tests {
             let mut selection = TrackSelection::default();
             let queued = watch(&mut selection, full(10, 50));
             watch(&mut selection, bounds(Some(30), None));
-            assert!(selection.allows(Some(queued)));
+            assert!(selection.allows(queued));
             watch(&mut selection, replacement);
-            assert!(!selection.allows(Some(queued)));
+            assert!(!selection.allows(queued));
         }
     }
 
@@ -520,9 +521,9 @@ mod tests {
             let mut selection = TrackSelection::default();
             let queued = watch(&mut selection, full(10, 50));
             watch(&mut selection, reset);
-            assert!(!selection.allows(Some(queued)));
+            assert!(!selection.allows(queued));
             watch(&mut selection, bounds(None, Some(8)));
-            assert!(!selection.allows(Some(queued)));
+            assert!(!selection.allows(queued));
         }
     }
 
@@ -532,7 +533,7 @@ mod tests {
         let queued = watch(&mut selection, bounds(None, Some(50)));
         watch(&mut selection, bounds(None, Some(90)));
         watch(&mut selection, full(60, 100));
-        assert!(selection.allows(Some(queued)));
+        assert!(selection.allows(queued));
     }
 
     #[test]
@@ -542,7 +543,7 @@ mod tests {
             let queued = watch(&mut selection, full(10, 50));
             watch(&mut selection, bounds(None, Some(53)));
             watch(&mut selection, full(10, end));
-            assert_eq!(selection.allows(Some(queued)), compatible);
+            assert_eq!(selection.allows(queued), compatible);
         }
     }
 

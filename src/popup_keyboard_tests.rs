@@ -75,7 +75,7 @@ fn popup_focus_routes_keys_to_actions_and_faders() {
     slint::platform::set_platform(Box::new(TestPlatform(adapter.clone()))).unwrap();
     let popup = Popup::new().unwrap();
     popup.set_has_screen(true);
-    popup.set_has_media(true);
+    popup.set_media_track(17);
     let size = LogicalSize::new(popup.get_popup_width(), popup.get_popup_height());
     adapter.set_size(PhysicalSize::from_logical(size, 1.0));
     popup.show().unwrap();
@@ -97,7 +97,7 @@ fn popup_focus_routes_keys_to_actions_and_faders() {
     let media = Rc::new(RefCell::new(Vec::new()));
     popup.on_media({
         let media = media.clone();
-        move |i| media.borrow_mut().push(i)
+        move |i, track_id| media.borrow_mut().push((i, track_id))
     });
 
     let press = |key: Key| {
@@ -130,7 +130,7 @@ fn popup_focus_routes_keys_to_actions_and_faders() {
         press(Key::Tab);
         press(Key::Return);
     }
-    assert_eq!(*media.borrow(), [0, 1, 2]);
+    assert_eq!(*media.borrow(), [(0, 17), (1, 17), (2, 17)]);
     press(Key::Tab);
     press(Key::Return);
     press(Key::Escape);

@@ -41,15 +41,15 @@ pub enum MediaKey {
 
 #[derive(Clone, Copy)]
 enum MediaCommand {
-    Key(MediaKey, Option<u32>),
+    Key(MediaKey, u32),
     Seek { target: SeekTarget, track_id: u32, request_id: Option<u64> },
 }
 
 impl MediaCommand {
-    fn expected_track(self) -> Option<u32> {
+    fn expected_track(self) -> u32 {
         match self {
             Self::Key(_, expected) => expected,
-            Self::Seek { track_id, .. } => Some(track_id),
+            Self::Seek { track_id, .. } => track_id,
         }
     }
 
@@ -610,12 +610,8 @@ pub fn same_popup_art(a: &Option<Arc<[u8]>>, b: &Option<Arc<[u8]>>) -> bool {
     }
 }
 
-/// Sends a media key to the current session (play/pause, next, previous), off the calling thread
-pub fn key(k: MediaKey) {
-    key_for(k, None);
-}
-
-pub fn key_for(k: MediaKey, expected_track: Option<u32>) {
+/// Queues a media key for the track shown when the control was activated.
+pub fn key_for(k: MediaKey, expected_track: u32) {
     queue_command(MediaCommand::Key(k, expected_track));
 }
 

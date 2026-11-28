@@ -336,7 +336,7 @@ export component Popup inherits Window {
     in property <color> bg-dot: #ffb340;
     in-out property <float> bright: 60;
     in-out property <float> temp: 4000;
-    in property <bool> has-media;
+    in property <int> media-track;
     in property <bool> playing;
     in property <string> song;
     in property <string> artist;
@@ -360,7 +360,7 @@ export component Popup inherits Window {
     callback auto-pause();
     callback bright-moved(float);
     callback temp-moved(float);
-    callback media(int); // 0 previous, 1 play/pause, 2 next
+    callback media(int, int); // 0 previous, 1 play/pause, 2 next
     callback seek-start();
     callback seek-done(float);
     callback seek-cancel();
@@ -433,7 +433,7 @@ export component Popup inherits Window {
                 }
             }
 
-            if root.has-media: VerticalLayout {
+            if root.media-track != 0: VerticalLayout {
                 Rectangle { height: 16px; }
                 Rectangle { height: 1px; Line { x: -20px; width: parent.width + 40px; } }
                 Rectangle { height: 16px; }
@@ -464,7 +464,7 @@ export component Popup inherits Window {
                     HorizontalLayout {
                         spacing: 14px;
                         alignment: end;
-                        Word { keyboard: true; text: "|◀"; font-size: 11px; clicked => { root.media(0); } }
+                        Word { keyboard: true; text: "|◀"; font-size: 11px; clicked => { root.media(0, root.media-track); } }
                         // Play / pause: the font has no pause glyph, so the bars are drawn
                         Rectangle {
                             width: 16px;
@@ -486,14 +486,14 @@ export component Popup inherits Window {
                                 mouse-cursor: pointer;
                                 clicked => {
                                     playback-keys.focus();
-                                    root.media(1);
+                                    root.media(1, root.media-track);
                                 }
                             }
                             playback-keys := ActionKeys {
-                                activate => { root.media(1); }
+                                activate => { root.media(1, root.media-track); }
                             }
                         }
-                        Word { keyboard: true; text: "▶|"; font-size: 11px; clicked => { root.media(2); } }
+                        Word { keyboard: true; text: "▶|"; font-size: 11px; clicked => { root.media(2, root.media-track); } }
                     }
                 }
                 if root.can-seek: Fader {

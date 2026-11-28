@@ -385,9 +385,9 @@ fn from_knob(m: Msg, rest: &(dyn Fn(Msg) + Send)) {
         Msg::SetDialMode { mode, app, focus_id } => set_dial_mode(mode, &app, focus_id),
         Msg::Seek { position_ms, track_id } => media::seek(position_ms, track_id),
         Msg::MediaControl { action, track_id } => match action {
-            0 => media::key_for(media::MediaKey::PlayPause, Some(track_id)),
-            1 => media::key_for(media::MediaKey::Next, Some(track_id)),
-            2 => media::key_for(media::MediaKey::Prev, Some(track_id)),
+            0 => media::key_for(media::MediaKey::PlayPause, track_id),
+            1 => media::key_for(media::MediaKey::Next, track_id),
+            2 => media::key_for(media::MediaKey::Prev, track_id),
             _ => {}
         },
         m => rest(m),

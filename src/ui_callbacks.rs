@@ -485,12 +485,12 @@ pub(super) fn wire_popup(p: &Popup, ui: &AppWindow) {
             ui.invoke_main_temp_moved(v);
         }
     });
-    p.on_media(|i| {
-        media::key(match i {
+    p.on_media(|i, track_id| {
+        media::key_for(match i {
             0 => media::MediaKey::Prev,
             2 => media::MediaKey::Next,
             _ => media::MediaKey::PlayPause,
-        })
+        }, track_id as u32)
     });
     let open = {
         let (w, pw) = (w.clone(), pw.clone());
