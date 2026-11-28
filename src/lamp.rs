@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 // 'power' is on while any part of the lamp is lit; 'main_power' is the main light alone.
-const PROPS: [&str; 8] = ["power", "bright", "ct", "bg_power", "bg_bright", "bg_rgb", "bg_flowing", "main_power"];
+const PROPS: [&str; 7] = ["power", "bright", "ct", "bg_power", "bg_bright", "bg_rgb", "main_power"];
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct State {
@@ -239,6 +239,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn main_power_takes_precedence_with_a_fallback_for_older_lamps() {
+        assert_eq!(PROPS[6], "main_power");
+        assert!(!parse_state(&json!(["on", "50", "2700", "on", "60", "42", "off"])).unwrap().power);
+        assert!(parse_state(&json!(["on", "50", "2700", "on", "60", "42"])).unwrap().power);
+    }
+
+    #[test]
     fn power_retry_survives_socket_replacement_but_ends_on_cancellation_or_reconfigure() {
         let lamp = Lamp::new(Box::new(|_, _| {}), Box::new(|_| {}));
         let configure = || lamp.configure("127.0.0.1", "00000000000000000000000000000000");
@@ -276,7 +283,7 @@ fn parse_state(value: &Value) -> Option<State> {
     let number = |i: usize| value[i].as_u64().and_then(|n| u32::try_from(n).ok())
         .or_else(|| value[i].as_str()?.parse().ok());
     Some(State {
-        power: power(7).or_else(|| power(0))?,
+        power: power(6).or_else(|| power(0))?,
         bright: number(1)?,
         ct: number(2).unwrap_or(0),
         bg_power: power(3).unwrap_or(false),

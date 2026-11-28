@@ -8,6 +8,7 @@ use detent::media_watch::{
 pub use detent::media_watch::Media;
 use detent::popup_seek::{Seek, SeekRange};
 use detent::wake::Wake;
+use detent::fnv1a;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
@@ -121,10 +122,6 @@ fn registered_source_name(id: &str) -> Option<String> {
 
 fn allow_media(kind: SourceKind, video: bool, show_browser: bool) -> bool {
     !video && (kind != SourceKind::Browser || show_browser)
-}
-
-fn fnv(h: u32, bytes: &[u8]) -> u32 {
-    bytes.iter().fold(h, |h, b| (h ^ *b as u32).wrapping_mul(16_777_619))
 }
 
 /// The cover, center-cropped square: (RGBA at ART_POPUP, RGB565 LE at ART_KNOB)
@@ -549,11 +546,11 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         !cached_art.and_then(|m| m.art_rgb565.as_ref()).is_some_and(|old| Arc::ptr_eq(old, &a.sharp))
                     });
                     let (art_id, art_key, art_rgba, art_rgb565, background, accent) = if let Some(a) = changed_art {
-                        let id = fnv(fnv(2_166_136_261, title.as_bytes()), artist.as_bytes());
+                        let id = fnv1a(fnv1a(0x811c_9dc5, title.as_bytes()), artist.as_bytes());
                         let popup = last.as_ref().and_then(|m| m.art_rgba.as_ref())
                             .filter(|old| old.as_ref() == a.small.as_ref())
                             .cloned().unwrap_or_else(|| a.small.clone());
-                        (fnv(id, &a.sharp).max(1), Some(a.key), Some(popup), Some(a.sharp.clone()), Some(a.background.clone()), a.accent)
+                        (fnv1a(id, &a.sharp).max(1), Some(a.key), Some(popup), Some(a.sharp.clone()), Some(a.background.clone()), a.accent)
                     } else if let Some(l) = cached_art {
                         (l.art_id, l.art_key, l.art_rgba.clone(), l.art_rgb565.clone(), l.background.clone(), l.accent)
                     } else {

@@ -2,6 +2,7 @@
 //! Only the knob shows them; nothing here is stored in the repo.
 
 use crate::lrc::{self, Lrc};
+use crate::utf8_prefix;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -413,30 +414,74 @@ mod tests {
         assert_eq!(index.lookup(&dir, &key).err().as_deref(), Some("TTML title matches but artist credits differ"));
     }
 
+    fn melodia_fixture(title: &str, start: &str, translation: &str) -> String {
+        let line = format!(
+            r#"<p begin="{start}">Original<ttm:span ttm:role="x-translation">{translation}</ttm:span></p>"#
+        );
+        let lines = line.repeat(40);
+        format!(r#"<tt xmlns:ttm="urn:ttm"><meta key="musicName" value="{title}"/><meta key="artists" value="Other / Singer"/>{lines}</tt>"#)
+    }
+
     #[test]
+    fn melodia_index_invalidates_changed_and_deleted_files() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("detent-melodia-invalidation-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.ttml");
+        let b = dir.join("b.ttml");
+        let original = melodia_fixture("Match", "1", "");
+        fs::write(&a, &original).unwrap();
+        fs::write(&b, &original).unwrap();
+        let mut key = TrackKey { title: "Match".into(), artist: "Singer、Other".into(), dur_s: 10 };
+        let mut index = MelodiaIndex::default();
+        assert_eq!(index.lookup(&dir, &key).unwrap().path, a);
+        assert_eq!(index.parsed, 2);
+
+        let mtime = fs::metadata(&b).unwrap().modified().unwrap() - Duration::from_secs(2);
+        let change = fs::OpenOptions::new().write(true).open(&b).unwrap();
+        // Change only the mtime, then only the size, and check both invalidations.
+        change.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+        assert_eq!(index.lookup(&dir, &key).unwrap().path, a);
+        assert_eq!(index.parsed, 3);
+        fs::write(&b, melodia_fixture("Match", "1", "Translated")).unwrap();
+        change.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+        let sheet = index.lookup(&dir, &key).unwrap();
+        assert_eq!(sheet.path, b);
+        assert_eq!(sheet.lyrics.translations.iter().flatten().count(), 40);
+        assert_eq!(index.parsed, 4);
+        fs::write(&b, melodia_fixture("Match", "99", "Translated")).unwrap();
+        assert_eq!(index.lookup(&dir, &key).unwrap().path, a);
+        fs::remove_file(&a).unwrap();
+        assert_eq!(index.lookup(&dir, &key).err().as_deref(), Some(SheetMiss::Duration.describe()));
+        assert!(!index.files.contains_key(&a));
+        key.dur_s = 0;
+        assert_eq!(index.lookup(&dir, &key).unwrap().path, b);
+        drop(change);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(index.lookup(&dir, &key).is_err());
+        assert!(index.files.is_empty() && index.last.is_none());
+    }
+
+    #[test]
+    #[ignore = "cache timing benchmark"]
     fn melodia_index_cold_and_warm() {
         use std::fs;
         use std::time::Instant;
 
+        let matching = melodia_fixture("Match", "1", "");
+        let unrelated = melodia_fixture("Unrelated", "1", "");
+        let key = TrackKey { title: "Match".into(), artist: "Singer、Other".into(), dur_s: 10 };
         for count in [10, 100, 1_000] {
             let dir = std::env::temp_dir().join(format!("detent-melodia-{}-{count}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
-            let fixture = |title: &str, start: &str, translation: &str| {
-                let lines: String = (0..40).map(|_| format!(
-                    r#"<p begin="{start}">Original<ttm:span ttm:role="x-translation">{translation}</ttm:span></p>"#
-                )).collect();
-                format!(r#"<tt xmlns:ttm="urn:ttm"><meta key="musicName" value="{title}"/><meta key="artists" value="Other / Singer"/>{lines}</tt>"#)
-            };
-            let a = dir.join("0000.ttml");
-            let b = dir.join("0001.ttml");
             let mut written = 0;
             for i in 0..count {
-                let title = if i < 2 { "Match" } else { "Unrelated" };
-                let xml = fixture(title, "1", "");
+                let xml = if i < 2 { &matching } else { &unrelated };
                 written += xml.len();
                 fs::write(dir.join(format!("{i:04}.ttml")), xml).unwrap();
             }
-            let mut key = TrackKey { title: "Match".into(), artist: "Singer、Other".into(), dur_s: 10 };
+            let a = dir.join("0000.ttml");
             let mut index = MelodiaIndex::default();
             let start = Instant::now();
             assert_eq!(index.lookup(&dir, &key).unwrap().path, a);
@@ -449,30 +494,7 @@ mod tests {
             let warm = start.elapsed() / 10;
             assert_eq!((index.parsed, index.bytes_read), (count, written));
             println!("Melodia {count}: cold {cold:?} ({count} parses, {written} bytes), warm {warm:?} (0 parses, 0 bytes)");
-
-            let mtime = fs::metadata(&b).unwrap().modified().unwrap();
-            let change = fs::OpenOptions::new().write(true).open(&b).unwrap();
-            // Change only the mtime, then only the size, and check both invalidations.
-            change.set_times(fs::FileTimes::new().set_modified(mtime - Duration::from_secs(2))).unwrap();
-            assert_eq!(index.lookup(&dir, &key).unwrap().path, a);
-            assert_eq!(index.parsed, count + 1);
-            fs::write(&b, fixture("Match", "1", "Translated")).unwrap();
-            change.set_times(fs::FileTimes::new().set_modified(mtime - Duration::from_secs(2))).unwrap();
-            let sheet = index.lookup(&dir, &key).unwrap();
-            assert_eq!(sheet.path, b);
-            assert_eq!(sheet.lyrics.translations.iter().flatten().count(), 40);
-            assert_eq!(index.parsed, count + 2);
-            fs::write(&b, fixture("Match", "99", "Translated")).unwrap();
-            assert_eq!(index.lookup(&dir, &key).unwrap().path, a);
-            fs::remove_file(&a).unwrap();
-            assert_eq!(index.lookup(&dir, &key).err().as_deref(), Some(SheetMiss::Duration.describe()));
-            assert!(!index.files.contains_key(&a));
-            key.dur_s = 0;
-            assert_eq!(index.lookup(&dir, &key).unwrap().path, b);
-            drop(change);
             fs::remove_dir_all(&dir).unwrap();
-            assert!(index.lookup(&dir, &key).is_err());
-            assert!(index.files.is_empty() && index.last.is_none());
         }
     }
 
@@ -687,11 +709,6 @@ pub(crate) fn legacy_translation(cur: &str, translation: &str) -> String {
     format!("{original}\n{}", utf8_prefix(translation, 94 - original.len()))
 }
 
-fn utf8_prefix(text: &str, limit: usize) -> &str {
-    let mut end = text.len().min(limit);
-    while !text.is_char_boundary(end) { end -= 1; }
-    &text[..end]
-}
 #[cfg(test)]
 mod tracker_tests {
     use super::*;

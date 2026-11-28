@@ -898,6 +898,8 @@ mod tests {
         let mut switched = false;
         let mut remaining_polls = 150;
         let decode = || crate::protocol::Decoder::new().push(&bytes.lock().unwrap());
+        let mut decoder = crate::protocol::Decoder::new();
+        let mut offset = 0;
         run_connection::<_, ()>(&TestRuntime::new(), link, transport, None, &snapshot, &rx, &|_| {}, &|connected, _| {
             if connected.is_some() {
                 let messages = decode();
@@ -907,7 +909,13 @@ mod tests {
         }, &mut 0, &mut None, &mut || {
             remaining_polls -= 1;
             assert!(remaining_polls > 0, "test did not finish its artwork");
-            match decode().last() {
+            let appended = {
+                let recording = bytes.lock().unwrap();
+                let decoded = decoder.push(&recording[offset..]);
+                offset = recording.len();
+                decoded
+            };
+            match appended.last() {
                 Some(Msg::MediaBackground { art_id: 1, chunk: 0, .. }) if !switched => {
                     let sender = tx.as_ref().unwrap();
                     if transport == Transport::Bluetooth {

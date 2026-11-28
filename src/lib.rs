@@ -15,6 +15,7 @@ pub mod usb_discovery;
 pub mod wake;
 pub mod miio;
 pub mod lamp;
+pub mod circadian;
 pub mod flow;
 pub mod setup;
 pub mod media_watch;
@@ -28,3 +29,11 @@ pub mod ble_selection;
 
 #[cfg(test)]
 mod popup_keyboard_tests;
+
+pub fn utf8_prefix(text: &str, max_bytes: usize) -> &str {
+    &text[..text.floor_char_boundary(max_bytes)]
+}
+
+pub fn fnv1a(seed: u32, bytes: &[u8]) -> u32 {
+    bytes.iter().fold(seed, |hash, byte| (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193))
+}

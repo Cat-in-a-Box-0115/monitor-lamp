@@ -9,7 +9,6 @@ const RAMP_UP: f64 = 60.0; // minutes after wake-up to reach daytime light
 pub struct Target {
     pub ct: u32,
     pub factor: f64,
-    pub phase: &'static str,
 }
 
 pub fn to_minutes(hhmm: &str) -> Option<f64> {
@@ -37,26 +36,20 @@ pub fn target_at(minute_of_day: f64, c: &Circadian) -> Target {
     let wind_down = (c.wind_down as f64).min(awake - RAMP_UP).max(0.0);
     let t = (minute_of_day - wake + 1440.0) % 1440.0; // minutes since wake-up
 
-    let (k, phase) = if t < RAMP_UP {
-        (t / RAMP_UP, "Waking up")
+    let k = if t < RAMP_UP {
+        t / RAMP_UP
     } else if t < awake - wind_down {
-        (1.0, "Daytime")
+        1.0
     } else if t < awake {
-        (1.0 - (t - (awake - wind_down)) / wind_down, "Winding down")
+        1.0 - (t - (awake - wind_down)) / wind_down
     } else {
-        (0.0, "Night")
+        0.0
     };
     let k = smooth(k);
     Target {
         ct: (lerp(c.night_temp as f64, c.day_temp as f64, k) / 50.0).round() as u32 * 50,
         factor: if c.dim { lerp(c.night_level as f64 / 100.0, 1.0, k) } else { 1.0 },
-        phase,
     }
-}
-
-pub fn target_now(c: &Circadian) -> Target {
-    let (h, m, s) = crate::winutil::local_hms();
-    target_at(h as f64 * 60.0 + m as f64 + s as f64 / 60.0, c)
 }
 
 /// Rough colour of a colour temperature, for previews
@@ -67,4 +60,16 @@ pub fn kelvin_rgb(k: u32) -> (u8, u8, u8) {
     let g = if t <= 66.0 { c(99.47 * t.ln() - 161.12) } else { c(288.12 * (t - 60.0).powf(-0.0755)) };
     let b = if t >= 66.0 { 255 } else if t <= 19.0 { 0 } else { c(138.52 * (t - 10.0).ln() - 305.04) };
     (r, g, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ramps_temperature_and_brightness_through_the_day() {
+        for (minute, ct, factor) in [(480.0, 3850, 0.7), (720.0, 5000, 1.0), (1290.0, 3850, 0.7), (0.0, 2700, 0.4)] {
+            assert_eq!(target_at(minute, &Circadian::default()), Target { ct, factor });
+        }
+    }
 }

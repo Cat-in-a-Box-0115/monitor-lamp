@@ -132,7 +132,7 @@ fn fetch_lyrics(generation: u64, key: TrackKey, local_only: bool, log_lookup: bo
                 c().melodia.lock().unwrap().lookup(&cache, &key)
             });
         if log_lookup {
-            let enabled = crate::settings().lyric_translations;
+            let enabled = crate::app().settings.lock().unwrap().lyric_translations;
             let (result, translated) = match &cached {
                 Ok(sheet) => (format!("matched {:?}", sheet.path), sheet.lyrics.translations.iter().flatten().count()),
                 Err(reason) => (format!("no match ({reason})"), 0),
@@ -312,9 +312,10 @@ fn refresh_focus(force: bool) {
     if !force && !changed && (foreground.is_none() || !f.exe.is_empty()) { return; }
     let exe = foreground.and_then(|target| crate::winutil::exe_of(target.pid)).unwrap_or_default();
     let (base_mode, label) = apps::focus_for(&exe, &RULES.lock().unwrap());
-    let selection = apps::dial_selection(&crate::settings().dial_modes, &exe);
+    let selection = apps::dial_selection(&crate::app().settings.lock().unwrap().dial_modes, &exe);
     let mode = apps::override_mode(selection).map_or(base_mode, |(code, _)| code);
-    let app = dial_label(apps::display_name(&exe));
+    let mut app = apps::display_name(&exe);
+    app.truncate(detent::utf8_prefix(&app, MAX_APP).len());
     if changed || f.exe != exe || f.id == 0 {
         f.id = f.id.wrapping_add(1).max(1);
     }
@@ -338,13 +339,6 @@ fn refresh_focus(force: bool) {
     // FOCUS arrives first; a turn with the new mode but the old identity is rejected.
     send(focus);
     send(dial_mode);
-}
-
-fn dial_label(mut name: String) -> String {
-    let mut end = name.len().min(MAX_APP);
-    while !name.is_char_boundary(end) { end -= 1; }
-    name.truncate(end);
-    name
 }
 
 fn set_dial_mode(mode: u8, app: &str, focus_id: u32) {

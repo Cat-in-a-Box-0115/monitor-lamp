@@ -3,7 +3,6 @@
 mod audio;
 mod capture;
 mod companion;
-mod circadian;
 mod display;
 mod focus;
 mod hooks;
@@ -20,6 +19,7 @@ mod winutil;
 slint::include_modules!();
 
 use capture::ScreenSync;
+use detent::circadian;
 use detent::flow::{self, FlowPlayer};
 use detent::lamp::{self, Lamp, State};
 use detent::album_colour::AlbumColour;
@@ -242,7 +242,8 @@ fn set_power(request: Request<'static>, on: bool, with_bg: bool, persist: bool, 
 }
 
 fn circadian_target(st: &Settings) -> (circadian::Target, u32) {
-    let t = circadian::target_now(&st.circadian);
+    let (h, m, s) = winutil::local_hms();
+    let t = circadian::target_at(h as f64 * 60.0 + m as f64 + s as f64 / 60.0, &st.circadian);
     let bright = ((st.user_brightness.unwrap_or(100) as f64 * t.factor).round() as u32).max(1);
     (t, bright)
 }

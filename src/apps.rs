@@ -36,12 +36,7 @@ pub fn display_name(exe: &str) -> String {
 
 /// A stable id for an app: FNV-1a of its lowercased display name, so it survives restarts and process changes
 pub fn app_id(name: &str) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for b in name.to_lowercase().bytes() {
-        h ^= b as u32;
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    h
+    crate::fnv1a(0x811c_9dc5, name.to_lowercase().as_bytes())
 }
 
 /// One Windows audio session, as read from the mixer
@@ -306,6 +301,7 @@ mod tests {
         assert_eq!(display_name(r"C:\Program Files\Spotify\Spotify.exe"), "Spotify");
         assert_eq!(display_name("msedge.exe"), "Edge");
         assert_eq!(display_name("SomeGame.EXE"), "SomeGame");
+        assert_eq!(app_id("Hello"), 0x4f9f_2cab);
     }
 
     #[test]

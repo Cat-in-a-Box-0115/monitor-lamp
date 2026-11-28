@@ -441,12 +441,9 @@ impl W {
     }
     /// u8 length + UTF-8, cut to at most `max` bytes on a char boundary
     fn str(&mut self, s: &str, max: usize) {
-        let mut end = s.len().min(max).min(255);
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        self.0.push(end as u8);
-        self.0.extend_from_slice(&s.as_bytes()[..end]);
+        let prefix = crate::utf8_prefix(s, max.min(255));
+        self.0.push(prefix.len() as u8);
+        self.0.extend_from_slice(prefix.as_bytes());
     }
 }
 
@@ -729,6 +726,11 @@ mod tests {
         assert!(title.len() <= MAX_TITLE);
         assert_eq!(title.len(), 39); // 13 three-byte chars
         assert!(title.chars().all(|c| c == '夜'));
+
+        let mut writer = W(Vec::new());
+        writer.str(&"夜".repeat(100), usize::MAX);
+        assert_eq!(writer.0[0], u8::MAX);
+        assert_eq!(writer.0.len(), 256);
     }
 
     #[test]

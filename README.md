@@ -4,8 +4,8 @@ The desk companion for my motorized knob (formerly **Monitor Lamp**). A small Wi
 local network, with no cloud involved.
 
 - **Desk light:** on/off, brightness and colour temperature.
-- **Backlight:** solid colours, smooth colour flows, or real-time **screen sync** (matches your main
-  screen's colour about 30 times a second).
+- **Backlight:** solid colours, smooth colour flows, **Album** colours from cover art, or real-time
+  **screen sync** (matches your main screen's colour about 30 times a second).
 - **Time of day:** cooler light by day, warmer and dimmer towards bedtime.
 - **Follows your PC:** starts with Windows and turns the lamp on when you sign in; both lights fade
   off at shutdown, sign-out and sleep, and come back on when the PC wakes; optionally follows lock.

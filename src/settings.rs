@@ -795,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_publishes_only_a_complete_legacy_profile() {
+    fn migration_publishes_only_a_complete_legacy_profile_and_runs_once() {
         let dir = tmp("migration-staging");
         let old = dir.join("legacy.json");
         let new = dir.join("Detent").join("settings.json");
@@ -808,29 +808,17 @@ mod tests {
         assert!(migrate_from(&old, &new).unwrap());
         assert_eq!(std::fs::read_to_string(&new).unwrap(), original);
         assert_eq!(std::fs::read_dir(new.parent().unwrap()).unwrap().count(), 1);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn migrate_copies_old_settings_once() {
-        let d = tmp("migrate");
-        let old = d.join("Monitor Lamp").join("settings.json");
-        let new = d.join("Detent").join("settings.json");
-        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
-        std::fs::write(&old, "{\"ip\":\"192.168.1.50\"}").unwrap();
-        assert!(migrate_from(&old, &new).unwrap());
-        assert_eq!(std::fs::read_to_string(&new).unwrap(), "{\"ip\":\"192.168.1.50\"}");
         std::fs::write(&old, "{\"ip\":\"changed\"}").unwrap();
         assert!(!migrate_from(&old, &new).unwrap());
-        assert_eq!(std::fs::read_to_string(&new).unwrap(), "{\"ip\":\"192.168.1.50\"}");
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), original);
 
         // An old settings file without appModes gets the default rules
-        let s: Settings = serde_json::from_str("{\"ip\":\"x\"}").unwrap();
-        assert_eq!(s.app_modes, crate::apps::default_rules());
+        assert_eq!(read_existing(&new).unwrap().app_modes, crate::apps::default_rules());
 
-        let none_old = d.join("nope.json");
-        let none_new = d.join("x").join("settings.json");
+        let none_old = dir.join("nope.json");
+        let none_new = dir.join("x").join("settings.json");
         assert!(!migrate_from(&none_old, &none_new).unwrap());
         assert!(!none_new.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
