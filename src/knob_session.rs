@@ -981,7 +981,9 @@ mod tests {
             let now = slot.lock().unwrap().take().unwrap();
             now
         };
-        push(1, 1..=100);
+        push(1, 1..=49);
+        tx.send_now_playing(1, now_msg(50)); // Periodic refresh during an update burst.
+        push(1, 51..=100);
         let volume = Msg::Volume { value: Some(48), muted: false };
         tx.send(Out::Msg(volume.clone())).unwrap();
         push(1, 101..=200);

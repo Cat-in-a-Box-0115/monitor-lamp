@@ -272,7 +272,7 @@ fn ticker(wake: Receiver<()>) {
                     if let Some(m) = p.media.as_ref().filter(|m| m.playing) {
                         let np = now_playing(m);
                         co.snap.lock().unwrap().now = Some(np.clone());
-                        send(np);
+                        co.tx.send_now_playing(m.track_id, np);
                     }
                     next_np = now + Duration::from_secs(5);
                 }

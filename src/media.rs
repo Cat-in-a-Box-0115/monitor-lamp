@@ -529,10 +529,10 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         }
                     }
                     let Reading { playing, title, artist, source, props, .. } = basic;
-                    let TimelineReading { elapsed_ticks, measured_at, seek_range, position_ticks, .. } = timeline;
+                    let TimelineReading { span: observed, elapsed_ticks, measured_at, seek_range, position_ticks, .. } = timeline;
                     let span = selection.bounds();
                     let previous = last.as_ref().filter(|_| same_track).map(|m| m.pos_at(measured_at));
-                    let pos_ms = span.position_ms(position_ticks, elapsed_ticks, previous);
+                    let pos_ms = span.position_ms(observed, position_ticks, elapsed_ticks, previous);
                     // A player can replace a placeholder thumbnail without changing tracks.
                     let cached_art = last.as_ref().filter(|l| same_track && l.art_id != 0);
                     if properties_changed && cached_art.is_none() {

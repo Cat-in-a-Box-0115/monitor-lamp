@@ -60,9 +60,13 @@ pub struct TimelineSpan {
 
 impl TimelineSpan {
     pub fn new(start: Option<i64>, end: Option<i64>) -> Self {
-        match (start, end) {
+        Self { start, end }
+    }
+
+    fn evidence(self) -> Self {
+        match (self.start, self.end) {
             (Some(start), Some(end)) if start >= end => Self { start: None, end: None },
-            _ => Self { start, end },
+            _ => self,
         }
     }
 
@@ -71,8 +75,10 @@ impl TimelineSpan {
         u32::try_from(ticks / 10_000).unwrap_or(u32::MAX)
     }
 
-    pub fn position_ms(self, position: Option<i64>, elapsed_ticks: i64, previous: Option<u32>) -> u32 {
-        let ms = position.zip(self.start).map_or_else(|| previous.unwrap_or(0), |(position, start)| {
+    pub fn position_ms(self, observed: Self, position: Option<i64>, elapsed_ticks: i64, previous: Option<u32>) -> u32 {
+        // An empty window can still give a position origin when no bounds have been retained.
+        let origin = self.start.or(observed.start.filter(|start| Some(*start) == observed.end));
+        let ms = position.zip(origin).map_or_else(|| previous.unwrap_or(0), |(position, start)| {
             let ticks = position.saturating_sub(start).saturating_add(elapsed_ticks);
             u32::try_from(ticks.max(0) / 10_000).unwrap_or(u32::MAX)
         });
@@ -126,6 +132,7 @@ impl<S> Default for TrackSelection<S> {
 
 impl<S: Clone + Eq> TrackSelection<S> {
     pub fn observe(&mut self, session: &S, title: &str, artist: &str, span: TimelineSpan) -> u32 {
+        let span = span.evidence();
         let same = self.current.as_mut().is_some_and(|track| {
             &track.session == session && track.title == title && track.artist == artist && track.observe_bounds(span)
         });
@@ -575,13 +582,13 @@ mod tests {
     #[test]
     fn missing_position_keeps_the_same_tracks_last_position() {
         let span = full(0, 5);
-        let paused = span.position_ms(Some(ticks(800)), 0, None);
+        let paused = span.position_ms(span, Some(ticks(800)), 0, None);
         assert_eq!(paused, 800);
-        let missing = span.position_ms(None, 0, Some(paused));
+        let missing = span.position_ms(span, None, 0, Some(paused));
         assert!(!position_changed(false, paused, missing));
-        assert!(!position_changed(false, missing, span.position_ms(Some(ticks(800)), 0, Some(missing))));
-        assert_eq!(span.position_ms(Some(0), 0, Some(paused)), 0);
-        assert_eq!(span.position_ms(None, 0, None), 0);
+        assert!(!position_changed(false, missing, span.position_ms(span, Some(ticks(800)), 0, Some(missing))));
+        assert_eq!(span.position_ms(span, Some(0), 0, Some(paused)), 0);
+        assert_eq!(span.position_ms(span, None, 0, None), 0);
     }
 
     #[test]
@@ -589,15 +596,32 @@ mod tests {
         let mut selection = TrackSelection::default();
         let position = Some(ticks(10_800));
         let track = watch(&mut selection, full(10, 50));
-        for span in [bounds(None, Some(50)), bounds(None, None), full(10, 50)] {
+        for span in [bounds(None, Some(50)), bounds(None, None), full(0, 0), full(10, 50)] {
             assert_eq!(watch(&mut selection, span), track);
-            assert_eq!(selection.bounds().position_ms(position, 0, Some(800)), 800);
+            assert_eq!(selection.bounds().position_ms(span, position, 0, Some(800)), 800);
             assert_eq!(selection.bounds().duration_ms(), 40_000);
         }
-        assert_eq!(selection.bounds().position_ms(Some(ticks(10_000)), 0, Some(800)), 0);
-        assert_ne!(watch(&mut selection, bounds(None, Some(8))), track);
-        assert_eq!(selection.bounds().position_ms(position, 0, None), 0);
-        assert_eq!(selection.bounds().position_ms(position, 0, Some(200)), 200);
+        assert_eq!(selection.bounds().position_ms(full(10, 50), Some(ticks(10_000)), 0, Some(800)), 0);
+        let different = bounds(None, Some(8));
+        assert_ne!(watch(&mut selection, different), track);
+        assert_eq!(selection.bounds().position_ms(different, position, 0, None), 0);
+        assert_eq!(selection.bounds().position_ms(different, position, 0, Some(200)), 200);
+    }
+
+    #[test]
+    fn an_empty_window_can_report_position_from_zero() {
+        let mut selection = TrackSelection::default();
+        let empty = full(0, 0);
+        let track = watch(&mut selection, empty);
+        let mut previous = None;
+        for ms in [45_000, 46_000] {
+            assert_eq!(watch(&mut selection, empty), track);
+            let span = selection.bounds();
+            assert_eq!(span.duration_ms(), 0);
+            previous = Some(span.position_ms(empty, Some(ticks(ms)), 0, previous));
+            assert_eq!(previous, Some(ms));
+        }
+        assert!(SeekRange::new(0, 0, 0, 0).is_none());
     }
 
     #[test]
