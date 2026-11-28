@@ -322,16 +322,17 @@ impl SeekPreview {
         let request = if release { self.request_id.take() } else { None };
         let at_target = position.is_some_and(|p| self.matches_target(p));
         let settling = !matches!(self.progress, SeekProgress::Steady);
+        let fresh = stamp > self.stamp;
         let publish = release || (playing && (at_target || if settling { moved } else {
-            // Compare at whole-second resolution once rounded readbacks settle.
-            stamp > self.stamp && published_ms / 1_000 != sampled_ms / 1_000
+            // For repeated reports, publish only if the displayed second changes.
+            fresh && (moved || published_ms / 1_000 != sampled_ms / 1_000)
                 && position.is_some_and(|p| p.abs_diff(self.target) < TICKS_PER_SECOND as u64)
         }));
         if self.released && (!playing || at_target) { return (None, publish, request); }
         if let Some(position) = position.filter(|_| self.released && moved) {
             self.follow(position, rate, now);
         }
-        if let Some(position) = position {
+        if let Some(position) = position.filter(|_| settling || fresh) {
             self.last_position = Some(position);
             if self.released { self.stamp = self.stamp.max(stamp); }
         }
@@ -921,7 +922,7 @@ mod tests {
     #[test]
     fn playing_seek_publishes_fresh_rounded_corrections_against_the_published_clock() {
         let now = Instant::now();
-        for (target, rounded, correction_at) in [(11_800, 12_000, 2_100), (13_800, 14_000, 2_100), (12_800, 13_000, 3_100)] {
+        for (target, rounded, correction_at) in [(11_800, 12_000, 2_100), (13_800, 14_000, 3_850), (12_800, 13_000, 3_100)] {
             let mut readback = Some(SeekPreview::new(None, Some(1), ticks(target), Some(100), Some(ticks(10_000)), now));
             for seconds in 0..=2 {
                 let (remaining, publish, request) = readback.unwrap().observe(
@@ -938,6 +939,7 @@ mod tests {
             for (offset, stamp, sample, displayed, expected) in [
                 (0, 103, rounded, published, false), // Stale timestamp
                 (0, 104, rounded, published, true),
+                (25, 103, rounded - 100, rounded + 25, false), // Stale echo
                 (50, 105, rounded, rounded + 50, false), // Same displayed second
                 (100, 106, target, rounded + 100, true),
             ] {
