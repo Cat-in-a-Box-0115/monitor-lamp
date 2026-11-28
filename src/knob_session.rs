@@ -26,7 +26,7 @@ pub enum Out {
     Msg(Msg),
     Setup { msg: Msg, generation: u64, report: SetupReport },
     Media { now: Msg, source: Msg, clear_lyrics: bool, cover: Option<Cover>, background: Option<Background> },
-    Position(Arc<Mutex<Option<Msg>>>),
+    NowPlaying(Arc<Mutex<Option<Msg>>>),
     /// A new knob firmware image; `report` follows the update
     Firmware { image: Vec<u8>, generation: u64, report: Report },
 }
@@ -39,27 +39,27 @@ pub struct Outbox {
 
 struct Outbound {
     tx: Sender<Out>,
-    position: Option<(u32, Weak<Mutex<Option<Msg>>>)>,
+    now_playing: Option<(u32, Weak<Mutex<Option<Msg>>>)>,
 }
 
 impl Outbox {
     pub fn new(wake: Arc<Wake>) -> (Self, Receiver<Out>) {
         let (tx, rx) = mpsc::channel();
-        (Self { state: Arc::new(Mutex::new(Outbound { tx, position: None })), wake }, rx)
+        (Self { state: Arc::new(Mutex::new(Outbound { tx, now_playing: None })), wake }, rx)
     }
 
     pub fn send(&self, out: Out) -> Result<(), SendError<Out>> {
         let mut state = self.state.lock().unwrap();
         // Keep control messages, track transitions and artwork changes in order.
-        state.position = None;
+        state.now_playing = None;
         state.tx.send(out)?;
         self.wake.signal();
         Ok(())
     }
 
-    pub fn send_position(&self, track_id: u32, now: Msg) {
+    pub fn send_now_playing(&self, track_id: u32, now: Msg) {
         let mut state = self.state.lock().unwrap();
-        if let Some(slot) = state.position.as_ref().filter(|(id, _)| *id == track_id).and_then(|(_, slot)| slot.upgrade()) {
+        if let Some(slot) = state.now_playing.as_ref().filter(|(id, _)| *id == track_id).and_then(|(_, slot)| slot.upgrade()) {
             let mut pending = slot.lock().unwrap();
             if pending.is_some() {
                 *pending = Some(now);
@@ -67,8 +67,8 @@ impl Outbox {
             }
         }
         let slot = Arc::new(Mutex::new(Some(now)));
-        state.position = Some((track_id, Arc::downgrade(&slot)));
-        if state.tx.send(Out::Position(slot)).is_ok() { self.wake.signal(); }
+        state.now_playing = Some((track_id, Arc::downgrade(&slot)));
+        if state.tx.send(Out::NowPlaying(slot)).is_ok() { self.wake.signal(); }
     }
 }
 
@@ -375,7 +375,7 @@ fn serve<T: Read + Write, W>(
             if transport.receives_live_message(&m) { on_msg(m); }
         }
         let out = runtime.receive(rx, transport, artwork.pending().is_some());
-        let send_art = matches!(out, Ok(Out::Position(_)) | Err(TryRecvError::Empty));
+        let send_art = matches!(out, Ok(Out::NowPlaying(_)) | Err(TryRecvError::Empty));
         match out {
             Ok(Out::Msg(m)) if transport.sends_live_message(&m) => s.send(&m)?,
             Ok(Out::Setup { msg, generation: target, report }) => {
@@ -399,7 +399,7 @@ fn serve<T: Read + Write, W>(
                     artwork.queue(track_id(Some(&source)), cover, background, transport);
                 }
             }
-            Ok(Out::Position(slot)) => {
+            Ok(Out::NowPlaying(slot)) => {
                 let now = slot.lock().unwrap().take();
                 if let Some(now) = now { s.send(&now)?; }
             }
@@ -958,45 +958,45 @@ mod tests {
         assert_eq!(joined.as_slice(), pixels.as_ref());
     }
 
-    fn position_msg(pos_ms: u32) -> Msg {
-        Msg::NowPlaying { playing: false, pos_ms, dur_ms: 3000, title: "Track".into(), artist: "Artist".into() }
+    fn now_msg(pos_ms: u32) -> Msg {
+        Msg::NowPlaying { playing: false, pos_ms, dur_ms: 40_000 + (pos_ms % 2) * 1_000, title: "Track".into(), artist: "Artist".into() }
     }
 
     #[test]
-    fn position_bursts_coalesce_without_crossing_control_or_track_updates() {
+    fn timeline_bursts_coalesce_without_crossing_control_or_track_updates() {
         let (tx, rx) = Outbox::new(Arc::new(Wake::default()));
         let push = |track, positions: std::ops::RangeInclusive<u32>| {
-            for pos in positions { tx.send_position(track, position_msg(pos)); }
+            for pos in positions { tx.send_now_playing(track, now_msg(pos)); }
         };
-        let next_position = || {
-            let Out::Position(slot) = rx.try_recv().unwrap() else { panic!("expected position"); };
-            let position = slot.lock().unwrap().take().unwrap();
-            position
+        let next_now = || {
+            let Out::NowPlaying(slot) = rx.try_recv().unwrap() else { panic!("expected NowPlaying"); };
+            let now = slot.lock().unwrap().take().unwrap();
+            now
         };
         push(1, 1..=100);
         let volume = Msg::Volume { value: Some(48), muted: false };
         tx.send(Out::Msg(volume.clone())).unwrap();
         push(1, 101..=200);
         let source = Msg::MediaSource { track_id: 2, name: "Melodia".into(), can_seek: true, accent: 0 };
-        tx.send(Out::Media { now: position_msg(0), source, clear_lyrics: true, cover: None, background: None }).unwrap();
+        tx.send(Out::Media { now: now_msg(0), source, clear_lyrics: true, cover: None, background: None }).unwrap();
         push(2, 1..=100);
-        assert_eq!(next_position(), position_msg(100));
+        assert_eq!(next_now(), now_msg(100));
         assert!(matches!(rx.try_recv(), Ok(Out::Msg(msg)) if msg == volume));
-        assert_eq!(next_position(), position_msg(200));
+        assert_eq!(next_now(), now_msg(200));
         assert!(matches!(rx.try_recv(), Ok(Out::Media {
             source: Msg::MediaSource { track_id: 2, .. }, clear_lyrics: true, ..
         })));
-        assert_eq!(next_position(), position_msg(100));
+        assert_eq!(next_now(), now_msg(100));
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
 
         push(2, 101..=200);
         drain(&rx);
         push(2, 201..=300);
-        assert_eq!(next_position(), position_msg(300));
+        assert_eq!(next_now(), now_msg(300));
     }
 
     #[test]
-    fn artwork_progresses_even_when_every_poll_has_a_position_update() {
+    fn artwork_progresses_during_position_and_duration_updates() {
         let hello = Msg::Hello { proto: crate::protocol::PROTO_VER, version: "test".into(), caps: crate::protocol::CAP_BLE_ART };
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let mut io = ScriptedIo::with_messages(&[hello]);
@@ -1009,13 +1009,13 @@ mod tests {
         serve(&TestRuntime::new(), &mut link.session, &rx, &|_| {}, "test", 1, Transport::Bluetooth,
             None, &|_, _| {}, &mut None, &mut || {
                 polls += 1;
-                tx.send_position(1, position_msg(polls * 100));
+                tx.send_now_playing(1, now_msg(100 + polls));
                 (polls == 3).then_some(())
             }, artwork).unwrap();
         let messages = crate::protocol::Decoder::new().push(&bytes.lock().unwrap());
         assert!(matches!(&messages[1..], [
-            Msg::NowPlaying { pos_ms: 100, .. }, Msg::Cover { chunk: 0, .. },
-            Msg::NowPlaying { pos_ms: 200, .. }, Msg::Cover { chunk: 1, .. },
+            Msg::NowPlaying { pos_ms: 101, dur_ms: 41_000, .. }, Msg::Cover { chunk: 0, .. },
+            Msg::NowPlaying { pos_ms: 102, dur_ms: 40_000, .. }, Msg::Cover { chunk: 1, .. },
         ]));
     }
 

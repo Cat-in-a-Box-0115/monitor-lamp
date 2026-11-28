@@ -5,6 +5,7 @@ use detent::media_watch::{
     position_changed, read_current_timeline, rescan_delay, scan_candidates, PendingCommands,
     QueuedCommand, SeekPreview, Subscriptions, TimelineSpan, TrackSelection, INITIAL_ART_WAIT,
 };
+pub use detent::media_watch::Media;
 use detent::popup_seek::{Seek, SeekRange};
 use detent::wake::Wake;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -29,44 +30,6 @@ use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 /// Cover sizes: square, for the popup (42 px at 2x) and for the knob
 pub const ART_POPUP: u32 = 84;
 pub const ART_KNOB: u32 = 150;
-
-#[derive(Clone, Debug)]
-pub struct Media {
-    pub playing: bool,
-    pub title: String,
-    pub artist: String,
-    pub source: String,
-    pub seek_range: Option<SeekRange>,
-    pub track_id: u32,
-    pub seek_readback: Option<u64>,
-    pub accent: u32,
-    pub background: Option<std::sync::Arc<[u8]>>,
-    pub pos_ms: u32,
-    pub dur_ms: u32,
-    /// When pos_ms was true; while playing, the position now is pos_ms + at.elapsed()
-    pub at: Instant,
-    /// Changes whenever the track or its cover changes (0 = no cover)
-    pub art_id: u32,
-    /// Cover identity independent of the track using it.
-    pub art_key: Option<u64>,
-    pub art_rgba: Option<Arc<[u8]>>,
-    pub art_rgb565: Option<std::sync::Arc<[u8]>>,
-}
-
-impl Media {
-    pub fn pos_now(&self) -> u32 {
-        self.pos_at(Instant::now())
-    }
-
-    fn pos_at(&self, now: Instant) -> u32 {
-        if self.playing {
-            let p = self.pos_ms as u64 + now.saturating_duration_since(self.at).as_millis() as u64;
-            p.min(if self.dur_ms > 0 { self.dur_ms as u64 } else { u64::MAX }).min(u32::MAX as u64) as u32
-        } else {
-            self.pos_ms
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 pub enum MediaKey {

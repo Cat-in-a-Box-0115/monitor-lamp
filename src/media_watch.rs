@@ -1,3 +1,5 @@
+use crate::popup_seek::SeekRange;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const ACTIVE_RESCAN: Duration = Duration::from_secs(1);
@@ -5,6 +7,50 @@ const IDLE_RESCAN: Duration = Duration::from_secs(5);
 pub const SEEK_TIMEOUT: Duration = Duration::from_secs(2);
 const TICKS_PER_SECOND: i64 = 10_000_000;
 pub const INITIAL_ART_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug)]
+pub struct Media {
+    pub playing: bool,
+    pub title: String,
+    pub artist: String,
+    pub source: String,
+    pub seek_range: Option<SeekRange>,
+    pub track_id: u32,
+    pub seek_readback: Option<u64>,
+    pub accent: u32,
+    pub background: Option<Arc<[u8]>>,
+    pub pos_ms: u32,
+    pub dur_ms: u32,
+    /// When pos_ms was true; while playing, the position now is pos_ms + at.elapsed()
+    pub at: Instant,
+    /// Changes whenever the track or its cover changes (0 = no cover)
+    pub art_id: u32,
+    /// Cover identity independent of the track using it.
+    pub art_key: Option<u64>,
+    pub art_rgba: Option<Arc<[u8]>>,
+    pub art_rgb565: Option<Arc<[u8]>>,
+}
+
+impl Media {
+    pub fn pos_now(&self) -> u32 {
+        self.pos_at(Instant::now())
+    }
+
+    pub fn pos_at(&self, now: Instant) -> u32 {
+        if self.playing {
+            let p = self.pos_ms as u64 + now.saturating_duration_since(self.at).as_millis() as u64;
+            p.min(if self.dur_ms > 0 { self.dur_ms as u64 } else { u64::MAX }).min(u32::MAX as u64) as u32
+        } else {
+            self.pos_ms
+        }
+    }
+
+    pub fn same_knob_metadata(&self, previous: &Self) -> bool {
+        self.track_id == previous.track_id && self.playing == previous.playing
+            && self.source == previous.source && self.seek_range.is_some() == previous.seek_range.is_some()
+            && self.accent == previous.accent && self.art_id == previous.art_id && self.art_key == previous.art_key
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct TimelineSpan {
@@ -276,6 +322,25 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    #[test]
+    fn position_and_duration_share_the_same_knob_metadata() {
+        let media = Media { playing: true, title: "Song".into(), artist: "Artist".into(), source: "Player".into(),
+            seek_range: None, track_id: 1, seek_readback: None, accent: 1, background: None,
+            pos_ms: 0, dur_ms: 40_000, at: Instant::now(), art_id: 1, art_key: Some(1),
+            art_rgba: None, art_rgb565: None };
+        let next = Media { pos_ms: 800, dur_ms: 41_000, ..media.clone() };
+        assert!(next.same_knob_metadata(&media));
+        for changed in [
+            Media { track_id: 2, ..next.clone() },
+            Media { playing: false, ..next.clone() },
+            Media { seek_range: SeekRange::new(0, ticks(1_000), 0, ticks(1_000)), ..next.clone() },
+            Media { source: "Other".into(), ..next.clone() },
+            Media { art_key: Some(2), ..next },
+        ] {
+            assert!(!changed.same_knob_metadata(&media));
+        }
+    }
 
     #[test]
     fn drops_every_successful_partial_registration() {

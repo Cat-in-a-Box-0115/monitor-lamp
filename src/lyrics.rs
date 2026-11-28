@@ -530,6 +530,10 @@ pub struct TrackKey {
 }
 
 impl TrackKey {
+    pub fn from_millis(title: String, artist: String, dur_ms: u32) -> Self {
+        Self { title, artist, dur_s: ((u64::from(dur_ms) + 500) / 1_000) as u32 }
+    }
+
     fn same(&self, o: &TrackKey) -> bool {
         self.title == o.title && self.artist == o.artist && (self.dur_s == 0 || o.dur_s == 0 || self.dur_s.abs_diff(o.dur_s) <= 3)
     }
@@ -699,6 +703,13 @@ mod tracker_tests {
     }
     fn lrc() -> Lrc {
         lrc::parse("[00:01.00]one\n[00:02.00]two\n").unwrap()
+    }
+
+    #[test]
+    fn lyric_lookup_rounds_even_a_saturated_timeline() {
+        for (duration, rounded) in [(0, 0), (1_499, 1), (1_500, 2), (u32::MAX, 4_294_967)] {
+            assert_eq!(TrackKey::from_millis("Song".into(), "Artist".into(), duration).dur_s, rounded);
+        }
     }
 
     #[test]

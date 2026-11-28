@@ -118,7 +118,7 @@ fn set_lyrics(m: Msg) {
 }
 
 fn key_of(m: &Option<Media>) -> Option<TrackKey> {
-    m.as_ref().map(|m| TrackKey { title: m.title.clone(), artist: m.artist.clone(), dur_s: (m.dur_ms + 500) / 1000 })
+    m.as_ref().map(|m| TrackKey::from_millis(m.title.clone(), m.artist.clone(), m.dur_ms))
 }
 
 /// Starts a lyrics lookup for generation `generation` on its own thread; never blocks the caller
@@ -184,15 +184,12 @@ fn on_media(m: Option<Media>, show: &(dyn Fn(Option<Media>) + Send + Sync)) {
     let co = c();
     let mut playing = co.playing.lock().unwrap();
     let now = Instant::now();
-    let mut position_track = None;
+    let mut now_track = None;
     if let (Some(previous), Some(next)) = (&playing.media, &m) {
         if previous.track_id != next.track_id {
             playing.lyrics.track(None, now);
-        } else if previous.playing == next.playing && previous.dur_ms == next.dur_ms
-            && previous.source == next.source && previous.seek_range.is_some() == next.seek_range.is_some()
-            && previous.accent == next.accent && previous.art_id == next.art_id && previous.art_key == next.art_key
-        {
-            position_track = Some(next.track_id);
+        } else if next.same_knob_metadata(previous) {
+            now_track = Some(next.track_id);
         }
     }
     playing.media = m.clone();
@@ -217,8 +214,8 @@ fn on_media(m: Option<Media>, show: &(dyn Fn(Option<Media>) + Send + Sync)) {
         s.media_background = background.clone();
         s.cover = cover.clone();
     }
-    if let Some(track_id) = position_track.filter(|_| !lyrics.new_track) {
-        co.tx.send_position(track_id, now);
+    if let Some(track_id) = now_track.filter(|_| !lyrics.new_track) {
+        co.tx.send_now_playing(track_id, now);
     } else {
         let _ = co.tx.send(Out::Media { now, source, clear_lyrics: lyrics.new_track, cover, background });
     }
