@@ -154,6 +154,8 @@ pub struct PendingCommands<S, O>(Vec<(S, O)>);
 impl<S: Eq, O> PendingCommands<S, O> {
     pub fn new() -> Self { Self(Vec::new()) }
 
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+
     pub fn blocks(&self, session: &S) -> bool {
         self.0.iter().any(|(source, _)| source == session)
     }
@@ -164,6 +166,10 @@ impl<S: Eq, O> PendingCommands<S, O> {
 
     pub fn retain_unsettled(&mut self, mut is_unsettled: impl FnMut(&O) -> bool) {
         self.0.retain(|(_, operation)| is_unsettled(operation));
+    }
+
+    pub fn retain_sessions(&mut self, sessions: &[S]) {
+        self.0.retain(|(session, _)| sessions.contains(session));
     }
 }
 
@@ -402,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn unsettled_commands_block_only_their_own_session_until_terminal() {
+    fn unsettled_commands_block_only_live_sessions_until_terminal() {
         let mut pending = PendingCommands::new();
         pending.remember(1, Some(false)); // Started
         assert!(!pending.blocks(&2));
@@ -416,6 +422,14 @@ mod tests {
         pending.retain_unsettled(Option::is_none);
         assert!(!pending.blocks(&1));
         assert!(pending.blocks(&2));
+
+        pending.remember(4, None);
+        pending.retain_sessions(&[4, 5]);
+        assert!(!pending.blocks(&2));
+        assert!(pending.blocks(&4));
+        assert!(!pending.blocks(&5));
+        pending.retain_sessions(&[]);
+        assert!(pending.is_empty());
     }
 
     #[test]

@@ -437,20 +437,30 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
             let mut chosen = current.clone().and_then(|s| {
                 read_basic(&s, show_browser, &mut opaque_sources, deadline).map(|basic| (s, basic))
             });
-            if discovery && !chosen.as_ref().is_some_and(|(_, basic)| basic.playing) {
-                if let Ok(sessions) = mgr.GetSessions() {
-                    let candidates: Vec<_> = sessions.into_iter().filter(|s| current.as_ref() != Some(s)).collect();
-                    let deadline = Instant::now() + SMTC_WAIT;
-                    scan_candidates(&candidates, &mut fallback_cursor, || Instant::now() >= deadline, |candidate| {
-                        if let Some(basic) = read_basic(candidate, show_browser, &mut opaque_sources, deadline) {
-                            if basic.playing || chosen.is_none() {
-                                let playing = basic.playing;
-                                chosen = Some((candidate.clone(), basic));
-                                return playing;
+            let fallback = !chosen.as_ref().is_some_and(|(_, basic)| basic.playing);
+            if discovery && (fallback || !unsettled.is_empty()) {
+                let sessions: windows::core::Result<Vec<_>> = mgr.GetSessions().and_then(|list| {
+                    (0..list.Size()?).map(|i| list.GetAt(i)).collect()
+                });
+                if let Ok(mut sessions) = sessions {
+                    // Prune only from a complete roster read during this discovery.
+                    if events.manager_revision.load(Ordering::Acquire) == manager_revision {
+                        unsettled.retain_sessions(&sessions);
+                    }
+                    if fallback {
+                        sessions.retain(|s| current.as_ref() != Some(s));
+                        let deadline = Instant::now() + SMTC_WAIT;
+                        scan_candidates(&sessions, &mut fallback_cursor, || Instant::now() >= deadline, |candidate| {
+                            if let Some(basic) = read_basic(candidate, show_browser, &mut opaque_sources, deadline) {
+                                if basic.playing || chosen.is_none() {
+                                    let playing = basic.playing;
+                                    chosen = Some((candidate.clone(), basic));
+                                    return playing;
+                                }
                             }
-                        }
-                        false
-                    });
+                            false
+                        });
+                    }
                 }
             }
             if let Some(command) = command.filter(|_| chosen.is_none()) {
