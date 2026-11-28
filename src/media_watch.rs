@@ -236,7 +236,7 @@ pub fn scan_candidates<T>(
 }
 
 enum SeekProgress {
-    Following(Option<(Instant, i64, f64)>),
+    Following(Option<(Instant, i64, Option<f64>)>),
     Steady,
 }
 
@@ -298,14 +298,15 @@ impl SeekPreview {
 
     fn follow(&mut self, position: i64, rate: Option<f64>, now: Instant) {
         let SeekProgress::Following(anchor) = &mut self.progress else { return };
-        let rate = rate.filter(|rate| rate.is_finite() && *rate > 0.0).unwrap_or(1.0);
         let (at, start, previous_rate) = *anchor.get_or_insert((now, position, rate));
         let elapsed = now.saturating_duration_since(at);
-        let expected = (elapsed.as_secs_f64() * rate * TICKS_PER_SECOND as f64) as i64;
-        // Whole-second reports can differ from the playback clock by one second.
-        if rate != previous_rate || Some(position) < self.last_position
-            || position.saturating_sub(start).abs_diff(expected) > TICKS_PER_SECOND as u64
-        {
+        // Without a reported rate, forward movement is enough. Whole-second
+        // reports can differ from a known playback clock by one second.
+        let off_rate = rate.is_some_and(|rate| {
+            let expected = (elapsed.as_secs_f64() * rate * TICKS_PER_SECOND as f64) as i64;
+            position.saturating_sub(start).abs_diff(expected) > TICKS_PER_SECOND as u64
+        });
+        if rate != previous_rate || Some(position) < self.last_position || off_rate {
             *anchor = Some((now, position, rate));
         } else if elapsed >= SEEK_TIMEOUT {
             self.progress = SeekProgress::Steady;
@@ -804,12 +805,12 @@ mod tests {
     }
 
     #[test]
-    fn rounded_playing_seek_stops_forcing_publication_at_the_reported_rate() {
+    fn rounded_playing_seek_settles_with_or_without_a_reported_rate() {
         let now = Instant::now();
-        for (rate, advance) in [(None, 1_000), (Some(0.5), 500), (Some(2.0), 2_000)] {
+        for (rate, advance) in [(None, 500), (None, 1_000), (None, 2_000), (Some(0.5), 500), (Some(2.0), 2_000)] {
             let mut previous = ticks(10_000);
             let mut readback = Some(SeekPreview::new(None, Some(1), ticks(11_800), Some(100), Some(previous), now));
-            for seconds in 0..=30 {
+            for seconds in 0..=3_600 {
                 let position = ticks((11_000 + seconds * advance) / 1_000 * 1_000);
                 let (remaining, publish, request) = readback.unwrap().observe(
                     true, rate, Some(101 + i64::from(seconds)), Some(position), now + Duration::from_secs(seconds.into()),
