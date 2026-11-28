@@ -25,6 +25,7 @@ use detent::lamp::{self, Lamp, State};
 use detent::album_colour::AlbumColour;
 use detent::latest::Latest;
 use detent::power_request::{Intent, Output, PowerRequests, Request};
+use detent::protocol::BacklightChange;
 use serde_json::json;
 use detent::apps::turn_mode_index;
 use detent::settings::{self, Settings};
@@ -362,6 +363,14 @@ fn show_lamp_state(request: Request<'static>, s: Option<State>) {
 
 fn on_knob(m: detent::protocol::Msg) {
     use detent::protocol::Msg;
+    if let Some(change) = m.backlight_request() {
+        if change == BacklightChange::default() {
+            poll_state();
+        } else {
+            ui_do(move |ui| set_knob_backlight(ui, change));
+        }
+        return;
+    }
     match m {
         Msg::LampState { changed, power, bright, ct, bg_power, bg_rgb } => {
             ui_do(move |ui| on_knob_lamp(ui, KnobLamp { changed, power, bright, ct, bg_power, bg_rgb }));
@@ -421,9 +430,7 @@ fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
         set_circadian_enabled(ui, false);
     }
     if bg_changed {
-        stop_album(ui);
-        stop_sync(ui);
-        stop_flow(ui);
+        stop_backlight_modes(ui);
     }
 
     ui.set_main_on(r.power);
@@ -595,6 +602,7 @@ fn publish_rules(ui: &AppWindow, st: &Settings) {
 }
 
 fn apply_state(ui: &AppWindow, s: &State) {
+    companion::set_lamp_state(s);
     let a = app();
     let st = settings();
     ui.set_main_on(s.power);
@@ -796,13 +804,48 @@ fn begin_back_power(on: bool) -> Request<'static> {
     app().power_requests.begin(Output::Back, if on { Intent::On } else { Intent::Off }).for_output(Output::Back)
 }
 
-fn set_bg_color(ui: &AppWindow, rgb: u32) {
+fn stop_backlight_modes(ui: &AppWindow) {
     stop_album(ui);
     stop_sync(ui);
     stop_flow(ui);
+}
+
+fn set_bg_color(ui: &AppWindow, rgb: u32) {
+    stop_backlight_modes(ui);
     show_bg_color(ui, rgb);
     ensure_bg_on(ui);
     app().send_bg_rgb.push(rgb);
+}
+
+fn set_knob_backlight(ui: &AppWindow, change: BacklightChange) {
+    touched();
+    stop_backlight_modes(ui);
+    let request = if let Some(on) = change.power {
+        ui.set_bg_on(on);
+        begin_back_power(on)
+    } else {
+        app().power_requests.current().for_output(Output::Back)
+    };
+    if let Some(rgb) = change.rgb {
+        show_bg_color(ui, rgb);
+    }
+    static SEND: OnceLock<Arc<Latest<(BacklightChange, Request<'static>)>>> = OnceLock::new();
+    SEND.get_or_init(|| Latest::new(|(change, request): (BacklightChange, Request<'static>)| {
+        let lamp = &app().lamp;
+        if let Some(on) = change.power {
+            let mode = if on { "on" } else { "off" };
+            let _ = lamp.power_call(request, "bg_set_power", json!([mode, "smooth", 300]), false);
+        }
+        if let Some(rgb) = change.rgb.filter(|_| change.power != Some(false)) {
+            let _ = lamp.call_guarded("bg_set_rgb", json!([rgb, "smooth", 150]), 800, 2,
+                Some(detent::miio::Guard::Power(request)));
+        }
+        poll_state();
+    })).push_with((change, request), |(pending, previous), (newer, request)| {
+        if !previous.is_current() { *pending = BacklightChange::default(); }
+        pending.merge(newer);
+        *previous = request;
+    });
 }
 
 /// Five colours along a flow, for its preview tile

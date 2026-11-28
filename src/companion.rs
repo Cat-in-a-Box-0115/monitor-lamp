@@ -96,6 +96,15 @@ fn send(m: Msg) {
     let _ = c().tx.send(Out::Msg(m));
 }
 
+pub fn set_lamp_state(state: &detent::lamp::State) {
+    let Some(co) = C.get() else { return };
+    if co.connection.lock().unwrap().active().is_none() { return; }
+    let _ = co.tx.send(Out::Msg(Msg::LampState {
+        changed: 0, power: state.power, bright: state.bright.clamp(1, 100) as u8,
+        ct: state.ct.min(u16::MAX.into()) as u16, bg_power: state.bg_power, bg_rgb: state.bg_rgb,
+    }));
+}
+
 fn now_playing(m: &Media) -> Msg {
     Msg::NowPlaying { playing: m.playing, pos_ms: m.pos_now(), dur_ms: m.dur_ms, title: m.title.clone(), artist: m.artist.clone() }
 }

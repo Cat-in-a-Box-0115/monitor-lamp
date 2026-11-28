@@ -20,7 +20,17 @@ impl<T: Send + 'static> Latest<T> {
     }
 
     pub fn push(self: &Arc<Self>, v: T) {
-        *self.slot.lock().unwrap() = Some(v);
+        self.push_with(v, |old, new| *old = new);
+    }
+
+    pub fn push_with(self: &Arc<Self>, v: T, merge: impl FnOnce(&mut T, T)) {
+        {
+            let mut slot = self.slot.lock().unwrap();
+            match slot.as_mut() {
+                Some(old) => merge(old, v),
+                None => *slot = Some(v),
+            }
+        }
         if self.busy.swap(true, Ordering::AcqRel) {
             return;
         }

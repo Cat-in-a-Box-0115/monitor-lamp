@@ -49,7 +49,7 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
 | 0x20 | PROVISION | app → knob | `ssid str[32], pass str[64], lamp_ip str[15], lamp_token str[32]` (token as 32 hex chars) |
 | 0x21 | TIME | app → knob | `unix u32, tz_min i16` (minutes east of UTC) |
 | 0x22 | WEATHER_LOCATION | app → knob | `latitude str[12], longitude str[12]` (decimal degrees, signed). |
-| 0x30 | LAMP_STATE | knob → app | `changed u8, power u8, bright u8 (1–100), ct u16 (K), bg_power u8, bg_rgb u32 (0xRRGGBB)`. `changed` bits: 1 power, 2 brightness, 4 warmth, 8 backlight power, 16 backlight colour |
+| 0x30 | LAMP_STATE | knob → app, both with bit 14 | `changed u8, power u8, bright u8 (1–100), ct u16 (K), bg_power u8, bg_rgb u32 (0xRRGGBB)`. `changed` bits: 1 power, 2 brightness, 4 warmth, 8 backlight power, 16 backlight colour |
 | 0x31 | LOG | knob → app | `text str[200]` |
 | 0x32 | SET_APP_VOLUME | knob → app | `id u32, vol u8, muted u8` |
 | 0x33 | SET_MIC | knob → app | `muted u8` |
@@ -127,7 +127,13 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
   - The knob sends it after each command it sends to the lamp (over Wi-Fi, miIO), with `changed` naming what that
     command set and the other fields holding the full state.
   - Detent treats it as a manual change: a brightness or warmth change pauses time of day, and a backlight change
-    stops screen sync and colour flows.
+    stops screen sync and colour modes.
+  - HELLO capability bit 14 (`0x00004000`) enables backlight control through Detent over USB or BLE when both
+    peers advertise it. The knob sets bit 5 (`0x20`) in `changed` to request control. Bits 3 and 4 select the
+    requested backlight properties. A request with only bit 5 asks Detent to read the lamp. Ignore fields
+    outside the requested properties.
+  - Detent sends back the observed lamp state with `changed = 0`. A direct Wi-Fi report keeps the original
+    meaning and leaves bit 5 clear. The frame layout and protocol version stay the same.
 - **PROVISION:**
   - Sent only when the user presses "Set up knob" in Detent.
   - The knob stores it in NVS and connects to Wi-Fi.

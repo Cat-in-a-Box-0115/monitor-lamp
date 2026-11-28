@@ -2,7 +2,7 @@
 
 use crate::fw::{app_info, AppInfo};
 use crate::link::{Background, Cover, FwTimeouts, Session, Snapshot};
-use crate::protocol::{Msg, BLE_BACKGROUND_EDGE, CAP_FW_BUILD_DIGEST, COVER_CHUNK, MAX_VERSION, MEDIA_BACKGROUND_EDGE};
+use crate::protocol::{Msg, BACKLIGHT_REQUEST, BLE_BACKGROUND_EDGE, CAP_FW_BUILD_DIGEST, COVER_CHUNK, MAX_VERSION, MEDIA_BACKGROUND_EDGE};
 use crate::setup::{SetupKind, SetupReply, SetupResult};
 use crate::usb_discovery::Serial;
 use crate::wake::Wake;
@@ -117,7 +117,7 @@ impl Transport {
         self == Self::Usb || matches!(msg, Msg::NowPlaying { .. } | Msg::MediaSource { .. }
             | Msg::UiAccent { .. } | Msg::Lyrics { .. } | Msg::LyricsTranslated { .. } | Msg::LyricsNone
             | Msg::PcStats { .. } | Msg::AudioApps(_) | Msg::Mic { .. } | Msg::Monitor { .. }
-            | Msg::Focus { .. } | Msg::DialMode { .. } | Msg::Volume { .. })
+            | Msg::Focus { .. } | Msg::DialMode { .. } | Msg::Volume { .. } | Msg::LampState { .. })
     }
 
     fn receives_live_message(self, msg: &Msg) -> bool {
@@ -371,6 +371,10 @@ fn serve<T: Read + Write, W>(
             }
             if let Some(result) = setup.as_ref().and_then(|p| p.0.observe(&m)) {
                 setup.take().unwrap().finish(result);
+            }
+            if matches!(m, Msg::LampState { changed, .. } if changed & BACKLIGHT_REQUEST != 0)
+                && (!s.supports_backlight_control() || m.backlight_request().is_none()) {
+                continue;
             }
             if transport.receives_live_message(&m) { on_msg(m); }
         }
@@ -1041,6 +1045,36 @@ mod tests {
                           &|_, _| {}, &mut None, &mut || None, Artwork::default())
             .err().expect("the resumed wired session must reopen");
         assert!(error.get_ref().is_some_and(|inner| inner.is::<UsbResumed>()));
+    }
+
+    #[test]
+    fn backlight_relay_is_negotiated_without_breaking_direct_reports() {
+        use crate::protocol::{CAP_BACKLIGHT_CONTROL, CHANGED_BG_RGB};
+        let report = Msg::LampState { changed: CHANGED_BG_RGB, power: true, bright: 50, ct: 4000,
+            bg_power: true, bg_rgb: 0xffa536 };
+        let command = Msg::LampState { changed: BACKLIGHT_REQUEST | CHANGED_BG_RGB, power: false,
+            bright: 0, ct: 0, bg_power: false, bg_rgb: 0xffa536 };
+        let snapshot = Msg::LampState { changed: 0, power: true, bright: 50, ct: 4000,
+            bg_power: true, bg_rgb: 0xffa536 };
+        for transport in [Transport::Usb, Transport::Bluetooth] {
+            for caps in [0, CAP_BACKLIGHT_CONTROL] {
+                let hello = Msg::Hello { proto: crate::protocol::PROTO_VER, version: "test".into(), caps };
+                let mut io = ScriptedIo::with_messages(&[hello, command.clone(), report.clone()]);
+                let bytes = Arc::new(Mutex::new(Vec::new()));
+                let mut link = Verified::open(RecordingIo { input: &mut io.0, output: bytes.clone() },
+                    Instant::now() + Duration::from_secs(1)).unwrap();
+                let (tx, rx) = mpsc::channel();
+                tx.send(Out::Msg(snapshot.clone())).unwrap();
+                drop(tx);
+                let seen = Mutex::new(Vec::new());
+                serve::<_, ()>(&TestRuntime::new(), &mut link.session, &rx, &|m| seen.lock().unwrap().push(m), "test",
+                    1, transport, None, &|_, _| {}, &mut None, &mut || None, Artwork::default()).unwrap();
+                let sent = crate::protocol::Decoder::new().push(&bytes.lock().unwrap());
+                assert_eq!(sent.contains(&snapshot), caps != 0);
+                let expected = if caps == 0 { vec![report.clone()] } else { vec![command.clone(), report.clone()] };
+                assert_eq!(*seen.lock().unwrap(), expected);
+            }
+        }
     }
 
     #[test]

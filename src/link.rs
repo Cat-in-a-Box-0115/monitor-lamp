@@ -81,7 +81,8 @@ impl<T: Read + Write> Session<T> {
         let mut s = Session { io, dec: Decoder::new(), peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
         s.send(&Msg::Hello { proto: PROTO_VER, version: env!("CARGO_PKG_VERSION").into(),
             caps: crate::protocol::CAP_MEDIA_EXT | crate::protocol::CAP_DIAL_MODE | crate::protocol::CAP_SURFACE_DIAL
-                | crate::protocol::CAP_USB_RESUME | crate::protocol::CAP_FW_BUILD_DIGEST })?;
+                | crate::protocol::CAP_USB_RESUME | crate::protocol::CAP_FW_BUILD_DIGEST
+                | crate::protocol::CAP_BACKLIGHT_CONTROL })?;
         Ok(s)
     }
 
@@ -142,6 +143,10 @@ impl<T: Read + Write> Session<T> {
         self.peer_caps & crate::protocol::CAP_BLE_ART != 0
     }
 
+    pub fn supports_backlight_control(&self) -> bool {
+        self.peer_caps & crate::protocol::CAP_BACKLIGHT_CONTROL != 0
+    }
+
     /// Sends one message
     pub fn send(&mut self, m: &Msg) -> io::Result<()> {
         use crate::protocol::{CAP_DIAL_MODE, CAP_SURFACE_DIAL, DIAL_SURFACE, DIAL_VOLUME,
@@ -151,6 +156,7 @@ impl<T: Read + Write> Session<T> {
         let dial_legacy;
         let m = match m {
             Msg::DialMode { .. } if !dial => return Ok(()),
+            Msg::LampState { .. } if !self.supports_backlight_control() => return Ok(()),
             Msg::Focus { mode, label }
                 if (*mode == MODE_BRUSH_UNDO && !dial) || (*mode == MODE_SURFACE_DIAL && !surface) =>
             {

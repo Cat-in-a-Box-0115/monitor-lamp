@@ -12,6 +12,7 @@ pub const CAP_SURFACE_DIAL: u32 = 1 << 12;
 pub const CAP_BLE_ART: u32 = 1 << 10;
 pub const CAP_USB_RESUME: u32 = 1 << 11;
 pub const CAP_FW_BUILD_DIGEST: u32 = 1 << 13;
+pub const CAP_BACKLIGHT_CONTROL: u32 = 1 << 14;
 
 /// LAMP_STATE `changed` bits: which values the knob just changed
 pub const CHANGED_POWER: u8 = 1;
@@ -19,6 +20,41 @@ pub const CHANGED_BRIGHT: u8 = 2;
 pub const CHANGED_CT: u8 = 4;
 pub const CHANGED_BG_POWER: u8 = 8;
 pub const CHANGED_BG_RGB: u8 = 16;
+pub const BACKLIGHT_REQUEST: u8 = 32;
+
+/// A relay request with no changes asks Detent to read the lamp.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BacklightChange {
+    pub power: Option<bool>,
+    pub rgb: Option<u32>,
+}
+
+impl BacklightChange {
+    pub fn merge(&mut self, newer: Self) {
+        if newer.power.is_some() {
+            self.power = newer.power;
+        }
+        if newer.power == Some(false) {
+            self.rgb = None;
+        } else if newer.rgb.is_some() {
+            self.rgb = newer.rgb;
+        }
+    }
+}
+
+impl Msg {
+    pub fn backlight_request(&self) -> Option<BacklightChange> {
+        let Self::LampState { changed, bg_power, bg_rgb, .. } = *self else { return None };
+        if changed & BACKLIGHT_REQUEST == 0 || changed & !(BACKLIGHT_REQUEST | CHANGED_BG_POWER | CHANGED_BG_RGB) != 0 {
+            return None;
+        }
+        Some(BacklightChange {
+            power: (changed & CHANGED_BG_POWER != 0).then_some(bg_power),
+            rgb: (changed & CHANGED_BG_RGB != 0).then_some(bg_rgb & 0xffffff),
+        })
+    }
+}
+
 
 /// Bytes per COVER chunk
 pub const COVER_CHUNK: usize = 1024;
@@ -634,6 +670,43 @@ mod tests {
             assert_eq!(encode(&msg), frame);
             assert_eq!(Decoder::new().push(frame), [msg]);
         }
+    }
+
+    #[test]
+    fn backlight_matches_firmware_wire_vectors() {
+        let request = |changed, bg_power, bg_rgb| Msg::LampState {
+            changed: BACKLIGHT_REQUEST | changed, power: false, bright: 0, ct: 0, bg_power, bg_rgb,
+        };
+        let vectors: [(Msg, &[u8], Option<BacklightChange>); 5] = [
+            (Msg::Hello { proto: PROTO_VER, caps: CAP_BACKLIGHT_CONTROL, version: "test".into() },
+             &[0x03, 0x01, 0x0a, 0x02, 0x02, 0x02, 0x40, 0x01, 0x06, 0x04, 0x74, 0x65, 0x73, 0x74, 0x00], None),
+            (request(0, false, 0),
+             &[0x03, 0x30, 0x0a, 0x02, 0x20, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00],
+             Some(BacklightChange::default())),
+            (request(CHANGED_BG_POWER | CHANGED_BG_RGB, true, 0xffa536),
+             &[0x03, 0x30, 0x0a, 0x02, 0x38, 0x01, 0x01, 0x01, 0x05, 0x01, 0x36, 0xa5, 0xff, 0x01, 0x00],
+             Some(BacklightChange { power: Some(true), rgb: Some(0xffa536) })),
+            (request(CHANGED_BG_POWER, false, 0),
+             &[0x03, 0x30, 0x0a, 0x02, 0x28, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00],
+             Some(BacklightChange { power: Some(false), rgb: None })),
+            (Msg::LampState { changed: 0, power: true, bright: 70, ct: 4000, bg_power: true, bg_rgb: 0xffa536 },
+             &[0x03, 0x30, 0x0a, 0x01, 0x09, 0x01, 0x46, 0xa0, 0x0f, 0x01, 0x36, 0xa5, 0xff, 0x01, 0x00], None),
+        ];
+        for (msg, frame, change) in vectors {
+            assert_eq!(encode(&msg), frame);
+            assert_eq!(msg.backlight_request(), change);
+            assert_eq!(Decoder::new().push(frame), [msg]);
+        }
+        assert_eq!(request(CHANGED_POWER, true, 0).backlight_request(), None);
+    }
+
+    #[test]
+    fn coalescing_backlight_keeps_power_and_newest_colour_until_off() {
+        let mut change = BacklightChange { power: Some(true), rgb: Some(0x0000ff) };
+        change.merge(BacklightChange { power: None, rgb: Some(0xffa536) });
+        assert_eq!(change, BacklightChange { power: Some(true), rgb: Some(0xffa536) });
+        change.merge(BacklightChange { power: Some(false), rgb: None });
+        assert_eq!(change, BacklightChange { power: Some(false), rgb: None });
     }
 
     #[test]
