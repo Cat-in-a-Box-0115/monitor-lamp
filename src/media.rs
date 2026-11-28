@@ -234,6 +234,7 @@ fn now_ticks() -> i64 {
 
 struct Reading {
     playing: bool,
+    rate: Option<f64>,
     can_seek: bool,
     title: String,
     artist: String,
@@ -261,6 +262,7 @@ fn read_basic(s: &Session, show_browser: bool,
     }
     let playback = s.GetPlaybackInfo().ok();
     let playing = playback.as_ref().and_then(|p| p.PlaybackStatus().ok()) == Some(Status::Playing);
+    let rate = playback.as_ref().and_then(|p| p.PlaybackRate().and_then(|rate| rate.Value()).ok());
     let can_seek = playback.as_ref().and_then(|p| p.Controls().and_then(|c| c.IsPlaybackPositionEnabled()).ok()) == Some(true);
     let video = props.PlaybackType().and_then(|p| p.Value()).ok() == Some(MediaPlaybackType::Video)
         || playback.as_ref().and_then(|p| p.PlaybackType().and_then(|p| p.Value()).ok()) == Some(MediaPlaybackType::Video);
@@ -272,7 +274,7 @@ fn read_basic(s: &Session, show_browser: bool,
     } else {
         source_info(&id)
     };
-    allow_media(kind, video, show_browser).then_some(Reading { playing, can_seek, title, artist, source, props })
+    allow_media(kind, video, show_browser).then_some(Reading { playing, rate, can_seek, title, artist, source, props })
 }
 
 fn read_timeline(s: &Session, playing: bool, can_seek: bool) -> TimelineReading {
@@ -495,7 +497,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     let mut seek_readback = None;
                     if let Some(seek) = preview.take() {
                         (preview, publish_seek, seek_readback) = seek.observe(
-                            basic.playing, timeline.timeline_stamp, timeline.position_ticks, Instant::now(),
+                            basic.playing, basic.rate, timeline.timeline_stamp, timeline.position_ticks, timeline.measured_at,
                         );
                     }
                     if let Some(pending) = command {

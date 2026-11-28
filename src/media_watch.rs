@@ -207,13 +207,18 @@ pub fn scan_candidates<T>(
     }
 }
 
+enum SeekProgress {
+    Following(Option<(Instant, i64, f64)>),
+    Steady,
+}
+
 pub struct SeekPreview {
     pub request_id: Option<u64>,
     target: i64,
     previous_stamp: Option<i64>,
     previous_position: Option<i64>,
     last_position: Option<i64>,
-    progress: Option<(Instant, i64)>,
+    progress: SeekProgress,
     deadline: Instant,
     released: bool,
 }
@@ -223,7 +228,7 @@ impl SeekPreview {
                stamp: Option<i64>, position: Option<i64>, now: Instant) -> Self {
         Self { request_id: request_id.or_else(|| previous.and_then(|p| p.request_id)),
             target, previous_stamp: stamp, previous_position: position, last_position: position,
-            progress: None, deadline: now + SEEK_TIMEOUT, released: false }
+            progress: SeekProgress::Following(None), deadline: now + SEEK_TIMEOUT, released: false }
     }
 
     pub fn awaiting_release(&self) -> bool { !self.released }
@@ -239,34 +244,38 @@ impl SeekPreview {
         })
     }
 
-    /// The popup can release before the last correction. Keep publishing
-    /// changed readbacks until the target or steady playback is observed.
-    pub fn observe(mut self, playing: bool, stamp: Option<i64>, position: Option<i64>, now: Instant)
+    /// Publish settling readbacks, then wait quietly for any late target correction.
+    pub fn observe(mut self, playing: bool, rate: Option<f64>, stamp: Option<i64>, position: Option<i64>, now: Instant)
         -> (Option<Self>, bool, Option<u64>)
     {
         let moved = position.is_some() && position != self.last_position;
         let release = !self.released && self.ready(playing, stamp, position, now);
         self.released |= release;
         let request = if release { self.request_id.take() } else { None };
-        let done = self.released && (!playing || position.is_some_and(|p| {
-            self.matches_target(p) || (moved && self.progressing(p, now))
-        }));
+        let at_target = position.is_some_and(|p| self.matches_target(p));
+        let publish = release || (playing && (at_target || (moved && !matches!(self.progress, SeekProgress::Steady))));
+        if self.released && (!playing || at_target) { return (None, publish, request); }
+        if let Some(position) = position.filter(|_| self.released && moved) {
+            self.follow(position, rate, now);
+        }
         self.last_position = position.or(self.last_position);
-        ((!done).then_some(self), release || (playing && moved), request)
+        (Some(self), publish, request)
     }
 
-    fn progressing(&mut self, position: i64, now: Instant) -> bool {
-        let (at, start) = *self.progress.get_or_insert((now, position));
+    fn follow(&mut self, position: i64, rate: Option<f64>, now: Instant) {
+        let SeekProgress::Following(anchor) = &mut self.progress else { return };
+        let rate = rate.filter(|rate| rate.is_finite() && *rate > 0.0).unwrap_or(1.0);
+        let (at, start, previous_rate) = *anchor.get_or_insert((now, position, rate));
         let elapsed = now.saturating_duration_since(at);
-        let expected = i64::try_from(elapsed.as_nanos() / 100).unwrap_or(i64::MAX);
-        // Whole-second reports can differ from the playback clock by one tick of their resolution.
-        if Some(position) < self.last_position
+        let expected = (elapsed.as_secs_f64() * rate * TICKS_PER_SECOND as f64) as i64;
+        // Whole-second reports can differ from the playback clock by one second.
+        if rate != previous_rate || Some(position) < self.last_position
             || position.saturating_sub(start).abs_diff(expected) > TICKS_PER_SECOND as u64
         {
-            self.progress = Some((now, position));
-            return false;
+            *anchor = Some((now, position, rate));
+        } else if elapsed >= SEEK_TIMEOUT {
+            self.progress = SeekProgress::Steady;
         }
-        elapsed >= SEEK_TIMEOUT
     }
 }
 
@@ -630,7 +639,7 @@ mod tests {
     fn paused_preview_depends_only_on_the_latest_seek_across_the_old_history_cutoff() {
         let now = Instant::now();
         let first = SeekPreview::new(None, Some(1), ticks(12_800), Some(100), Some(ticks(11_000)), now);
-        let (previous, _, request) = first.observe(false, Some(101), Some(ticks(12_800)), now);
+        let (previous, _, request) = first.observe(false, None, Some(101), Some(ticks(12_800)), now);
         assert_eq!(request, Some(1));
 
         let second_at = now + Duration::from_millis(1_900);
@@ -639,9 +648,9 @@ mod tests {
         let latest = SeekPreview::new(Some(&second), Some(3), ticks(11_800), Some(101), Some(ticks(13_000)), last_at);
 
         let read_at = second_at + SEEK_TIMEOUT;
-        let (still_pending, _, request) = latest.observe(false, Some(102), Some(ticks(11_000)), read_at);
+        let (still_pending, _, request) = latest.observe(false, None, Some(102), Some(ticks(11_000)), read_at);
         assert_eq!(request, None);
-        let (finished, _, request) = still_pending.unwrap().observe(false, Some(103), Some(ticks(11_800)), read_at);
+        let (finished, _, request) = still_pending.unwrap().observe(false, None, Some(103), Some(ticks(11_800)), read_at);
         assert!(finished.is_none());
         assert_eq!(request, Some(3));
     }
@@ -672,11 +681,11 @@ mod tests {
         let now = Instant::now();
         let first = SeekPreview::new(None, Some(1), ticks(12_800), Some(100), Some(ticks(11_000)), now);
         let latest = SeekPreview::new(Some(&first), Some(2), ticks(11_800), Some(100), Some(ticks(11_000)), now);
-        let (readback, publish, request) = latest.observe(true, Some(101), Some(ticks(12_800)), now);
+        let (readback, publish, request) = latest.observe(true, None, Some(101), Some(ticks(12_800)), now);
         assert!(publish);
         assert_eq!(request, Some(2));
         let (finished, publish, request) = readback.unwrap().observe(
-            true, Some(102), Some(ticks(11_800)), now + Duration::from_millis(50),
+            true, None, Some(102), Some(ticks(11_800)), now + Duration::from_millis(50),
         );
         assert!(!position_changed(true, 12_850, 11_800));
         assert!(publish);
@@ -689,13 +698,13 @@ mod tests {
         let now = Instant::now();
         let seek = SeekPreview::new(None, Some(1), ticks(13_800), Some(100), Some(ticks(11_000)), now);
         let deadline = now + SEEK_TIMEOUT;
-        let (readback, publish, request) = seek.observe(true, Some(100), Some(ticks(11_000)), deadline);
+        let (readback, publish, request) = seek.observe(true, None, Some(100), Some(ticks(11_000)), deadline);
         assert!(publish);
         assert_eq!(request, Some(1));
-        let (readback, publish, _) = readback.unwrap().observe(true, Some(100), None, deadline);
+        let (readback, publish, _) = readback.unwrap().observe(true, None, Some(100), None, deadline);
         assert!(!publish);
         let (finished, publish, _) = readback.unwrap().observe(
-            true, Some(101), Some(ticks(13_800)), deadline + Duration::from_millis(10),
+            true, None, Some(101), Some(ticks(13_800)), deadline + Duration::from_millis(10),
         );
         assert!(!position_changed(true, 13_010, 13_800));
         assert!(publish);
@@ -707,11 +716,11 @@ mod tests {
         let now = Instant::now();
         let seek = SeekPreview::new(None, Some(1), ticks(11_800), Some(100), Some(ticks(11_000)), now);
         let deadline = now + SEEK_TIMEOUT;
-        let (mut readback, _, request) = seek.observe(true, Some(100), Some(ticks(11_000)), deadline);
+        let (mut readback, _, request) = seek.observe(true, None, Some(100), Some(ticks(11_000)), deadline);
         assert_eq!(request, Some(1));
         for (offset, ms) in [(10, 13_000), (20, 11_000), (30, 11_800)] {
             let (remaining, publish, request) = readback.unwrap().observe(
-                true, Some(100 + offset), Some(ticks(ms)), deadline + Duration::from_millis(offset as u64),
+                true, None, Some(100 + offset), Some(ticks(ms)), deadline + Duration::from_millis(offset as u64),
             );
             assert!(publish);
             assert_eq!(request, None);
@@ -721,21 +730,41 @@ mod tests {
     }
 
     #[test]
-    fn rounded_playing_seek_stops_forcing_publication_after_steady_progress() {
+    fn rounded_playing_seek_stops_forcing_publication_at_the_reported_rate() {
         let now = Instant::now();
-        let seek = SeekPreview::new(None, Some(1), ticks(11_800), Some(100), Some(ticks(11_000)), now);
-        let (mut readback, publish, request) = seek.observe(true, Some(101), Some(ticks(12_000)), now);
-        assert!(publish);
-        assert_eq!(request, Some(1));
-        for seconds in 1..=2 {
-            let position = ticks(12_000 + seconds * 1_000);
-            let (remaining, publish, request) = readback.unwrap().observe(
-                true, Some(101 + i64::from(seconds)), Some(position), now + Duration::from_secs(seconds.into()),
+        for (rate, advance) in [(None, 1_000), (Some(0.5), 500), (Some(2.0), 2_000)] {
+            let mut previous = ticks(10_000);
+            let mut readback = Some(SeekPreview::new(None, Some(1), ticks(11_800), Some(100), Some(previous), now));
+            for seconds in 0..=30 {
+                let position = ticks((11_000 + seconds * advance) / 1_000 * 1_000);
+                let (remaining, publish, request) = readback.unwrap().observe(
+                    true, rate, Some(101 + i64::from(seconds)), Some(position), now + Duration::from_secs(seconds.into()),
+                );
+                assert_eq!(publish, seconds <= 2 && position != previous, "rate {rate:?}, elapsed {seconds}");
+                assert_eq!(request, (seconds == 0).then_some(1));
+                previous = position;
+                readback = remaining;
+            }
+        }
+    }
+
+    #[test]
+    fn playing_seek_publishes_a_late_target_after_steady_progress() {
+        let now = Instant::now();
+        let mut readback = Some(SeekPreview::new(None, Some(1), ticks(11_800), Some(100), Some(ticks(10_000)), now));
+        for seconds in 0..=2 {
+            let (remaining, _, _) = readback.unwrap().observe(
+                true, None, Some(101 + i64::from(seconds)), Some(ticks(11_000 + seconds * 1_000)),
+                now + Duration::from_secs(seconds.into()),
             );
-            assert!(publish);
-            assert_eq!(request, None);
             readback = remaining;
         }
-        assert!(readback.is_none());
+        let (finished, publish, request) = readback.unwrap().observe(
+            true, None, Some(104), Some(ticks(11_800)), now + Duration::from_millis(2_100),
+        );
+        assert!(!position_changed(true, 13_100, 11_800));
+        assert!(publish);
+        assert!(finished.is_none());
+        assert_eq!(request, None);
     }
 }
