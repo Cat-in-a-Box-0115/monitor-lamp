@@ -2,8 +2,8 @@
 // publishes a media session. Event-driven, with a 1 s resync while playing.
 
 use detent::media_watch::{
-    position_changed, read_current_timeline, rescan_delay, scan_candidates, PendingCommands, PlaybackClock,
-    QueuedCommand, SeekPreview, Subscriptions, TimelineSpan, TrackSelection, INITIAL_ART_WAIT,
+    position_changed, read_current_timeline, rescan_delay, scan_candidates, PendingCommands,
+    QueuedCommand, SeekPreview, Subscriptions, TimelineReading, TimelineSpan, TrackSelection, INITIAL_ART_WAIT,
 };
 pub use detent::media_watch::Media;
 use detent::popup_seek::{Seek, SeekRange};
@@ -242,15 +242,6 @@ struct Reading {
     props: Properties,
 }
 
-struct TimelineReading {
-    elapsed_ticks: i64,
-    measured_at: Instant,
-    span: TimelineSpan,
-    seek_range: Option<SeekRange>,
-    position_ticks: Option<i64>,
-    timeline_stamp: Option<i64>,
-}
-
 fn read_basic(s: &Session, show_browser: bool,
               opaque_sources: &mut std::collections::HashMap<String, (SourceKind, String)>,
               deadline: Instant) -> Option<Reading> {
@@ -397,6 +388,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
         let mut selection = TrackSelection::default();
         let mut session: Option<Subscriptions<Session, EventRegistrationToken>> = None;
         let mut last: Option<Media> = None;
+        let mut timeline_clock = None;
         let mut delivered: Option<Media> = None;
         let mut sent_none = false;
         let mut retry_art_at = None;
@@ -482,6 +474,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                 None => {
                     selection.clear();
                     preview = None;
+                    timeline_clock = None;
                     retry_art_at = None;
                     art_pending_until = None;
                     if !sent_none {
@@ -501,6 +494,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     let same_track = last.as_ref().is_some_and(|m| m.track_id == track_id);
                     if !same_track {
                         preview = None;
+                        timeline_clock = None;
                         retry_art_at = None;
                         art_pending_until = Some(Instant::now() + INITIAL_ART_WAIT);
                     }
@@ -530,11 +524,11 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         }
                     }
                     let Reading { playing, rate, title, artist, source, props, .. } = basic;
-                    let TimelineReading { span: observed, elapsed_ticks, measured_at, seek_range, position_ticks, .. } = timeline;
+                    let TimelineReading { measured_at, seek_range, .. } = timeline;
                     let span = selection.bounds();
-                    let previous = last.as_ref().filter(|_| same_track).map(|m| m.pos_at(measured_at));
                     let rate = if playing { rate.unwrap_or(1.0) } else { 0.0 };
-                    let pos_ms = span.position_ms(observed, position_ticks, elapsed_ticks, rate, previous);
+                    let clock = timeline.clock(span, rate, timeline_clock);
+                    timeline_clock = Some(clock);
                     // A player can replace a placeholder thumbnail without changing tracks.
                     let cached_art = last.as_ref().filter(|l| same_track && l.art_id != 0);
                     if properties_changed && cached_art.is_none() {
@@ -572,7 +566,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     };
                     let m = Media { playing, title, artist, source, seek_range, track_id, seek_readback,
                         accent, background, dur_ms: span.duration_ms(),
-                        clock: PlaybackClock { position_ms: pos_ms, at: measured_at, rate }, art_id, art_key, art_rgba, art_rgb565 };
+                        clock: clock.playback, art_id, art_key, art_rgba, art_rgb565 };
                     // Compare with the last published sample so playing drift can accumulate.
                     let changed = publish_seek || match &delivered {
                         None => true,
@@ -585,7 +579,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                                 || !same_popup_art(&l.art_rgba, &m.art_rgba)
                                 || l.seek_range != m.seek_range
                                 || l.dur_ms != m.dur_ms
-                                || position_changed(playing, l.pos_at(measured_at), pos_ms)
+                                || position_changed(playing, l.pos_at(measured_at), m.pos_at(measured_at))
                         }
                     };
                     sent_none = false;

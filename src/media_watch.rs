@@ -90,18 +90,52 @@ impl TimelineSpan {
         u32::try_from(ticks / 10_000).unwrap_or(u32::MAX)
     }
 
-    pub fn position_ms(self, observed: Self, position: Option<i64>, elapsed_ticks: i64, rate: f64, previous: Option<u32>) -> u32 {
-        // An empty window can still give a position origin when no bounds have been retained.
-        let origin = self.start.or(observed.start.filter(|start| Some(*start) == observed.end));
-        let ms = position.zip(origin).map_or_else(|| previous.unwrap_or(0), |(position, start)| {
-            let ticks = position.saturating_sub(start).saturating_add((elapsed_ticks as f64 * rate) as i64);
-            u32::try_from(ticks.max(0) / 10_000).unwrap_or(u32::MAX)
-        });
-        let duration = self.duration_ms();
-        if duration > 0 { ms.min(duration) } else { ms }
-    }
-
     fn complete(self) -> Option<(i64, i64)> { self.start.zip(self.end) }
+}
+
+pub struct TimelineReading {
+    pub elapsed_ticks: i64,
+    pub measured_at: Instant,
+    pub span: TimelineSpan,
+    pub seek_range: Option<SeekRange>,
+    pub position_ticks: Option<i64>,
+    pub timeline_stamp: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+pub struct TimelineClock {
+    sample: Option<(i64, i64)>,
+    pub playback: PlaybackClock,
+}
+
+impl TimelineReading {
+    pub fn clock(&self, bounds: TimelineSpan, rate: f64, previous: Option<TimelineClock>) -> TimelineClock {
+        // An empty window can still give a position origin when no bounds have been retained.
+        let origin = bounds.start.or(self.span.start.filter(|start| Some(*start) == self.span.end));
+        let position = self.position_ticks.zip(origin).map(|(position, start)| position.saturating_sub(start));
+        let sample = self.timeline_stamp.zip(position);
+        // Only a new position sample can replace the anchor. A change in rate
+        // applies from this read onward when the timeline is unchanged.
+        let continued = previous.filter(|prior| position.is_none() || sample.is_some() && sample == prior.sample);
+        if let Some(prior) = continued.filter(|prior| prior.playback.rate == rate) {
+            return prior;
+        }
+        let position_ms = match continued {
+            Some(prior) => prior.playback.position_at(self.measured_at),
+            None => {
+                let ticks = position.map_or(0, |position| {
+                    position.saturating_add((self.elapsed_ticks as f64 * rate) as i64)
+                });
+                u32::try_from(ticks.max(0) / 10_000).unwrap_or(u32::MAX)
+            }
+        };
+        let duration = bounds.duration_ms();
+        let position_ms = if duration > 0 { position_ms.min(duration) } else { position_ms };
+        TimelineClock {
+            sample: continued.map_or(sample, |prior| prior.sample),
+            playback: PlaybackClock { position_ms, at: self.measured_at, rate },
+        }
+    }
 }
 
 struct Track<S> {
@@ -367,19 +401,50 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    fn timeline(span: TimelineSpan, position_ticks: Option<i64>, measured_at: Instant) -> TimelineReading {
+        TimelineReading { span, position_ticks, measured_at, elapsed_ticks: 0, timeline_stamp: None, seek_range: None }
+    }
+
     #[test]
     fn playback_rate_scales_timeline_age_positions_and_lyric_deadlines() {
         let now = Instant::now();
         let span = TimelineSpan::new(Some(0), None);
+        let reading = TimelineReading { elapsed_ticks: ticks(5_000), ..timeline(span, Some(ticks(10_000)), now) };
         for (rate, position_ms) in [(0.0, 10_000), (0.5, 12_500), (1.0, 15_000), (2.0, 20_000)] {
-            let position = span.position_ms(span, Some(ticks(10_000)), ticks(5_000), rate, None);
-            assert_eq!(position, position_ms);
-            let clock = PlaybackClock { position_ms: position, rate, at: now };
+            let clock = reading.clock(span, rate, None).playback;
+            assert_eq!(clock.position_at(now), position_ms);
             let later = now + Duration::from_secs(5);
             let next = position_ms + (5_000.0 * rate) as u32;
             assert_eq!(clock.position_at(later), next);
             assert_eq!(clock.instant_at(next), (rate > 0.0).then_some(later));
         }
+    }
+
+    #[test]
+    fn playback_rate_changes_preserve_position_until_the_timeline_changes() {
+        let now = Instant::now();
+        let span = full(0, 60);
+        let mut reading = timeline(span, Some(ticks(10_000)), now);
+        reading.timeline_stamp = Some(100);
+        let mut clock = reading.clock(span, 1.0, None);
+        for (elapsed, rate, expected) in [(4, 2.0, 14_000), (5, 2.0, 16_000), (6, 0.5, 18_000), (8, 0.5, 19_000)] {
+            reading.measured_at = now + Duration::from_secs(elapsed);
+            reading.elapsed_ticks = ticks(elapsed as u32 * 1_000);
+            clock = reading.clock(span, rate, Some(clock));
+            assert_eq!(clock.playback.position_at(reading.measured_at), expected);
+        }
+        reading.position_ticks = None;
+        clock = reading.clock(span, 0.5, Some(clock));
+        reading.position_ticks = Some(ticks(10_000));
+        assert_eq!(reading.clock(span, 0.5, Some(clock)).playback.position_at(reading.measured_at), 19_000);
+
+        reading.timeline_stamp = Some(101);
+        reading.elapsed_ticks = ticks(1_000);
+        reading.position_ticks = Some(ticks(24_000));
+        clock = reading.clock(span, 0.5, Some(clock));
+        assert_eq!(clock.playback.position_at(reading.measured_at), 24_500);
+        reading.position_ticks = Some(ticks(30_000));
+        assert_eq!(reading.clock(span, 0.5, Some(clock)).playback.position_at(reading.measured_at), 30_500);
     }
 
     #[test]
@@ -619,30 +684,37 @@ mod tests {
     #[test]
     fn missing_position_keeps_the_same_tracks_last_position() {
         let span = full(0, 5);
-        let paused = span.position_ms(span, Some(ticks(800)), 0, 0.0, None);
-        assert_eq!(paused, 800);
-        let missing = span.position_ms(span, None, 0, 0.0, Some(paused));
-        assert!(!position_changed(false, paused, missing));
-        assert!(!position_changed(false, missing, span.position_ms(span, Some(ticks(800)), 0, 0.0, Some(missing))));
-        assert_eq!(span.position_ms(span, Some(0), 0, 0.0, Some(paused)), 0);
-        assert_eq!(span.position_ms(span, None, 0, 0.0, None), 0);
+        let now = Instant::now();
+        let reading = |position| timeline(span, position, now);
+        let paused = reading(Some(ticks(800))).clock(span, 0.0, None);
+        assert_eq!(paused.playback.position_at(now), 800);
+        let missing = reading(None).clock(span, 0.0, Some(paused));
+        assert_eq!(missing.playback.position_at(now), 800);
+        assert_eq!(reading(Some(ticks(800))).clock(span, 0.0, Some(missing)).playback.position_at(now), 800);
+        assert_eq!(reading(Some(0)).clock(span, 0.0, Some(paused)).playback.position_at(now), 0);
+        assert_eq!(reading(None).clock(span, 0.0, None).playback.position_at(now), 0);
     }
 
     #[test]
     fn missing_origin_uses_only_the_current_tracks_bounds() {
         let mut selection = TrackSelection::default();
         let position = Some(ticks(10_800));
+        let now = Instant::now();
         let track = watch(&mut selection, full(10, 50));
         for span in [bounds(None, Some(50)), bounds(None, None), full(0, 0), full(10, 50)] {
             assert_eq!(watch(&mut selection, span), track);
-            assert_eq!(selection.bounds().position_ms(span, position, 0, 0.0, Some(800)), 800);
+            let reading = timeline(span, position, now);
+            assert_eq!(reading.clock(selection.bounds(), 0.0, None).playback.position_at(now), 800);
             assert_eq!(selection.bounds().duration_ms(), 40_000);
         }
-        assert_eq!(selection.bounds().position_ms(full(10, 50), Some(ticks(10_000)), 0, 0.0, Some(800)), 0);
+        let reading = timeline(full(10, 50), Some(ticks(10_000)), now);
+        assert_eq!(reading.clock(selection.bounds(), 0.0, None).playback.position_at(now), 0);
         let different = bounds(None, Some(8));
         assert_ne!(watch(&mut selection, different), track);
-        assert_eq!(selection.bounds().position_ms(different, position, 0, 0.0, None), 0);
-        assert_eq!(selection.bounds().position_ms(different, position, 0, 0.0, Some(200)), 200);
+        let reading = timeline(different, position, now);
+        assert_eq!(reading.clock(selection.bounds(), 0.0, None).playback.position_at(now), 0);
+        let previous = timeline(full(0, 8), Some(ticks(200)), now).clock(full(0, 8), 0.0, None);
+        assert_eq!(reading.clock(selection.bounds(), 0.0, Some(previous)).playback.position_at(now), 200);
     }
 
     #[test]
@@ -650,13 +722,15 @@ mod tests {
         let mut selection = TrackSelection::default();
         let empty = full(0, 0);
         let track = watch(&mut selection, empty);
+        let now = Instant::now();
         let mut previous = None;
         for ms in [45_000, 46_000] {
             assert_eq!(watch(&mut selection, empty), track);
             let span = selection.bounds();
             assert_eq!(span.duration_ms(), 0);
-            previous = Some(span.position_ms(empty, Some(ticks(ms)), 0, 0.0, previous));
-            assert_eq!(previous, Some(ms));
+            let clock = timeline(empty, Some(ticks(ms)), now).clock(span, 0.0, previous);
+            assert_eq!(clock.playback.position_at(now), ms);
+            previous = Some(clock);
         }
         assert!(SeekRange::new(0, 0, 0, 0).is_none());
     }
