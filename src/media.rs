@@ -2,7 +2,7 @@
 // publishes a media session. Event-driven, with a 1 s resync while playing.
 
 use detent::media_watch::{
-    position_changed, read_current_timeline, rescan_delay, scan_candidates, PendingCommands,
+    position_changed, read_current_timeline, rescan_delay, scan_candidates, PendingCommands, PlaybackClock,
     QueuedCommand, SeekPreview, Subscriptions, TimelineSpan, TrackSelection, INITIAL_ART_WAIT,
 };
 pub use detent::media_watch::Media;
@@ -262,7 +262,8 @@ fn read_basic(s: &Session, show_browser: bool,
     }
     let playback = s.GetPlaybackInfo().ok();
     let playing = playback.as_ref().and_then(|p| p.PlaybackStatus().ok()) == Some(Status::Playing);
-    let rate = playback.as_ref().and_then(|p| p.PlaybackRate().and_then(|rate| rate.Value()).ok());
+    let rate = playback.as_ref().and_then(|p| p.PlaybackRate().and_then(|rate| rate.Value()).ok())
+        .filter(|rate| rate.is_finite() && *rate > 0.0);
     let can_seek = playback.as_ref().and_then(|p| p.Controls().and_then(|c| c.IsPlaybackPositionEnabled()).ok()) == Some(true);
     let video = props.PlaybackType().and_then(|p| p.Value()).ok() == Some(MediaPlaybackType::Video)
         || playback.as_ref().and_then(|p| p.PlaybackType().and_then(|p| p.Value()).ok()) == Some(MediaPlaybackType::Video);
@@ -277,8 +278,7 @@ fn read_basic(s: &Session, show_browser: bool,
     allow_media(kind, video, show_browser).then_some(Reading { playing, rate, can_seek, title, artist, source, props })
 }
 
-fn read_timeline(s: &Session, playing: bool, can_seek: bool) -> TimelineReading {
-    let measured_at = Instant::now();
+fn read_timeline(s: &Session, can_seek: bool) -> TimelineReading {
     let mut span = TimelineSpan::new(None, None);
     let (mut position_ticks, mut timeline_stamp, mut seek_range) = (None, None, None);
     if let Ok(t) = s.GetTimelineProperties() {
@@ -291,7 +291,8 @@ fn read_timeline(s: &Session, playing: bool, can_seek: bool) -> TimelineReading 
         }
     }
     // Playing positions are reported as of LastUpdatedTime.
-    let elapsed_ticks = timeline_stamp.filter(|_| playing).map(|stamp| now_ticks().saturating_sub(stamp))
+    let measured_at = Instant::now();
+    let elapsed_ticks = timeline_stamp.map(|stamp| now_ticks().saturating_sub(stamp))
         .filter(|since| (1..6 * 3600 * 10_000_000).contains(since)).unwrap_or(0);
     TimelineReading { elapsed_ticks, measured_at, span, seek_range, position_ticks, timeline_stamp }
 }
@@ -493,7 +494,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                 Some((s, basic)) => {
                     let timeline_revision = || events.timeline_revision.load(Ordering::Acquire);
                     let ((timeline, track_id), timeline_before) = read_current_timeline(timeline_revision, || {
-                        let timeline = read_timeline(&s, basic.playing, basic.can_seek);
+                        let timeline = read_timeline(&s, basic.can_seek);
                         let track_id = selection.observe(&s, &basic.title, &basic.artist, timeline.span);
                         (timeline, track_id)
                     });
@@ -528,11 +529,12 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                             }
                         }
                     }
-                    let Reading { playing, title, artist, source, props, .. } = basic;
+                    let Reading { playing, rate, title, artist, source, props, .. } = basic;
                     let TimelineReading { span: observed, elapsed_ticks, measured_at, seek_range, position_ticks, .. } = timeline;
                     let span = selection.bounds();
                     let previous = last.as_ref().filter(|_| same_track).map(|m| m.pos_at(measured_at));
-                    let pos_ms = span.position_ms(observed, position_ticks, elapsed_ticks, previous);
+                    let rate = if playing { rate.unwrap_or(1.0) } else { 0.0 };
+                    let pos_ms = span.position_ms(observed, position_ticks, elapsed_ticks, rate, previous);
                     // A player can replace a placeholder thumbnail without changing tracks.
                     let cached_art = last.as_ref().filter(|l| same_track && l.art_id != 0);
                     if properties_changed && cached_art.is_none() {
@@ -569,20 +571,21 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         (0, None, None, None, None, 0xe0a126)
                     };
                     let m = Media { playing, title, artist, source, seek_range, track_id, seek_readback,
-                        accent, background, pos_ms, dur_ms: span.duration_ms(),
-                        at: measured_at, art_id, art_key, art_rgba, art_rgb565 };
+                        accent, background, dur_ms: span.duration_ms(),
+                        clock: PlaybackClock { position_ms: pos_ms, at: measured_at, rate }, art_id, art_key, art_rgba, art_rgb565 };
                     // Compare with the last published sample so playing drift can accumulate.
                     let changed = publish_seek || match &delivered {
                         None => true,
                         Some(l) => {
                             l.playing != m.playing
+                                || l.clock.rate != rate
                                 || !same_track
                                 || l.art_id != m.art_id
                                 || l.art_key != m.art_key
                                 || !same_popup_art(&l.art_rgba, &m.art_rgba)
                                 || l.seek_range != m.seek_range
                                 || l.dur_ms != m.dur_ms
-                                || position_changed(m.playing, l.pos_now(), m.pos_now())
+                                || position_changed(playing, l.pos_at(measured_at), pos_ms)
                         }
                     };
                     sent_none = false;

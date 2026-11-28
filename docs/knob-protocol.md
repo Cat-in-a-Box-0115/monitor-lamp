@@ -111,9 +111,10 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
 - **UI_ACCENT:** Sent in the snapshot and whenever the Detent selection changes. Old firmware ignores this type.
   The knob can use its built-in theme colour until it receives the setting. Detent defaults to Teal (`#2EC4B6`).
 - **NOW_PLAYING:**
-  - Sent on changes and every 5 s while playing to correct drift. Detent can replace a queued same-track
-    position or duration update with a newer one between control, artwork, and lyric changes.
-  - The knob extrapolates the position between messages while `playing`.
+  - Sent on changes and every 5 s while playing to correct drift, or every 1 s at a reported rate other than 1×.
+    Detent can replace a queued same-track position or duration update with a newer one between control,
+    artwork, and lyric changes.
+  - The knob extrapolates the position at 1× between messages while `playing`.
   - Detent excludes sessions reporting SMTC Video. Browser media requires the Show browser media setting, off by default.
 - **LYRICS:**
   - Sent when the line or its translation changes. Detent uses LYRICS_TRANSLATED with capability bit 8

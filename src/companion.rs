@@ -241,7 +241,7 @@ fn follow_lyrics(wake: Receiver<()>) {
                     if !m.playing { return None; }
                     let next = lyrics.next_timestamp(pos)?;
                     if m.dur_ms != 0 && next > m.dur_ms { return None; }
-                    Some(m.at + Duration::from_millis(u64::from(next.saturating_sub(m.pos_ms))))
+                    m.clock.instant_at(next)
                 })
             };
             let delay = deadline.map_or(FALLBACK, |due| due.saturating_duration_since(Instant::now()).min(FALLBACK));
@@ -251,7 +251,7 @@ fn follow_lyrics(wake: Receiver<()>) {
 }
 
 /// Every 1 s: the time in the snapshot; every 2 s: PC stats;
-/// every 5 s while playing: NOW_PLAYING again, so the knob's position doesn't drift.
+/// While playing: refresh NOW_PLAYING to correct the knob's local clock.
 fn ticker(wake: Receiver<()>) {
     thread::spawn(move || {
         let co = c();
@@ -259,7 +259,7 @@ fn ticker(wake: Receiver<()>) {
         let mut last_generation = None;
         let mut next_stats = Instant::now();
         let mut next_lyrics = Instant::now();
-        let mut next_np = Instant::now();
+        let mut last_np = Instant::now();
         loop {
             let now = Instant::now();
             let generation = co.connection.lock().unwrap().active();
@@ -267,14 +267,18 @@ fn ticker(wake: Receiver<()>) {
             last_generation = generation;
             if let Some(generation) = generation {
                 refresh_focus(reconnected);
-                if reconnected || now >= next_np {
+                {
                     let p = co.playing.lock().unwrap();
                     if let Some(m) = p.media.as_ref().filter(|m| m.playing) {
-                        let np = now_playing(m);
-                        co.snap.lock().unwrap().now = Some(np.clone());
-                        co.tx.send_now_playing(m.track_id, np);
+                        // The knob advances at 1× between frames.
+                        let interval = Duration::from_secs(if m.clock.rate == 1.0 { 5 } else { 1 });
+                        if reconnected || now.duration_since(last_np) >= interval {
+                            let np = now_playing(m);
+                            co.snap.lock().unwrap().now = Some(np.clone());
+                            co.tx.send_now_playing(m.track_id, np);
+                            last_np = now;
+                        }
                     }
-                    next_np = now + Duration::from_secs(5);
                 }
                 if reconnected || now >= next_stats {
                     if reconnected { sampler = None; }

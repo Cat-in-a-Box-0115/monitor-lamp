@@ -468,7 +468,7 @@ fn show_media(ui: &AppWindow, m: Option<media::Media>) {
     });
     p.set_media_track(m.as_ref().map_or(0, |m| m.track_id as i32));
     popup::set_seek_timeline(&p, m.as_ref().and_then(|media| media.seek_range.map(|range| detent::popup_seek::Timeline {
-        track_id: media.track_id, range, position_ms: media.pos_ms, playing: media.playing, measured_at: media.at,
+        track_id: media.track_id, range, clock: media.clock,
     })), m.as_ref().and_then(|media| media.seek_readback));
     if let Some(m) = m {
         p.set_song(m.title.into());

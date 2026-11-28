@@ -1,3 +1,4 @@
+use crate::media_watch::PlaybackClock;
 use std::time::Instant;
 
 const TICKS_PER_MS: i64 = 10_000;
@@ -42,9 +43,7 @@ impl SeekRange {
 pub struct Timeline {
     pub track_id: u32,
     pub range: SeekRange,
-    pub position_ms: u32,
-    pub playing: bool,
-    pub measured_at: Instant,
+    pub clock: PlaybackClock,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,15 +56,7 @@ pub struct Seek {
 #[derive(Clone, Copy)]
 struct Preview {
     seek: Seek,
-    playing: bool,
-    measured_at: Instant,
-}
-
-impl Timeline {
-    fn position_at(self, now: Instant) -> u32 {
-        let elapsed = if self.playing { now.saturating_duration_since(self.measured_at).as_millis() } else { 0 };
-        (u128::from(self.position_ms) + elapsed).min(u128::from(u32::MAX)) as u32
-    }
+    clock: PlaybackClock,
 }
 
 #[derive(Default)]
@@ -106,11 +97,10 @@ impl Scrubber {
         let timeline = self.current?;
         let range = timeline.range;
         let position = if let Some(preview) = self.pending {
-            let elapsed = if preview.playing { now.saturating_duration_since(preview.measured_at).as_millis() } else { 0 };
-            let elapsed_ticks = i64::try_from(elapsed * TICKS_PER_MS as u128).unwrap_or(i64::MAX);
+            let elapsed_ticks = i64::from(preview.clock.position_at(now)) * TICKS_PER_MS;
             range.position_ms(range.clamp_target(preview.seek.target_ticks.saturating_add(elapsed_ticks)))
         } else {
-            range.clamp(timeline.position_at(now))
+            range.clamp(timeline.clock.position_at(now))
         };
         Some((range, position))
     }
@@ -120,7 +110,7 @@ impl Scrubber {
         let current = self.current.filter(|t| t.track_id == drag.track_id)?;
         self.next_request = self.next_request.wrapping_add(1);
         let seek = Seek { target_ticks: drag.range.target(position_ms), track_id: current.track_id, request_id: self.next_request };
-        self.pending = Some(Preview { seek, playing: current.playing, measured_at: now });
+        self.pending = Some(Preview { seek, clock: PlaybackClock { position_ms: 0, at: now, ..current.clock } });
         Some(seek)
     }
 }
@@ -134,14 +124,20 @@ mod tests {
         SeekRange::new(0, 80_000_000, i64::from(first) * TICKS_PER_MS, i64::from(last) * TICKS_PER_MS).unwrap()
     }
 
+    fn clock(position_ms: u32, rate: f64, at: Instant) -> PlaybackClock { PlaybackClock { position_ms, rate, at } }
+
     #[test]
     fn seek_tracks_pointer_down_and_discards_release_after_a_track_change() {
         let now = Instant::now();
-        let first = Timeline { track_id: 1, range: ms_range(0, 6000), position_ms: 1000, playing: true, measured_at: now };
-        let second = Timeline { track_id: 2, range: ms_range(0, 3000), playing: false, ..first };
+        let first = Timeline { track_id: 1, range: ms_range(0, 6000), clock: clock(1000, 2.0, now) };
+        let second = Timeline { track_id: 2, range: ms_range(0, 3000), clock: clock(1000, 0.0, now) };
         let mut seek = Scrubber::default();
         seek.update(Some(first), None);
-        assert_eq!(seek.display(now + Duration::from_secs(2)), Some((first.range, 3000)));
+        let later = now + Duration::from_secs(1);
+        assert_eq!(seek.display(later), Some((first.range, 3000)));
+        seek.start();
+        assert!(seek.release(2000, now).is_some());
+        assert_eq!(seek.display(later), Some((first.range, 4000)));
         seek.start();
         seek.update(Some(second), None);
         assert_eq!(seek.display(now), None);
@@ -160,7 +156,7 @@ mod tests {
     fn repeated_steps_build_on_the_preview_until_the_latest_readback() {
         let now = Instant::now();
         let range = ms_range(0, 6000);
-        let initial = Timeline { track_id: 1, range, position_ms: 1000, playing: false, measured_at: now };
+        let initial = Timeline { track_id: 1, range, clock: clock(1000, 0.0, now) };
         let mut seek = Scrubber::default();
         seek.update(Some(initial), None);
         seek.start();
@@ -169,11 +165,11 @@ mod tests {
         seek.start();
         let second = seek.release(3000, now).unwrap();
         assert_ne!(first.request_id, second.request_id);
-        seek.update(Some(Timeline { position_ms: 2000, ..initial }), Some(first.request_id));
+        seek.update(Some(Timeline { clock: clock(2000, 0.0, now), ..initial }), Some(first.request_id));
         assert_eq!(seek.display(now), Some((range, 3000)));
         seek.reject(first.request_id);
         assert_eq!(seek.display(now), Some((range, 3000)));
-        seek.update(Some(Timeline { position_ms: 2990, ..initial }), Some(second.request_id));
+        seek.update(Some(Timeline { clock: clock(2990, 0.0, now), ..initial }), Some(second.request_id));
         assert_eq!(seek.display(now), Some((range, 2990)));
         seek.start();
         let rejected = seek.release(3990, now).unwrap();
@@ -187,7 +183,7 @@ mod tests {
         let ticks = |ms: i64| ms * TICKS_PER_MS;
         let original = SeekRange::new(ticks(10_000), ticks(50_000), ticks(12_000), ticks(50_000)).unwrap();
         let slid = SeekRange::new(ticks(20_000), ticks(60_000), ticks(20_000), ticks(60_000)).unwrap();
-        let initial = Timeline { track_id: 1, range: original, position_ms: 4000, playing: false, measured_at: now };
+        let initial = Timeline { track_id: 1, range: original, clock: clock(4000, 0.0, now) };
         let mut scrubber = Scrubber::default();
         scrubber.update(Some(initial), None);
         scrubber.start();
@@ -213,7 +209,7 @@ mod tests {
         assert!(SeekRange::new(start, end, 0, 0).is_none());
 
         let now = Instant::now();
-        let initial = Timeline { track_id: 1, range: original, position_ms: 300, playing: false, measured_at: now };
+        let initial = Timeline { track_id: 1, range: original, clock: clock(300, 0.0, now) };
         let mut seek = Scrubber::default();
         seek.update(Some(initial), None);
         assert_eq!(seek.display(now), Some((original, 1500)));

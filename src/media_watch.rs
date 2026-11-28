@@ -8,6 +8,27 @@ pub const SEEK_TIMEOUT: Duration = Duration::from_secs(2);
 const TICKS_PER_SECOND: i64 = 10_000_000;
 pub const INITIAL_ART_WAIT: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy, Debug)]
+pub struct PlaybackClock {
+    pub position_ms: u32,
+    pub at: Instant,
+    /// Media milliseconds per wall-clock millisecond. Zero while paused.
+    pub rate: f64,
+}
+
+impl PlaybackClock {
+    pub fn position_at(self, now: Instant) -> u32 {
+        let elapsed = now.saturating_duration_since(self.at).as_nanos() as f64;
+        self.position_ms.saturating_add((elapsed * self.rate / 1_000_000.0) as u32)
+    }
+
+    pub fn instant_at(self, position_ms: u32) -> Option<Instant> {
+        let delta = f64::from(position_ms.saturating_sub(self.position_ms));
+        let elapsed = Duration::try_from_secs_f64(delta / (self.rate * 1_000.0)).ok()?;
+        self.at.checked_add(elapsed)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Media {
     pub playing: bool,
@@ -19,10 +40,8 @@ pub struct Media {
     pub seek_readback: Option<u64>,
     pub accent: u32,
     pub background: Option<Arc<[u8]>>,
-    pub pos_ms: u32,
     pub dur_ms: u32,
-    /// When pos_ms was true; while playing, the position now is pos_ms + at.elapsed()
-    pub at: Instant,
+    pub clock: PlaybackClock,
     /// Changes whenever the track or its cover changes (0 = no cover)
     pub art_id: u32,
     /// Cover identity independent of the track using it.
@@ -37,12 +56,8 @@ impl Media {
     }
 
     pub fn pos_at(&self, now: Instant) -> u32 {
-        if self.playing {
-            let p = self.pos_ms as u64 + now.saturating_duration_since(self.at).as_millis() as u64;
-            p.min(if self.dur_ms > 0 { self.dur_ms as u64 } else { u64::MAX }).min(u32::MAX as u64) as u32
-        } else {
-            self.pos_ms
-        }
+        let position = self.clock.position_at(now);
+        if self.dur_ms > 0 { position.min(self.dur_ms) } else { position }
     }
 
     pub fn same_knob_metadata(&self, previous: &Self) -> bool {
@@ -75,11 +90,11 @@ impl TimelineSpan {
         u32::try_from(ticks / 10_000).unwrap_or(u32::MAX)
     }
 
-    pub fn position_ms(self, observed: Self, position: Option<i64>, elapsed_ticks: i64, previous: Option<u32>) -> u32 {
+    pub fn position_ms(self, observed: Self, position: Option<i64>, elapsed_ticks: i64, rate: f64, previous: Option<u32>) -> u32 {
         // An empty window can still give a position origin when no bounds have been retained.
         let origin = self.start.or(observed.start.filter(|start| Some(*start) == observed.end));
         let ms = position.zip(origin).map_or_else(|| previous.unwrap_or(0), |(position, start)| {
-            let ticks = position.saturating_sub(start).saturating_add(elapsed_ticks);
+            let ticks = position.saturating_sub(start).saturating_add((elapsed_ticks as f64 * rate) as i64);
             u32::try_from(ticks.max(0) / 10_000).unwrap_or(u32::MAX)
         });
         let duration = self.duration_ms();
@@ -352,12 +367,27 @@ mod tests {
     use std::rc::Rc;
 
     #[test]
+    fn playback_rate_scales_timeline_age_positions_and_lyric_deadlines() {
+        let now = Instant::now();
+        let span = TimelineSpan::new(Some(0), None);
+        for (rate, position_ms) in [(0.0, 10_000), (0.5, 12_500), (1.0, 15_000), (2.0, 20_000)] {
+            let position = span.position_ms(span, Some(ticks(10_000)), ticks(5_000), rate, None);
+            assert_eq!(position, position_ms);
+            let clock = PlaybackClock { position_ms: position, rate, at: now };
+            let later = now + Duration::from_secs(5);
+            let next = position_ms + (5_000.0 * rate) as u32;
+            assert_eq!(clock.position_at(later), next);
+            assert_eq!(clock.instant_at(next), (rate > 0.0).then_some(later));
+        }
+    }
+
+    #[test]
     fn position_and_duration_share_the_same_knob_metadata() {
         let media = Media { playing: true, title: "Song".into(), artist: "Artist".into(), source: "Player".into(),
             seek_range: None, track_id: 1, seek_readback: None, accent: 1, background: None,
-            pos_ms: 0, dur_ms: 40_000, at: Instant::now(), art_id: 1, art_key: Some(1),
+            dur_ms: 40_000, clock: PlaybackClock { position_ms: 0, rate: 1.0, at: Instant::now() }, art_id: 1, art_key: Some(1),
             art_rgba: None, art_rgb565: None };
-        let next = Media { pos_ms: 800, dur_ms: 41_000, ..media.clone() };
+        let next = Media { clock: PlaybackClock { position_ms: 800, ..media.clock }, dur_ms: 41_000, ..media.clone() };
         assert!(next.same_knob_metadata(&media));
         for changed in [
             Media { track_id: 2, ..next.clone() },
@@ -588,13 +618,13 @@ mod tests {
     #[test]
     fn missing_position_keeps_the_same_tracks_last_position() {
         let span = full(0, 5);
-        let paused = span.position_ms(span, Some(ticks(800)), 0, None);
+        let paused = span.position_ms(span, Some(ticks(800)), 0, 0.0, None);
         assert_eq!(paused, 800);
-        let missing = span.position_ms(span, None, 0, Some(paused));
+        let missing = span.position_ms(span, None, 0, 0.0, Some(paused));
         assert!(!position_changed(false, paused, missing));
-        assert!(!position_changed(false, missing, span.position_ms(span, Some(ticks(800)), 0, Some(missing))));
-        assert_eq!(span.position_ms(span, Some(0), 0, Some(paused)), 0);
-        assert_eq!(span.position_ms(span, None, 0, None), 0);
+        assert!(!position_changed(false, missing, span.position_ms(span, Some(ticks(800)), 0, 0.0, Some(missing))));
+        assert_eq!(span.position_ms(span, Some(0), 0, 0.0, Some(paused)), 0);
+        assert_eq!(span.position_ms(span, None, 0, 0.0, None), 0);
     }
 
     #[test]
@@ -604,14 +634,14 @@ mod tests {
         let track = watch(&mut selection, full(10, 50));
         for span in [bounds(None, Some(50)), bounds(None, None), full(0, 0), full(10, 50)] {
             assert_eq!(watch(&mut selection, span), track);
-            assert_eq!(selection.bounds().position_ms(span, position, 0, Some(800)), 800);
+            assert_eq!(selection.bounds().position_ms(span, position, 0, 0.0, Some(800)), 800);
             assert_eq!(selection.bounds().duration_ms(), 40_000);
         }
-        assert_eq!(selection.bounds().position_ms(full(10, 50), Some(ticks(10_000)), 0, Some(800)), 0);
+        assert_eq!(selection.bounds().position_ms(full(10, 50), Some(ticks(10_000)), 0, 0.0, Some(800)), 0);
         let different = bounds(None, Some(8));
         assert_ne!(watch(&mut selection, different), track);
-        assert_eq!(selection.bounds().position_ms(different, position, 0, None), 0);
-        assert_eq!(selection.bounds().position_ms(different, position, 0, Some(200)), 200);
+        assert_eq!(selection.bounds().position_ms(different, position, 0, 0.0, None), 0);
+        assert_eq!(selection.bounds().position_ms(different, position, 0, 0.0, Some(200)), 200);
     }
 
     #[test]
@@ -624,7 +654,7 @@ mod tests {
             assert_eq!(watch(&mut selection, empty), track);
             let span = selection.bounds();
             assert_eq!(span.duration_ms(), 0);
-            previous = Some(span.position_ms(empty, Some(ticks(ms)), 0, previous));
+            previous = Some(span.position_ms(empty, Some(ticks(ms)), 0, 0.0, previous));
             assert_eq!(previous, Some(ms));
         }
         assert!(SeekRange::new(0, 0, 0, 0).is_none());
