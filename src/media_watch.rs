@@ -228,7 +228,7 @@ enum SeekProgress {
 pub struct SeekPreview {
     pub request_id: Option<u64>,
     target: i64,
-    previous_stamp: Option<i64>,
+    stamp: Option<i64>,
     previous_position: Option<i64>,
     last_position: Option<i64>,
     progress: SeekProgress,
@@ -240,7 +240,7 @@ impl SeekPreview {
     pub fn new(previous: Option<&Self>, request_id: Option<u64>, target: i64,
                stamp: Option<i64>, position: Option<i64>, now: Instant) -> Self {
         Self { request_id: request_id.or_else(|| previous.and_then(|p| p.request_id)),
-            target, previous_stamp: stamp, previous_position: position, last_position: position,
+            target, stamp, previous_position: position, last_position: position,
             progress: SeekProgress::Following(None), deadline: now + SEEK_TIMEOUT, released: false }
     }
 
@@ -253,11 +253,11 @@ impl SeekPreview {
         // can already be past it by the time its next timeline arrives.
         now >= self.deadline || position.is_some_and(|p| {
             self.matches_target(p)
-                || (playing && stamp > self.previous_stamp && Some(p) != self.previous_position)
+                || (playing && stamp > self.stamp && Some(p) != self.previous_position)
         })
     }
 
-    /// Publish settling readbacks, then wait quietly for any late target correction.
+    /// Publish settling readbacks, then wait quietly for a late correction.
     pub fn observe(mut self, playing: bool, rate: Option<f64>, stamp: Option<i64>, position: Option<i64>, now: Instant)
         -> (Option<Self>, bool, Option<u64>)
     {
@@ -266,12 +266,18 @@ impl SeekPreview {
         self.released |= release;
         let request = if release { self.request_id.take() } else { None };
         let at_target = position.is_some_and(|p| self.matches_target(p));
-        let publish = release || (playing && (at_target || (moved && !matches!(self.progress, SeekProgress::Steady))));
+        let settling = !matches!(self.progress, SeekProgress::Steady);
+        let fresh = stamp > self.stamp;
+        let backward = position.zip(self.last_position).is_some_and(|(new, old)| new < old);
+        let publish = release || (playing && (at_target || moved && (settling || fresh && backward)));
         if self.released && (!playing || at_target) { return (None, publish, request); }
         if let Some(position) = position.filter(|_| self.released && moved) {
             self.follow(position, rate, now);
         }
-        self.last_position = position.or(self.last_position);
+        if let Some(position) = position.filter(|_| settling || fresh) {
+            self.last_position = Some(position);
+            if self.released { self.stamp = self.stamp.max(stamp); }
+        }
         (Some(self), publish, request)
     }
 
@@ -787,7 +793,7 @@ mod tests {
     }
 
     #[test]
-    fn playing_seek_publishes_a_late_target_after_steady_progress() {
+    fn playing_seek_publishes_a_fresh_backward_correction_after_steady_progress() {
         let now = Instant::now();
         let mut readback = Some(SeekPreview::new(None, Some(1), ticks(11_800), Some(100), Some(ticks(10_000)), now));
         for seconds in 0..=2 {
@@ -797,8 +803,18 @@ mod tests {
             );
             readback = remaining;
         }
-        let (finished, publish, request) = readback.unwrap().observe(
-            true, None, Some(104), Some(ticks(11_800)), now + Duration::from_millis(2_100),
+        let (remaining, publish, _) = readback.unwrap().observe(
+            true, None, Some(103), Some(ticks(12_000)), now + Duration::from_millis(2_050),
+        );
+        assert!(!publish);
+        let (remaining, publish, request) = remaining.unwrap().observe(
+            true, None, Some(104), Some(ticks(12_000)), now + Duration::from_millis(2_100),
+        );
+        assert!(!position_changed(true, 13_100, 12_000));
+        assert!(publish);
+        assert_eq!(request, None);
+        let (finished, publish, request) = remaining.unwrap().observe(
+            true, None, Some(105), Some(ticks(11_800)), now + Duration::from_millis(2_200),
         );
         assert!(!position_changed(true, 13_100, 11_800));
         assert!(publish);
