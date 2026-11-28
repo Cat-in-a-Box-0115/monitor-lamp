@@ -19,6 +19,7 @@ mod winutil;
 slint::include_modules!();
 
 use capture::ScreenSync;
+use detent::backlight::{Readback, Write};
 use detent::circadian;
 use detent::flow::{self, FlowPlayer};
 use detent::lamp::{self, Lamp, State};
@@ -78,7 +79,8 @@ struct App {
     send_bright: Arc<Latest<u32>>,
     send_temp: Arc<Latest<u32>>,
     send_bg_bright: Arc<Latest<u32>>,
-    send_bg_rgb: Arc<Latest<u32>>,
+    send_backlight: Arc<Latest<Write<'static>>>,
+    backlight_readback: Mutex<Readback>,
     dry_run: bool,
 }
 
@@ -181,12 +183,14 @@ fn poll_state() {
     READ.get_or_init(|| Latest::new(|(seq, request): (u64, Request<'static>)| {
         if let Ok(s) = app().lamp.state(request) {
             ui_do(move |ui| {
-                if app().input_seq.load(Ordering::SeqCst) == seq {
-                    request.run(|| {
+                request.run(|| {
+                    if app().input_seq.load(Ordering::SeqCst) == seq {
                         remember_state(&s);
                         apply_state(ui, &s);
-                    });
-                }
+                    } else {
+                        companion::set_lamp_state(&s);
+                    }
+                });
             });
         }
     })).push((app().input_seq.load(Ordering::SeqCst), app().power_requests.current()));
@@ -367,7 +371,7 @@ fn on_knob(m: detent::protocol::Msg) {
         if change == BacklightChange::default() {
             poll_state();
         } else {
-            ui_do(move |ui| set_knob_backlight(ui, change));
+            ui_do(move |ui| set_manual_backlight(ui, change));
         }
         return;
     }
@@ -811,15 +815,16 @@ fn stop_backlight_modes(ui: &AppWindow) {
 }
 
 fn set_bg_color(ui: &AppWindow, rgb: u32) {
-    stop_backlight_modes(ui);
-    show_bg_color(ui, rgb);
-    ensure_bg_on(ui);
-    app().send_bg_rgb.push(rgb);
+    set_manual_backlight(ui, BacklightChange { power: (!ui.get_bg_on()).then_some(true), rgb: Some(rgb) });
 }
 
-fn set_knob_backlight(ui: &AppWindow, change: BacklightChange) {
-    touched();
+fn set_manual_backlight(ui: &AppWindow, change: BacklightChange) {
     stop_backlight_modes(ui);
+    send_manual_backlight(ui, change);
+}
+
+fn send_manual_backlight(ui: &AppWindow, change: BacklightChange) {
+    touched();
     let request = if let Some(on) = change.power {
         ui.set_bg_on(on);
         begin_back_power(on)
@@ -829,23 +834,16 @@ fn set_knob_backlight(ui: &AppWindow, change: BacklightChange) {
     if let Some(rgb) = change.rgb {
         show_bg_color(ui, rgb);
     }
-    static SEND: OnceLock<Arc<Latest<(BacklightChange, Request<'static>)>>> = OnceLock::new();
-    SEND.get_or_init(|| Latest::new(|(change, request): (BacklightChange, Request<'static>)| {
-        let lamp = &app().lamp;
-        if let Some(on) = change.power {
-            let mode = if on { "on" } else { "off" };
-            let _ = lamp.power_call(request, "bg_set_power", json!([mode, "smooth", 300]), false);
-        }
-        if let Some(rgb) = change.rgb.filter(|_| change.power != Some(false)) {
-            let _ = lamp.call_guarded("bg_set_rgb", json!([rgb, "smooth", 150]), 800, 2,
-                Some(detent::miio::Guard::Power(request)));
-        }
+    app().send_backlight.push_with(Write { change, request }, Write::merge);
+}
+
+fn refresh_manual_backlight() {
+    let delay = app().backlight_readback.lock().unwrap().remaining(Instant::now());
+    if delay.is_zero() {
         poll_state();
-    })).push_with((change, request), |(pending, previous), (newer, request)| {
-        if !previous.is_current() { *pending = BacklightChange::default(); }
-        pending.merge(newer);
-        *previous = request;
-    });
+    } else {
+        slint::Timer::single_shot(delay, refresh_manual_backlight);
+    }
 }
 
 /// Five colours along a flow, for its preview tile
@@ -1213,8 +1211,16 @@ fn main() {
         let _ = l.call("bg_set_bright", json!([v, "smooth", 150]));
     });
     let l = lamp.clone();
-    let send_bg_rgb = Latest::new(move |rgb: u32| {
-        let _ = l.call("bg_set_rgb", json!([rgb, "smooth", 150]));
+    let send_backlight = Latest::new(move |edit: Write<'static>| {
+        let request = edit.request;
+        if let Err(err) = l.manual_backlight(edit) {
+            if !matches!(err, detent::miio::Error::Superseded) {
+                log(&format!("manual backlight: {err}"));
+            }
+        }
+        if request.is_current() && app().backlight_readback.lock().unwrap().written(Instant::now()) {
+            ui_do(|_| refresh_manual_backlight());
+        }
     });
 
     let sync = ScreenSync::new(st.sync_smoothing);
@@ -1249,7 +1255,8 @@ fn main() {
         send_bright,
         send_temp,
         send_bg_bright,
-        send_bg_rgb,
+        send_backlight,
+        backlight_readback: Mutex::new(Readback::default()),
         dry_run: std::env::var_os("LAMP_DRY_RUN").is_some(),
     });
 

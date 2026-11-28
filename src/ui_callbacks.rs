@@ -1,16 +1,15 @@
 use crate::{
-    app, apply_circadian, apply_state, begin_back_power, begin_power, circadian, companion,
+    app, apply_circadian, apply_state, begin_power, circadian, companion,
     is_installed, kelvin_color, media, persist_settings, poll_state, popup, publish_rules, quit,
-    refresh_album_power, rgb_of, set_bg_color, set_circadian_enabled, set_power, settings, show_circadian,
+    refresh_album_power, rgb_of, send_manual_backlight, set_bg_color, set_circadian_enabled, set_power, settings, show_circadian,
     show_curve, show_mixer_pins, show_settings, show_turn_overrides, show_window, start_album, start_flow, start_sync,
     stop_album, stop_flow, stop_sync,
     test_lamp_settings, toggle_circadian_pause, touched, ui_do, unix_now, update_firmware, update_settings, winutil, AppWindow,
     KnobColour, Popup, SMOOTH_LABELS,
 };
 use detent::apps::TURN_MODES;
-use detent::protocol::Msg;
+use detent::protocol::{BacklightChange, Msg};
 use detent::setup::{SetupKind, SetupResult};
-use serde_json::json;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -169,10 +168,8 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
 
     let u = w.clone();
     ui.on_bg_toggled(move |on| {
-        touched();
-        let request = begin_back_power(on);
         let ui = u.unwrap();
-        ui.set_bg_on(on);
+        send_manual_backlight(&ui, BacklightChange { power: Some(on), rgb: None });
         if !on {
             refresh_album_power(&ui);
             stop_sync(&ui);
@@ -180,11 +177,6 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
                 stop_flow(&ui);
             }
         }
-        thread::spawn(move || {
-            if app().lamp.power_call(request, "bg_set_power", json!([if on { "on" } else { "off" }, "smooth", 300]), false).is_ok() && on {
-                ui_do(move |ui| { request.run(|| refresh_album_power(ui)); });
-            }
-        });
     });
 
     ui.on_bg_bright_moved(|v| {
@@ -194,7 +186,6 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
 
     let u = w.clone();
     ui.on_pick_color(move |c| {
-        touched();
         set_bg_color(&u.unwrap(), rgb_of(c));
     });
 
@@ -202,7 +193,6 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
     ui.on_custom_hex(move |t| {
         let hex = t.trim().trim_start_matches('#');
         if let (6, Ok(rgb)) = (hex.len(), u32::from_str_radix(hex, 16)) {
-            touched();
             set_bg_color(&u.unwrap(), rgb);
         }
     });

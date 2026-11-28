@@ -1,6 +1,7 @@
 // High-level wrapper around the miIO client for the Yeelight Screen Light Bar (lamp15).
 
 use crate::miio::{Error, Guard, Miio};
+use crate::backlight::Write;
 use crate::capture_run::Run;
 use crate::latest::Latest;
 use crate::power_request::Request;
@@ -183,6 +184,17 @@ impl Lamp {
     pub fn state(&self, request: Request<'_>) -> Result<State, Error> {
         let value = self.call_guarded("get_prop", json!(PROPS), 800, 2, Some(Guard::Power(request)))?;
         parse_state(&value).ok_or_else(|| Error::Lamp("The lamp returned an invalid state.".into()))
+    }
+
+    pub fn manual_backlight(&self, Write { change, request }: Write<'_>) -> Result<(), Error> {
+        if let Some(on) = change.power {
+            let mode = if on { "on" } else { "off" };
+            self.power_call(request, "bg_set_power", json!([mode, "smooth", 300]), false)?;
+        }
+        if let Some(rgb) = change.rgb.filter(|_| change.power != Some(false)) {
+            self.call_guarded("bg_set_rgb", json!([rgb, "smooth", 150]), 800, 2, Some(Guard::Power(request)))?;
+        }
+        Ok(())
     }
 
     /// Keeps trying for a while — used right after sign-in/wake when Wi-Fi may still be connecting.
