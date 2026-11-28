@@ -25,8 +25,9 @@ impl TimelineSpan {
         u32::try_from(ticks / 10_000).unwrap_or(u32::MAX)
     }
 
-    pub fn position_ms(self, relative_ticks: Option<i64>, previous: Option<u32>) -> u32 {
-        let ms = relative_ticks.map_or_else(|| previous.unwrap_or(0), |ticks| {
+    pub fn position_ms(self, position: Option<i64>, elapsed_ticks: i64, previous: Option<u32>) -> u32 {
+        let ms = position.zip(self.start).map_or_else(|| previous.unwrap_or(0), |(position, start)| {
+            let ticks = position.saturating_sub(start).saturating_add(elapsed_ticks);
             u32::try_from(ticks.max(0) / 10_000).unwrap_or(u32::MAX)
         });
         let duration = self.duration_ms();
@@ -91,6 +92,10 @@ impl<S: Clone + Eq> TrackSelection<S> {
     }
 
     pub fn clear(&mut self) { self.current = None; }
+
+    pub fn bounds(&self) -> TimelineSpan {
+        self.current.as_ref().map_or(TimelineSpan::new(None, None), |track| track.bounds)
+    }
 
     pub fn allows(&self, expected: Option<u32>) -> bool {
         self.current.is_some() && expected.is_none_or(|id| id == self.generation)
@@ -162,6 +167,7 @@ pub struct SeekPreview {
     previous_stamp: Option<i64>,
     previous_position: Option<i64>,
     last_position: Option<i64>,
+    progress: Option<(Instant, i64)>,
     deadline: Instant,
     released: bool,
 }
@@ -171,7 +177,7 @@ impl SeekPreview {
                stamp: Option<i64>, position: Option<i64>, now: Instant) -> Self {
         Self { request_id: request_id.or_else(|| previous.and_then(|p| p.request_id)),
             target, previous_stamp: stamp, previous_position: position, last_position: position,
-            deadline: now + SEEK_TIMEOUT, released: false }
+            progress: None, deadline: now + SEEK_TIMEOUT, released: false }
     }
 
     pub fn awaiting_release(&self) -> bool { !self.released }
@@ -187,18 +193,34 @@ impl SeekPreview {
         })
     }
 
-    /// The popup can release before the player reports the latest target.
-    /// Until then, publish each changed playing readback, even after the deadline.
+    /// The popup can release before the last correction. Keep publishing
+    /// changed readbacks until the target or steady playback is observed.
     pub fn observe(mut self, playing: bool, stamp: Option<i64>, position: Option<i64>, now: Instant)
         -> (Option<Self>, bool, Option<u64>)
     {
         let moved = position.is_some() && position != self.last_position;
-        self.last_position = position.or(self.last_position);
         let release = !self.released && self.ready(playing, stamp, position, now);
         self.released |= release;
         let request = if release { self.request_id.take() } else { None };
-        let done = self.released && (!playing || position.is_some_and(|p| self.matches_target(p)));
+        let done = self.released && (!playing || position.is_some_and(|p| {
+            self.matches_target(p) || (moved && self.progressing(p, now))
+        }));
+        self.last_position = position.or(self.last_position);
         ((!done).then_some(self), release || (playing && moved), request)
+    }
+
+    fn progressing(&mut self, position: i64, now: Instant) -> bool {
+        let (at, start) = *self.progress.get_or_insert((now, position));
+        let elapsed = now.saturating_duration_since(at);
+        let expected = i64::try_from(elapsed.as_nanos() / 100).unwrap_or(i64::MAX);
+        // Whole-second reports can differ from the playback clock by one tick of their resolution.
+        if Some(position) < self.last_position
+            || position.saturating_sub(start).abs_diff(expected) > TICKS_PER_SECOND as u64
+        {
+            self.progress = Some((now, position));
+            return false;
+        }
+        elapsed >= SEEK_TIMEOUT
     }
 }
 
@@ -464,13 +486,29 @@ mod tests {
     #[test]
     fn missing_position_keeps_the_same_tracks_last_position() {
         let span = full(0, 5);
-        let paused = span.position_ms(Some(ticks(800)), None);
+        let paused = span.position_ms(Some(ticks(800)), 0, None);
         assert_eq!(paused, 800);
-        let missing = span.position_ms(None, Some(paused));
+        let missing = span.position_ms(None, 0, Some(paused));
         assert!(!position_changed(false, paused, missing));
-        assert!(!position_changed(false, missing, span.position_ms(Some(ticks(800)), Some(missing))));
-        assert_eq!(span.position_ms(Some(0), Some(paused)), 0);
-        assert_eq!(span.position_ms(None, None), 0);
+        assert!(!position_changed(false, missing, span.position_ms(Some(ticks(800)), 0, Some(missing))));
+        assert_eq!(span.position_ms(Some(0), 0, Some(paused)), 0);
+        assert_eq!(span.position_ms(None, 0, None), 0);
+    }
+
+    #[test]
+    fn missing_origin_uses_only_the_current_tracks_bounds() {
+        let mut selection = TrackSelection::default();
+        let position = Some(ticks(10_800));
+        let track = watch(&mut selection, full(10, 50));
+        for span in [bounds(None, Some(50)), bounds(None, None), full(10, 50)] {
+            assert_eq!(watch(&mut selection, span), track);
+            assert_eq!(selection.bounds().position_ms(position, 0, Some(800)), 800);
+            assert_eq!(selection.bounds().duration_ms(), 40_000);
+        }
+        assert_eq!(selection.bounds().position_ms(Some(ticks(10_000)), 0, Some(800)), 0);
+        assert_ne!(watch(&mut selection, bounds(None, Some(8))), track);
+        assert_eq!(selection.bounds().position_ms(position, 0, None), 0);
+        assert_eq!(selection.bounds().position_ms(position, 0, Some(200)), 200);
     }
 
     #[test]
@@ -608,6 +646,25 @@ mod tests {
         for (offset, ms) in [(10, 13_000), (20, 11_000), (30, 11_800)] {
             let (remaining, publish, request) = readback.unwrap().observe(
                 true, Some(100 + offset), Some(ticks(ms)), deadline + Duration::from_millis(offset as u64),
+            );
+            assert!(publish);
+            assert_eq!(request, None);
+            readback = remaining;
+        }
+        assert!(readback.is_none());
+    }
+
+    #[test]
+    fn rounded_playing_seek_stops_forcing_publication_after_steady_progress() {
+        let now = Instant::now();
+        let seek = SeekPreview::new(None, Some(1), ticks(11_800), Some(100), Some(ticks(11_000)), now);
+        let (mut readback, publish, request) = seek.observe(true, Some(101), Some(ticks(12_000)), now);
+        assert!(publish);
+        assert_eq!(request, Some(1));
+        for seconds in 1..=2 {
+            let position = ticks(12_000 + seconds * 1_000);
+            let (remaining, publish, request) = readback.unwrap().observe(
+                true, Some(101 + i64::from(seconds)), Some(position), now + Duration::from_secs(seconds.into()),
             );
             assert!(publish);
             assert_eq!(request, None);

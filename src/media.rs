@@ -282,7 +282,7 @@ struct Reading {
 }
 
 struct TimelineReading {
-    relative_ticks: Option<i64>,
+    elapsed_ticks: i64,
     measured_at: Instant,
     span: TimelineSpan,
     seek_range: Option<SeekRange>,
@@ -319,13 +319,11 @@ fn read_timeline(s: &Session, playing: bool, can_seek: bool) -> TimelineReading 
     let measured_at = Instant::now();
     let mut span = TimelineSpan::new(None, None);
     let (mut position_ticks, mut timeline_stamp, mut seek_range) = (None, None, None);
-    let mut relative_ticks = None;
     if let Ok(t) = s.GetTimelineProperties() {
         position_ticks = t.Position().ok().map(|d| d.Duration);
         timeline_stamp = t.LastUpdatedTime().ok().map(|t| t.UniversalTime);
         let (start, end) = timeline_bounds(&t);
         span = TimelineSpan::new(start, end);
-        relative_ticks = position_ticks.map(|p| p.saturating_sub(start.unwrap_or(0)));
         if let (true, Some(start), Some(end)) = (can_seek, start, end) {
             seek_range = available_seek_range(&t, start, end);
         }
@@ -333,8 +331,7 @@ fn read_timeline(s: &Session, playing: bool, can_seek: bool) -> TimelineReading 
     // Playing positions are reported as of LastUpdatedTime.
     let elapsed_ticks = timeline_stamp.filter(|_| playing).map(|stamp| now_ticks().saturating_sub(stamp))
         .filter(|since| (1..6 * 3600 * 10_000_000).contains(since)).unwrap_or(0);
-    let relative_ticks = relative_ticks.map(|p| p.saturating_add(elapsed_ticks));
-    TimelineReading { relative_ticks, measured_at, span, seek_range, position_ticks, timeline_stamp }
+    TimelineReading { elapsed_ticks, measured_at, span, seek_range, position_ticks, timeline_stamp }
 }
 
 fn timeline_bounds(t: &TimelineProperties) -> (Option<i64>, Option<i64>) {
@@ -560,9 +557,10 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         }
                     }
                     let Reading { playing, title, artist, source, props, .. } = basic;
-                    let TimelineReading { relative_ticks, measured_at, span, seek_range, .. } = timeline;
+                    let TimelineReading { elapsed_ticks, measured_at, seek_range, position_ticks, .. } = timeline;
+                    let span = selection.bounds();
                     let previous = last.as_ref().filter(|_| same_track).map(|m| m.pos_at(measured_at));
-                    let pos_ms = span.position_ms(relative_ticks, previous);
+                    let pos_ms = span.position_ms(position_ticks, elapsed_ticks, previous);
                     // A player can replace a placeholder thumbnail without changing tracks.
                     let cached_art = last.as_ref().filter(|l| same_track && l.art_id != 0);
                     if properties_changed && cached_art.is_none() {
