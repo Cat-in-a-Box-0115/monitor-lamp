@@ -2,8 +2,8 @@
 // publishes a media session. Event-driven, with a 1 s resync while playing.
 
 use detent::media_watch::{
-    position_changed, read_current_timeline, rescan_delay, scan_candidates, SeekPreview, Subscriptions,
-    TimelineSpan, TrackSelection, INITIAL_ART_WAIT, SEEK_TIMEOUT,
+    position_changed, read_current_timeline, rescan_delay, scan_candidates, PendingCommands,
+    QueuedCommand, SeekPreview, Subscriptions, TimelineSpan, TrackSelection, INITIAL_ART_WAIT,
 };
 use detent::popup_seek::{Seek, SeekRange};
 use detent::wake::Wake;
@@ -99,7 +99,7 @@ impl MediaCommand {
 #[derive(Clone, Copy)]
 enum SeekTarget { RelativeMs(u32), AbsoluteTicks(i64) }
 
-static COMMANDS: OnceLock<mpsc::SyncSender<(MediaCommand, Instant)>> = OnceLock::new();
+static COMMANDS: OnceLock<mpsc::SyncSender<QueuedCommand<MediaCommand>>> = OnceLock::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SourceKind { Music, Browser, Other }
@@ -447,32 +447,33 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
         let mut fallback_cursor = 0;
         let mut discovered_revision = None;
         let mut queued = None;
-        let mut unsettled: Option<IAsyncOperation<bool>> = None;
+        let mut unsettled = PendingCommands::new();
         loop {
             // Observe and dispatch on this thread so every command sees a fresh selection
             // and successive reads contribute evidence in order.
-            let waiting = unsettled.as_ref().is_some_and(|op| {
+            unsettled.retain_unsettled(|op: &IAsyncOperation<bool>| {
                 !matches!(op.Status(), Ok(AsyncStatus::Completed | AsyncStatus::Canceled | AsyncStatus::Error))
             });
-            if !waiting { unsettled = None; }
             let manager_revision = events.manager_revision.load(Ordering::Acquire);
             if queued.is_none() { queued = commands.try_recv().ok(); }
-            if waiting {
-                while let Some((pending, _)) = queued.take_if(|(_, expires)| Instant::now() >= *expires) {
-                    pending.reject();
-                    queued = commands.try_recv().ok();
-                }
+            while let Some(pending) = queued.take_if(|pending| pending.expired(Instant::now())) {
+                pending.command.reject();
+                queued = commands.try_recv().ok();
             }
             let awaiting_preview = preview.as_ref().is_some_and(SeekPreview::awaiting_release);
             let discovery = discovered_revision != Some(manager_revision)
-                || (!waiting && !awaiting_preview && queued.is_none());
-            let command = if !waiting && !discovery { queued.take().map(|(command, _)| command) } else { None };
+                || (!awaiting_preview && queued.is_none());
             let revision = events.selection_revision.load(Ordering::Acquire);
-            let refresh_art = command.is_none() && !waiting;
-            let properties_changed = refresh_art && events.properties_changed.swap(false, Ordering::AcqRel);
-            let show_browser = crate::app().settings.lock().unwrap().show_browser_media;
             let current = (!discovery).then(|| session.as_ref().map(|s| s.source().clone())).flatten()
                 .or_else(|| mgr.GetCurrentSession().ok());
+            let command = if !discovery && !current.as_ref().is_some_and(|s| unsettled.blocks(s)) {
+                queued.take()
+            } else {
+                None
+            };
+            let refresh_art = command.is_none() && queued.is_none();
+            let properties_changed = refresh_art && events.properties_changed.swap(false, Ordering::AcqRel);
+            let show_browser = crate::app().settings.lock().unwrap().show_browser_media;
             let deadline = Instant::now() + SMTC_WAIT;
             let mut chosen = current.clone().and_then(|s| {
                 read_basic(&s, show_browser, &mut opaque_sources, deadline).map(|basic| (s, basic))
@@ -496,7 +497,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
             if let Some(command) = command.filter(|_| chosen.is_none()) {
                 // A failed metadata read cannot authorize a command. Let discovery
                 // recover the selection without clearing its retained timeline evidence.
-                command.reject();
+                command.command.reject();
                 discovered_revision = None;
                 continue;
             }
@@ -540,19 +541,21 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                             basic.playing, timeline.timeline_stamp, timeline.position_ticks, Instant::now(),
                         );
                     }
-                    if let Some(command) = command {
+                    if let Some(pending) = command {
+                        let command = pending.command;
                         // A notification during the read can make this sample stale.
                         if !selection.allows(command.expected_track()) || Instant::now() >= deadline
                             || events.manager_revision.load(Ordering::Acquire) != manager_revision
                             || events.selection_revision.load(Ordering::Acquire) != revision
                             || timeline_revision() != timeline_before
+                            || pending.expired(Instant::now())
                         {
                             command.reject();
                         } else {
                             match dispatch_command(&s, &timeline, command, &mut preview) {
                                 Dispatch::Rejected => command.reject(),
                                 Dispatch::Accepted => {}
-                                Dispatch::Unknown(operation) => unsettled = Some(operation),
+                                Dispatch::Unknown(operation) => unsettled.remember(s, operation),
                             }
                         }
                     }
@@ -621,19 +624,19 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                 }
             }
 
-            if let Some((pending, _)) = queued.filter(|_| !waiting) {
+            if let Some(pending) = queued.filter(|_| discovery) {
                 if events.manager_revision.load(Ordering::Acquire) != manager_revision {
                     // A command waiting on discovery gets one pass, even if the
                     // manager keeps switching sessions.
-                    pending.reject();
+                    pending.command.reject();
                     queued = None;
                 }
                 continue;
             }
             if command.is_some() { continue; }
             let playing = last.as_ref().is_some_and(|m| m.playing);
-            let mut delay = rescan_delay(Instant::now(), playing, art_pending_until, retry_art_at.filter(|_| !waiting));
-            if preview.as_ref().is_some_and(SeekPreview::awaiting_release) || (waiting && queued.is_some()) {
+            let mut delay = rescan_delay(Instant::now(), playing, art_pending_until, retry_art_at.filter(|_| refresh_art));
+            if preview.as_ref().is_some_and(SeekPreview::awaiting_release) || queued.is_some() {
                 delay = delay.min(Duration::from_millis(100));
             }
             events.wake.wait(delay);
@@ -667,7 +670,7 @@ pub fn seek_popup(seek: Seek) -> bool {
 }
 
 fn queue_command(command: MediaCommand) -> bool {
-    if COMMANDS.get().is_some_and(|tx| tx.try_send((command, Instant::now() + SEEK_TIMEOUT)).is_ok()) {
+    if COMMANDS.get().is_some_and(|tx| tx.try_send(QueuedCommand::new(command, Instant::now())).is_ok()) {
         refresh();
         true
     } else {
@@ -710,7 +713,7 @@ fn dispatch_command(s: &Session, reading: &TimelineReading, command: MediaComman
         }
         None => {
             // Cancel is a request. Keep the operation until it reaches a
-            // terminal status, then read the player before sending another.
+            // terminal status before sending another to this session.
             let _ = operation.Cancel();
             (Dispatch::Unknown(operation), started)
         }

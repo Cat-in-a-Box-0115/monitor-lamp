@@ -97,6 +97,39 @@ impl<S: Clone + Eq> TrackSelection<S> {
     }
 }
 
+/// A timed-out operation still owns its session until the operation settles.
+pub struct PendingCommands<S, O>(Vec<(S, O)>);
+
+impl<S: Eq, O> PendingCommands<S, O> {
+    pub fn new() -> Self { Self(Vec::new()) }
+
+    pub fn blocks(&self, session: &S) -> bool {
+        self.0.iter().any(|(source, _)| source == session)
+    }
+
+    pub fn remember(&mut self, session: S, operation: O) {
+        self.0.push((session, operation));
+    }
+
+    pub fn retain_unsettled(&mut self, mut is_unsettled: impl FnMut(&O) -> bool) {
+        self.0.retain(|(_, operation)| is_unsettled(operation));
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct QueuedCommand<C> {
+    pub command: C,
+    expires: Instant,
+}
+
+impl<C> QueuedCommand<C> {
+    pub fn new(command: C, now: Instant) -> Self {
+        Self { command, expires: now + SEEK_TIMEOUT }
+    }
+
+    pub fn expired(&self, now: Instant) -> bool { now >= self.expires }
+}
+
 /// Re-read a timeline once if a notification arrived during the first read.
 /// The caller checks the returned revision again immediately before dispatch.
 pub fn read_current_timeline<T>(revision: impl Fn() -> u64, mut read: impl FnMut() -> T) -> (T, u64) {
@@ -269,6 +302,34 @@ mod tests {
             assert!(!selection.allows(None));
             assert_ne!(watch(&mut selection, span), replacement);
         }
+    }
+
+    #[test]
+    fn unsettled_commands_block_only_their_own_session_until_terminal() {
+        let mut pending = PendingCommands::new();
+        pending.remember(1, Some(false)); // Started
+        assert!(!pending.blocks(&2));
+        pending.remember(2, None); // Status could not be read
+        pending.remember(3, Some(true)); // Terminal
+        pending.retain_unsettled(|status| *status != Some(true));
+        assert!(pending.blocks(&1));
+        assert!(pending.blocks(&2));
+        assert!(!pending.blocks(&3));
+
+        pending.retain_unsettled(Option::is_none);
+        assert!(!pending.blocks(&1));
+        assert!(pending.blocks(&2));
+    }
+
+    #[test]
+    fn a_command_keeps_its_deadline_through_selection_refresh() {
+        let now = Instant::now();
+        let mut selection = TrackSelection::default();
+        let queued = QueuedCommand::new(watch(&mut selection, full(10, 50)), now);
+        assert!(!queued.expired(now + Duration::from_millis(1_999)));
+        watch(&mut selection, full(11, 51));
+        assert!(selection.allows(Some(queued.command)));
+        assert!(queued.expired(now + SEEK_TIMEOUT));
     }
 
     #[test]
