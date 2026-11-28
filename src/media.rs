@@ -498,11 +498,19 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         retry_art_at = None;
                         art_pending_until = Some(Instant::now() + INITIAL_ART_WAIT);
                     }
+                    let span = selection.bounds();
+                    let rate = if basic.playing { basic.rate.unwrap_or(1.0) } else { 0.0 };
+                    let clock = timeline.clock(span, rate, timeline_clock);
+                    timeline_clock = Some(clock);
                     let mut publish_seek = false;
                     let mut seek_readback = None;
                     if let Some(seek) = preview.take() {
+                        let now = timeline.measured_at;
+                        let sampled_ms = clock.playback.position_at(now);
+                        let published_ms = delivered.as_ref().map_or(sampled_ms, |m| m.pos_at(now));
                         (preview, publish_seek, seek_readback) = seek.observe(
-                            basic.playing, basic.rate, timeline.timeline_stamp, timeline.position_ticks, timeline.measured_at,
+                            basic.playing, basic.rate, timeline.timeline_stamp, timeline.position_ticks, now,
+                            (published_ms, sampled_ms),
                         );
                     }
                     if let Some(pending) = command {
@@ -523,12 +531,8 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                             }
                         }
                     }
-                    let Reading { playing, rate, title, artist, source, props, .. } = basic;
+                    let Reading { playing, title, artist, source, props, .. } = basic;
                     let TimelineReading { measured_at, seek_range, .. } = timeline;
-                    let span = selection.bounds();
-                    let rate = if playing { rate.unwrap_or(1.0) } else { 0.0 };
-                    let clock = timeline.clock(span, rate, timeline_clock);
-                    timeline_clock = Some(clock);
                     // A player can replace a placeholder thumbnail without changing tracks.
                     let cached_art = last.as_ref().filter(|l| same_track && l.art_id != 0);
                     if properties_changed && cached_art.is_none() {
