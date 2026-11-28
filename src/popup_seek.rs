@@ -71,11 +71,16 @@ impl Scrubber {
     pub fn update(&mut self, timeline: Option<Timeline>, confirmed: Option<u64>) {
         self.current = timeline.filter(|t| t.track_id != 0);
         if self.current.is_none() { self.cancel(); }
-        if let Some(preview) = self.pending {
-            if confirmed == Some(preview.seek.request_id) || self.current.is_none_or(|t| t.track_id != preview.seek.track_id) {
-                self.pending = None;
+        self.pending = self.pending.and_then(|mut preview| {
+            let timeline = self.current.filter(|t| {
+                t.track_id == preview.seek.track_id && confirmed != Some(preview.seek.request_id)
+            })?;
+            if preview.clock.rate != timeline.clock.rate {
+                let at = timeline.clock.at.max(preview.clock.at);
+                preview.clock = PlaybackClock { position_ms: preview.clock.position_at(at), at, rate: timeline.clock.rate };
             }
-        }
+            Some(preview)
+        });
     }
 
     pub fn visible(&self) -> bool { self.current.is_some() }
@@ -175,6 +180,30 @@ mod tests {
         let rejected = seek.release(3990, now).unwrap();
         seek.reject(rejected.request_id);
         assert_eq!(seek.display(now), Some((range, 2990)));
+    }
+
+    #[test]
+    fn pending_preview_holds_through_buffering_and_resumes_at_the_new_rate() {
+        let released = Instant::now();
+        let range = ms_range(0, 6000);
+        let initial = Timeline { track_id: 1, range, clock: clock(1000, 1.0, released) };
+        let mut seek = Scrubber::default();
+        seek.update(Some(initial), None);
+        seek.start();
+        let request = seek.release(3000, released).unwrap();
+
+        let stalled = released + Duration::from_millis(100);
+        let resumed = released + Duration::from_millis(1900);
+        seek.update(Some(Timeline { clock: clock(1100, 0.0, stalled), ..initial }), None);
+        assert_eq!(seek.display(stalled), Some((range, 3100)));
+        assert_eq!(seek.display(resumed), Some((range, 3100)));
+
+        seek.update(Some(Timeline { clock: clock(1100, 2.0, resumed), ..initial }), None);
+        assert_eq!(seek.display(resumed), Some((range, 3100)));
+        let readback = resumed + Duration::from_millis(50);
+        assert_eq!(seek.display(readback), Some((range, 3200)));
+        seek.update(Some(Timeline { clock: clock(2980, 2.0, readback), ..initial }), Some(request.request_id));
+        assert_eq!(seek.display(readback), Some((range, 2980)));
     }
 
     #[test]
