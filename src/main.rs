@@ -1,6 +1,5 @@
 #![windows_subsystem = "windows"]
 
-#[cfg(windows)]
 mod capture;
 mod companion;
 mod knob;
@@ -10,20 +9,18 @@ mod popup;
 mod tray;
 mod ui_callbacks;
 
-use platform::{desktop, focus, hooks, stats};
+use platform::{audio, desktop, focus, hooks, stats};
 #[cfg(windows)]
-use platform::{audio, display, media};
+use platform::{display, media};
 #[cfg(all(windows, feature = "experimental-ble"))]
 use platform::knob_ble;
 
 slint::include_modules!();
 
-#[cfg(windows)]
 use capture::ScreenSync;
 use detent::backlight::{Readback, Write};
 use detent::circadian;
 use detent::flow::{self, FlowPlayer};
-#[cfg(windows)]
 use detent::lamp;
 use detent::lamp::{Lamp, State};
 use detent::album_colour::AlbumColour;
@@ -56,7 +53,6 @@ const FLOWS: &[(&str, &[u32])] = &[
 ];
 const SMOOTH_LABELS: [&str; 11] =
     ["Instant", "Very fast", "Fast", "Fast", "Balanced", "Balanced", "Smooth", "Smooth", "Very smooth", "Very smooth", "Ambient"];
-#[cfg(windows)]
 const SYNC_IDLE: &str = "";
 
 struct App {
@@ -64,7 +60,6 @@ struct App {
     settings_writer: settings::Writer,
     lamp: Arc<Lamp>,
     flow: Arc<FlowPlayer>,
-    #[cfg(windows)]
     sync: Arc<ScreenSync>,
     album: Mutex<AlbumColour>,
     ui: slint::Weak<AppWindow>,
@@ -85,26 +80,8 @@ struct App {
     send_bg_bright: Arc<Latest<u32>>,
     send_backlight: Arc<Latest<Write<'static>>>,
     backlight_readback: Mutex<Readback>,
-    #[cfg(windows)]
     dry_run: bool,
 }
-
-impl App {
-    fn sync_running(&self) -> bool {
-        #[cfg(windows)]
-        return self.sync.running();
-        #[cfg(target_os = "macos")]
-        false
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn start_sync(ui: &AppWindow) {
-    ui.set_sync_hex("Screen sync is unavailable on macOS.".into());
-}
-
-#[cfg(target_os = "macos")]
-fn stop_sync(_: &AppWindow) {}
 
 static APP: OnceLock<App> = OnceLock::new();
 
@@ -190,7 +167,7 @@ fn remember_state(s: &State) {
 /// Reads the lamp for the window and popup, unless screen sync or a flow is streaming to it
 pub(crate) fn refresh_shown_state() {
     let a = app();
-    if !a.sync_running() && !a.lamp.streaming() {
+    if !a.sync.running() && !a.lamp.streaming() {
         poll_state();
     }
 }
@@ -325,7 +302,6 @@ fn off_now(reason: &str) {
         return;
     }
     a.flow.stop();
-    #[cfg(windows)]
     a.sync.stop();
     a.album.lock().unwrap().stop();
     let sent = a.lamp.off_now(true, FADE_OFF_MS); // whole lamp, backlight included
@@ -463,7 +439,7 @@ fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
         ui.set_main_tint(kelvin_color(r.ct as u32));
     }
     ui.set_bg_on(r.bg_power);
-    if !a.sync_running() && !a.flow.running() {
+    if !a.sync.running() && !a.flow.running() {
         show_bg_color(ui, r.bg_rgb);
     }
     poll_state();
@@ -530,7 +506,17 @@ fn show_monitor(b: Option<u8>) {
     });
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+fn show_volume(volume: Option<(u8, bool)>) {
+    let _ = app().popup.upgrade_in_event_loop(move |popup| {
+        popup.set_has_volume(volume.is_some());
+        if let Some((level, muted)) = volume {
+            popup.set_volume(level.into());
+            popup.set_volume_muted(muted);
+        }
+    });
+}
+
 fn show_mic(state: Option<detent::microphone::MicState>) {
     ui_do(move |_| {
         if let Some(p) = app().popup.upgrade() {
@@ -640,7 +626,7 @@ fn apply_state(ui: &AppWindow, s: &State) {
     }
     ui.set_bg_on(s.bg_power);
     ui.set_bg_bright(s.bg_bright as f32);
-    if !a.sync_running() && !a.flow.running() && !a.album.lock().unwrap().running() {
+    if !a.sync.running() && !a.flow.running() && !a.album.lock().unwrap().running() {
         show_bg_color(ui, s.bg_rgb);
     }
     refresh_album_power(ui);
@@ -762,7 +748,6 @@ fn apply_loaded_settings(ui: &AppWindow) {
     *a.circ_last.lock().unwrap() = (None, None);
     a.lamp.configure(&st.ip, &st.token);
     a.flow.set_speed(st.flow_speed);
-    #[cfg(windows)]
     a.sync.smoothing.store(st.sync_smoothing, Ordering::Relaxed);
     if desktop::is_installed() && !a.settings.lock().unwrap().recovering() {
         apply_autostart(ui, st.open_at_login);
@@ -817,7 +802,7 @@ fn restore_flow(request: Request<'static>) {
     ui_do(move |ui| {
         request.for_output(Output::Back).run(|| {
             let a = app();
-            a.flow.resume(&settings(), ui.get_mode() == 3 || a.sync_running());
+            a.flow.resume(&settings(), ui.get_mode() == 3 || a.sync.running());
         });
     });
 }
@@ -915,15 +900,20 @@ fn stop_flow(ui: &AppWindow) {
     }
 }
 
-#[cfg(windows)]
 fn start_sync(ui: &AppWindow) {
     let a = app();
     stop_album(ui);
-    if a.sync_running() {
+    if a.sync.running() {
         return;
     }
-    stop_flow(ui);
     ui.set_mode(2);
+    #[cfg(target_os = "macos")]
+    if let Err(error) = platform::capture::preflight() {
+        ui.set_sync_error(error.into());
+        return;
+    }
+    ui.set_sync_error("".into());
+    stop_flow(ui);
     ensure_bg_on(ui);
     a.sync.start(a.lamp.clone(), a.dry_run, |run, f| {
         ui_do(move |ui| {
@@ -934,17 +924,23 @@ fn start_sync(ui: &AppWindow) {
                 ui.set_sync_rate(format!("{} updates/s", f.rate).into());
             });
         });
+    }, |run, error| {
+        log(&format!("screen sync: {error}"));
+        ui_do(move |ui| {
+            if app().sync.is_current(&run) {
+                stop_sync(ui);
+                ui.set_sync_error(error.into());
+            }
+        });
     });
     ui.set_sync_running(true);
 }
 
-#[cfg(windows)]
 fn stop_sync(ui: &AppWindow) {
     let a = app();
-    if !a.sync_running() {
+    if !ui.get_sync_running() {
         return;
     }
-    #[cfg(windows)]
     a.sync.stop();
     ui.set_sync_running(false);
     ui.set_sync_hex("not running".into());
@@ -1046,14 +1042,13 @@ fn show_window(ui: &AppWindow) {
     app().visible.store(true, Ordering::Relaxed);
     desktop::activate_window(ui.window());
     show_circadian(ui);
-    if !app().sync_running() {
+    if !app().sync.running() {
         poll_state();
     }
 }
 
 fn quit() {
     log("quit by user");
-    #[cfg(windows)]
     app().sync.stop();
     app().flow.stop();
     let _ = slint::quit_event_loop();
@@ -1144,7 +1139,7 @@ fn scheduler() {
                 || a.settings.lock().unwrap().circadian.pause_until.is_some_and(|until| unix_now() >= until) {
                 apply_circadian();
             }
-            if tick % 10 == 0 && a.visible.load(Ordering::Relaxed) && !a.sync_running() && !a.lamp.streaming() {
+            if tick % 10 == 0 && a.visible.load(Ordering::Relaxed) && !a.sync.running() && !a.lamp.streaming() {
                 poll_state();
             }
         }
@@ -1249,7 +1244,6 @@ fn main() {
         }
     });
 
-    #[cfg(windows)]
     let sync = ScreenSync::new(st.sync_smoothing);
     let flow = FlowPlayer::new(lamp.clone());
     let (on_at_login, start_hidden, backlight_with_main) = (st.on_at_login, st.start_hidden, st.backlight_with_main);
@@ -1264,7 +1258,6 @@ fn main() {
         }),
         lamp,
         flow,
-        #[cfg(windows)]
         sync,
         album: Mutex::new(AlbumColour::default()),
         ui: ui.as_weak(),
@@ -1285,7 +1278,6 @@ fn main() {
         send_bg_bright,
         send_backlight,
         backlight_readback: Mutex::new(Readback::default()),
-        #[cfg(windows)]
         dry_run: std::env::var_os("LAMP_DRY_RUN").is_some(),
     });
 
@@ -1310,7 +1302,6 @@ fn main() {
         on_knob,
         #[cfg(windows)]
         show_monitor,
-        #[cfg(windows)]
         show_mic,
         |status| ui_do(move |ui| ui.set_ble_status(status.into())),
     );

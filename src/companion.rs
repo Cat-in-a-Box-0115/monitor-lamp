@@ -2,13 +2,11 @@
 // front) and keeps it flowing over the link; carries out what the knob asks the PC to do.
 // The snapshot always holds the latest state, so a (re)connected knob gets everything at once.
 
-#[cfg(windows)]
 use crate::audio::{self, Cmd};
 use crate::knob::{self, FwEvent, Out, Outbox, Transport};
 #[cfg(windows)]
 use crate::media::{self, Media, ART_KNOB};
 use crate::stats::Sampler;
-#[cfg(windows)]
 use crate::logging::log;
 use detent::apps::{self, AppRule};
 use detent::link::Snapshot;
@@ -16,7 +14,6 @@ use detent::link::Snapshot;
 use detent::link::nothing_playing;
 #[cfg(windows)]
 use detent::lyrics::{self, Found, TrackKey, Tracker};
-#[cfg(windows)]
 use detent::microphone::{MicCommand, MicState};
 use detent::protocol::{Msg, DIAL_SURFACE, MAX_APP, MODE_BRUSH_UNDO, MODE_SURFACE_DIAL};
 use std::sync::mpsc::{self, Receiver};
@@ -71,7 +68,6 @@ struct Companion {
     #[cfg(windows)]
     lyrics_wake: SyncSender<()>,
     connection: Arc<Mutex<Connection>>,
-    #[cfg(windows)]
     audio: audio::Commands,
     #[cfg(windows)]
     display: Sender<u8>,
@@ -412,7 +408,6 @@ fn from_knob(m: Msg, rest: &(dyn Fn(Msg) + Send)) {
         Msg::SetAppVolume { id, vol, muted } => {
             co.audio.send(Cmd::App { id, vol, muted });
         }
-        #[cfg(windows)]
         Msg::SetMic { muted } => {
             log(&format!("knob: mic {}", if muted { "muted" } else { "on" }));
             co.audio.send(Cmd::Mic(MicCommand::Set(muted)));
@@ -434,7 +429,7 @@ fn from_knob(m: Msg, rest: &(dyn Fn(Msg) + Send)) {
             _ => {}
         },
         #[cfg(target_os = "macos")]
-        Msg::SetAppVolume { .. } | Msg::SetMic { .. } | Msg::SetMonitor { .. } | Msg::Seek { .. } | Msg::MediaControl { .. } => {}
+        Msg::SetAppVolume { .. } | Msg::SetMonitor { .. } | Msg::Seek { .. } | Msg::MediaControl { .. } => {}
         m => rest(m),
     }
 }
@@ -450,7 +445,6 @@ pub fn start(
     on_knob: impl Fn(Msg) + Send + 'static,
     #[cfg(windows)]
     show_monitor: impl Fn(Option<u8>) + Send + 'static,
-    #[cfg(windows)]
     show_mic: impl Fn(Option<MicState>) + Send + 'static,
     show_ble_status: impl Fn(String) + Send + 'static,
 ) {
@@ -475,7 +469,6 @@ pub fn start(
                     s.stats = None;
                 }
             }
-            #[cfg(windows)]
             if let Some(co) = C.get() { co.audio.refresh_mixer(); }
             let _ = ticker_wake.try_send(());
             on_conn(transport);
@@ -483,7 +476,6 @@ pub fn start(
         show_ble_status,
     );
     // These report from their own threads, possibly before C is set, so they use their own handles
-    #[cfg(windows)]
     let audio = audio::start({
         let connection = connection.clone();
         move || connection.lock().unwrap().active()
@@ -492,18 +484,24 @@ pub fn start(
         move |generation, a| {
             let state = connection.lock().unwrap();
             if state.active() != Some(generation) { return; }
-            let (apps, mic) = (Msg::AudioApps(a.apps), Msg::Mic { muted: a.mic });
+            #[cfg(windows)]
+            let apps = Msg::AudioApps(a.apps);
+            let mic = Msg::Mic { muted: a.mic };
             {
                 let mut s = snap.lock().unwrap();
-                s.apps = Some(apps.clone());
+                #[cfg(windows)]
+                { s.apps = Some(apps.clone()); }
                 s.mic = Some(mic.clone());
             }
+            #[cfg(windows)]
             let _ = tx.send(Out::Msg(apps));
             let _ = tx.send(Out::Msg(mic));
         }
     }, {
         let (snap, tx) = (snap.clone(), tx.clone());
         move |volume| {
+            #[cfg(target_os = "macos")]
+            crate::show_volume(volume);
             let m = Msg::Volume {
                 value: volume.map(|(value, _)| value),
                 muted: volume.is_some_and(|(_, muted)| muted),
@@ -534,13 +532,11 @@ pub fn start(
         #[cfg(windows)]
         melodia: Mutex::new(lyrics::MelodiaIndex::default()),
         connection,
-        #[cfg(windows)]
         audio,
         #[cfg(windows)]
         display,
         focus: Mutex::new(Focus::default()),
     });
-    #[cfg(windows)]
     c().audio.refresh_mixer();
     #[cfg(windows)]
     media::start(move |m| on_media(m, &show_media));
@@ -591,7 +587,13 @@ pub fn set_monitor(pct: u8) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "macos")]
+pub fn set_volume(pct: u8) {
+    if let Some(co) = C.get() {
+        co.audio.send(Cmd::Output(pct));
+    }
+}
+
 pub fn toggle_mic(endpoint: String) {
     if let Some(co) = C.get() {
         co.audio.send(Cmd::Mic(MicCommand::Toggle { endpoint }));

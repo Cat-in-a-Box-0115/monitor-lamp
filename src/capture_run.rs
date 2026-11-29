@@ -45,6 +45,10 @@ impl CaptureRuns {
         }
     }
 
+    pub fn is_current(&self, run: &Run) -> bool {
+        self.0.lock().unwrap().as_ref().is_some_and(|current| current.same_as(run))
+    }
+
     pub fn active(&self) -> bool {
         self.0.lock().unwrap().as_ref().is_some_and(Run::active)
     }

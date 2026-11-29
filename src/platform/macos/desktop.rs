@@ -16,6 +16,8 @@ extern "C" {
 
 pub fn init() {
     unsafe { detent_app_init() };
+    // Winit sets the activation policy while processing applicationDidFinishLaunching.
+    slint::Timer::single_shot(Duration::ZERO, || unsafe { detent_app_init() });
 }
 
 pub(super) fn with_view<T>(window: &slint::Window, f: impl FnOnce(*mut c_void) -> T) -> Option<T> {
@@ -133,6 +135,14 @@ pub fn single_instance(on_show: impl Fn() + Send + 'static) -> bool {
         log(&format!("single instance: {error}"));
         false
     })
+}
+
+/// Takes ownership of a NUL-terminated UTF-8 string allocated by the native layer.
+pub(super) unsafe fn take_string(text: *mut c_char) -> Option<String> {
+    if text.is_null() { return None; }
+    let value = CStr::from_ptr(text).to_string_lossy().into_owned();
+    libc::free(text.cast());
+    Some(value)
 }
 
 /// Native paths are returned as malloc-owned bytes to preserve their filesystem encoding.

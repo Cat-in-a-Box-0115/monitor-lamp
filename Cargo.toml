@@ -31,7 +31,6 @@ slint = { version = "1", default-features = false, features = [
     "raw-window-handle-06",
 ] }
 raw-window-handle = "0.6"
-tray-icon = "0.21"
 serialport = { version = "4", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -49,6 +48,7 @@ ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+tray-icon = "0.21"
 windows-core = "0.58"
 
 [target.'cfg(windows)'.dependencies.windows]

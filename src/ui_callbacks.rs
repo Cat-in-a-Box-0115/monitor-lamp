@@ -220,7 +220,7 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
     let u = w.clone();
     ui.on_sync_clicked(move || {
         let ui = u.unwrap();
-        if app().sync_running() { stop_sync(&ui) } else { start_sync(&ui) }
+        if app().sync.running() { stop_sync(&ui) } else { start_sync(&ui) }
     });
 
     ui.set_mode_names(ModelRc::new(VecModel::from_iter(TURN_MODES.iter().filter(|mode| !cfg!(target_os = "macos") || mode.code != detent::protocol::MODE_SURFACE_DIAL).map(|mode| mode.label.into()))));
@@ -290,7 +290,6 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
         match key.as_str() {
             "flowSpeed" => app().flow.set_speed(n),
             "syncSmoothing" => {
-                #[cfg(windows)]
                 app().sync.smoothing.store(n, Ordering::Relaxed);
                 ui.set_sync_smooth_label(SMOOTH_LABELS[n.min(10) as usize].into());
             }
@@ -514,7 +513,8 @@ pub(super) fn wire_popup(p: &Popup, ui: &AppWindow) {
     p.on_open_window(open);
     #[cfg(windows)]
     p.on_screen_moved(|v| companion::set_monitor(v.round().clamp(0.0, 100.0) as u8));
-    #[cfg(windows)]
+    #[cfg(target_os = "macos")]
+    p.on_volume_moved(|v| companion::set_volume(v.round().clamp(0.0, 100.0) as u8));
     p.on_mic_toggle(|endpoint| companion::toggle_mic(endpoint.to_string()));
     #[cfg(windows)]
     p.on_seek_start(popup::start_seek);

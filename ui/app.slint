@@ -349,6 +349,9 @@ export component Popup inherits Window {
     in property <string> knob-text: "no knob";
     in property <string> mic-endpoint;
     in property <bool> mic-muted;
+    in property <bool> has-volume;
+    in property <bool> volume-muted;
+    in-out property <float> volume;
     in property <bool> has-screen;
     in property <bool> native-mac;
     in-out property <float> screen: 50;
@@ -357,6 +360,7 @@ export component Popup inherits Window {
     callback bg-toggled(bool);
     callback bg-options();
     callback screen-moved(float);
+    callback volume-moved(float);
     callback auto-clicked();
     callback auto-pause();
     callback bright-moved(float);
@@ -432,6 +436,26 @@ export component Popup inherits Window {
                         moved(v) => { root.screen-moved(v); }
                     }
                 }
+            }
+
+            if root.native-mac && root.has-volume: VerticalLayout {
+                Rectangle { height: 12px; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Muted { text: "volume"; font-size: 11px; width: 48px; vertical-alignment: center; }
+                    Fader {
+                        keyboard: true;
+                        minimum: 0;
+                        maximum: 100;
+                        value <=> root.volume;
+                        text: root.volume-muted ? "muted" : round(root.volume) + "%";
+                        moved(v) => { root.volume-moved(v); }
+                    }
+                }
+            }
+            if root.native-mac && !root.has-volume: Muted {
+                text: "Volume control unavailable for this output";
+                font-size: 11px;
             }
 
             if root.media-track != 0: VerticalLayout {
@@ -517,6 +541,7 @@ export component Popup inherits Window {
                 spacing: 10px;
                 Muted { text: root.knob-text; font-size: 11px; }
                 Rectangle { }
+                if root.native-mac && root.mic-endpoint == "": Muted { text: "mic unavailable"; font-size: 11px; }
                 if root.mic-endpoint != "": Word {
                     keyboard: true;
                     text: root.mic-muted ? "mic muted" : "mic on";
@@ -584,6 +609,7 @@ export component AppWindow inherits Window {
     in property <color> sync-color: #3a3631;
     in property <string> sync-hex: "not running";
     in property <string> sync-rate;
+    in property <string> sync-error;
     in-out property <float> sync-smooth: 3;
     in property <string> sync-smooth-label: "Fast";
 
@@ -902,6 +928,10 @@ export component AppWindow inherits Window {
                         released(v) => { root.set-number("syncSmoothing", v, true); }
                     }
                 }
+            }
+            if root.mode == 2 && root.sync-error != "": Muted {
+                text: root.sync-error;
+                wrap: word-wrap;
             }
             if root.mode == 3: Muted {
                 text: root.bg-on ? "Holds the last colour while paused or without artwork." : "Turn on the backlight to follow album art.";

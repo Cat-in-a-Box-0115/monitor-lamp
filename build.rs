@@ -11,10 +11,19 @@ fn main() {
         res.compile().expect("resource compile failed");
     }
     if target == "macos" {
-        let desktop = "src/platform/macos/desktop.m";
-        println!("cargo:rerun-if-changed={desktop}");
-        cc::Build::new().file(desktop).flag("-fobjc-arc").compile("detent_macos");
-        for framework in ["AppKit", "CoreGraphics", "UniformTypeIdentifiers"] {
+        let sources = ["desktop", "capture", "audio", "tray"];
+        let mut build = cc::Build::new();
+        build.flag("-fobjc-arc");
+        for source in sources {
+            let path = format!("src/platform/macos/{source}.m");
+            println!("cargo:rerun-if-changed={path}");
+            build.file(path);
+        }
+        build.compile("detent_macos");
+        for framework in [
+            "AppKit", "CoreGraphics", "UniformTypeIdentifiers", "ScreenCaptureKit", "CoreMedia",
+            "CoreVideo", "CoreAudio", "AudioToolbox",
+        ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }
