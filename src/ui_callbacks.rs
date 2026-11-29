@@ -534,7 +534,7 @@ pub(super) fn wire_popup(p: &Popup, ui: &AppWindow) {
         let ui = app().ui.unwrap();
         if ui.get_knob_wired() && !ui.get_fw_busy() && !ui.get_setup_busy() {
             ui.set_fw_busy(true);
-            thread::spawn(update_firmware);
+            update_firmware();
         }
     });
 

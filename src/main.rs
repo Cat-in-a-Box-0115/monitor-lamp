@@ -527,21 +527,28 @@ fn show_mic(state: Option<detent::microphone::MicState>) {
     });
 }
 
-/// "update firmware": pick the knob's app .bin, check it, send it, and show how it goes
+/// Pin the wired session before opening the picker. Validation and transfer run on a worker.
 fn update_firmware() {
+    let Some(generation) = companion::update_target() else {
+        return ui_do(|ui| {
+            ui.set_fw_result("Wait for the knob to connect.".into());
+            ui.set_fw_busy(false);
+        });
+    };
+    desktop::pick_firmware(move |path| match path {
+        Some(path) => transfer_firmware(path, generation),
+        None => ui_do(|ui| ui.set_fw_busy(false)),
+    });
+}
+
+fn transfer_firmware(path: std::path::PathBuf, generation: u64) {
     use std::io::Read as _;
     let say = |t: String, busy: bool| ui_do(move |ui| {
         ui.set_fw_result(t.into());
         ui.set_fw_busy(busy);
     });
-    let Some(generation) = companion::update_target() else {
-        return say("Wait for the knob to connect.".into(), false);
-    };
-    let Some(path) = desktop::pick_firmware() else {
-        return ui_do(|ui| ui.set_fw_busy(false));
-    };
     let mut image = Vec::new();
-    let result = std::fs::File::open(&path)
+    let result = std::fs::File::open(path)
         .and_then(|file| file.take(detent::fw::SLOT_SIZE as u64 + 1).read_to_end(&mut image));
     if let Err(e) = result {
         return say(format!("Couldn’t read the file: {e}"), false);

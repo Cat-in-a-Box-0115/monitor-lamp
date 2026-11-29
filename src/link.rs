@@ -1,7 +1,8 @@
 //! One connection to the knob over any byte stream (USB serial now, BLE later): HELLO plus a full snapshot on
 //! connect, then live messages. The port scanning and reconnect loop live in the app (`knob.rs`).
 
-use crate::protocol::{encode, Decoder, Msg, FW_CHUNK, FW_DONE, FW_OK, PROTO_VER};
+use crate::protocol::{encode, Decoder, Msg, CAP_BACKLIGHT_CONTROL, CAP_DIAL_MODE, CAP_FW_BUILD_DIGEST,
+    CAP_MEDIA_EXT, CAP_SURFACE_DIAL, CAP_USB_RESUME, FW_CHUNK, FW_DONE, FW_OK, PROTO_VER};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::Arc;
@@ -79,10 +80,11 @@ impl<T: Read + Write> Session<T> {
     /// Opens a session by sending only Detent's HELLO.
     pub fn new(io: T) -> io::Result<Self> {
         let mut s = Session { io, dec: Decoder::new(), peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
-        s.send(&Msg::Hello { proto: PROTO_VER, version: env!("CARGO_PKG_VERSION").into(),
-            caps: crate::protocol::CAP_MEDIA_EXT | crate::protocol::CAP_DIAL_MODE | crate::protocol::CAP_SURFACE_DIAL
-                | crate::protocol::CAP_USB_RESUME | crate::protocol::CAP_FW_BUILD_DIGEST
-                | crate::protocol::CAP_BACKLIGHT_CONTROL })?;
+        let mut caps = CAP_DIAL_MODE | CAP_USB_RESUME | CAP_FW_BUILD_DIGEST | CAP_BACKLIGHT_CONTROL;
+        if !cfg!(target_os = "macos") {
+            caps |= CAP_MEDIA_EXT | CAP_SURFACE_DIAL;
+        }
+        s.send(&Msg::Hello { proto: PROTO_VER, version: env!("CARGO_PKG_VERSION").into(), caps })?;
         Ok(s)
     }
 
@@ -458,7 +460,10 @@ mod tests {
     #[test]
     fn session_sends_hello_then_snapshot() {
         let mut s = Session::new(Pipe::default()).unwrap();
-        assert_eq!(sent(&s.io).len(), 1);
+        let caps = if cfg!(target_os = "macos") { 0x6a00 } else { 0x7b00 };
+        assert_eq!(sent(&s.io), vec![Msg::Hello {
+            proto: PROTO_VER, version: env!("CARGO_PKG_VERSION").into(), caps,
+        }]);
         let peer = hello(PROTO_VER);
         s.io.inp.extend(encode(&peer));
         let log = Msg::Log("Knob USB link ready".into());

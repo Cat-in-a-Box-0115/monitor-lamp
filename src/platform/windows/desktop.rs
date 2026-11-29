@@ -375,6 +375,6 @@ fn prepare_native_window(attempt: u32) {
 }
 
 
-pub fn pick_firmware() -> Option<PathBuf> {
-    pick_file("Knob firmware", &[("Knob firmware (*.bin)", "*.bin")])
+pub fn pick_firmware(done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
+    std::thread::spawn(move || done(pick_file("Knob firmware", &[("Knob firmware (*.bin)", "*.bin")])));
 }

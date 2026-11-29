@@ -162,8 +162,9 @@ pub(super) unsafe fn take_path(path: *mut c_char) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_vec(bytes)))
 }
 
-pub fn pick_firmware() -> Option<PathBuf> {
-    unsafe { take_path(detent_pick_file(c"Knob firmware".as_ptr(), c"bin".as_ptr(), false)) }
+pub fn pick_firmware(done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
+    let path = unsafe { take_path(detent_pick_file(c"Knob firmware".as_ptr(), c"bin".as_ptr(), false)) };
+    std::thread::spawn(move || done(path));
 }
 
 pub fn pick_app() -> Option<PathBuf> {
