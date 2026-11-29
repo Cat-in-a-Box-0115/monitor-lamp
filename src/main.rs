@@ -1318,8 +1318,6 @@ fn main() {
     hooks::start(on_hook);
     scheduler();
     companion::start(
-        #[cfg(windows)]
-        |m| ui_do(move |ui| show_media(ui, m)),
         |up| ui_do(move |ui| show_knob(ui, up)),
         on_knob,
         #[cfg(windows)]

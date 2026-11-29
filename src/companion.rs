@@ -5,30 +5,19 @@
 use crate::audio::{self, Cmd};
 use crate::knob::{self, FwEvent, Out, Outbox, Transport};
 #[cfg(windows)]
-use crate::media::{self, Media, ART_KNOB};
+mod playback;
 use crate::stats::Sampler;
 use crate::logging::log;
 use detent::apps::{self, AppRule};
 use detent::link::Snapshot;
-#[cfg(windows)]
-use detent::link::nothing_playing;
-#[cfg(windows)]
-use detent::lyrics::{self, Found, TrackKey, Tracker};
 use detent::microphone::{MicCommand, MicState};
 use detent::protocol::{Msg, DIAL_AUTO, DIAL_SURFACE, MAX_APP, MODE_BRUSH_UNDO, MODE_SURFACE_DIAL, MODE_VOLUME};
 use std::sync::mpsc::{self, Receiver};
 #[cfg(windows)]
-use std::sync::mpsc::{Sender, SyncSender};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-/// What's playing and its lyrics, under one lock so a lyric line always belongs to the media it's read with
-#[cfg(windows)]
-struct Playing {
-    media: Option<Media>,
-    lyrics: Tracker,
-}
 
 /// The program in front and the FOCUS it gave
 #[derive(Default)]
@@ -63,11 +52,7 @@ struct Companion {
     snap: Arc<Mutex<Snapshot>>,
     tx: Outbox,
     #[cfg(windows)]
-    playing: Mutex<Playing>,
-    #[cfg(windows)]
-    melodia: Mutex<lyrics::MelodiaIndex>,
-    #[cfg(windows)]
-    lyrics_wake: SyncSender<()>,
+    playback: playback::Playback,
     connection: Arc<Mutex<Connection>>,
     audio: audio::Commands,
     #[cfg(windows)]
@@ -117,11 +102,6 @@ pub fn set_lamp_state(state: &detent::lamp::State) {
     }));
 }
 
-#[cfg(windows)]
-fn now_playing(m: &Media) -> Msg {
-    Msg::NowPlaying { playing: m.playing, pos_ms: m.pos_now(), dur_ms: m.dur_ms, title: m.title.clone(), artist: m.artist.clone() }
-}
-
 fn time_msg() -> Msg {
     let unix = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as u32).unwrap_or(0);
     Msg::Time { unix, tz_min: crate::desktop::utc_offset_minutes() }
@@ -134,152 +114,7 @@ pub fn set_knob_accent(rgb: u32) {
     }
 }
 
-#[cfg(windows)]
-fn set_lyrics(m: Msg) {
-    c().snap.lock().unwrap().lyrics = m.clone();
-    send(m);
-}
-
-#[cfg(windows)]
-fn key_of(m: &Option<Media>) -> Option<TrackKey> {
-    m.as_ref().map(|m| TrackKey::from_millis(m.title.clone(), m.artist.clone(), m.dur_ms))
-}
-
-/// Starts a lyrics lookup for generation `generation` on its own thread; never blocks the caller
-#[cfg(windows)]
-fn fetch_lyrics(generation: u64, key: TrackKey, local_only: bool, log_lookup: bool) {
-    thread::spawn(move || {
-        let dir = detent::settings::dir().join("lyrics");
-        let cached = std::env::var_os("LOCALAPPDATA")
-            .ok_or_else(|| "LOCALAPPDATA is unavailable".to_string())
-            .and_then(|p| {
-                let cache = std::path::PathBuf::from(p).join("Melodia/cache/lyrics/amll");
-                c().melodia.lock().unwrap().lookup(&cache, &key)
-            });
-        if log_lookup {
-            let enabled = crate::app().settings.lock().unwrap().lyric_translations;
-            let (result, translated) = match &cached {
-                Ok(sheet) => (format!("matched {:?}", sheet.path), sheet.lyrics.translations.iter().flatten().count()),
-                Err(reason) => (format!("no match ({reason})"), 0),
-            };
-            log(&format!("lyrics: {:?} / {:?}: Melodia {result}, {translated} translated lines (translation enabled: {enabled})",
-                key.title, key.artist));
-        }
-        let local = cached.ok().map(|sheet| sheet.lyrics);
-        if local_only {
-            c().playing.lock().unwrap().lyrics.install_melodia(generation, local, Instant::now());
-            let _ = c().lyrics_wake.try_send(());
-            return;
-        }
-        let found = match local {
-            Some(sheet) => Ok(Some(sheet)),
-            None => match lyrics::get(&dir, &key.title, &key.artist, key.dur_s) {
-                Ok(Found::Synced(sheet)) => Ok(Some(sheet)),
-                Ok(Found::None) => Ok(None),
-                Err(e) => { log(&format!("lyrics: {e}")); Err(()) }
-            },
-        };
-        // Installed only if the track hasn’t changed while this worker was looking it up.
-        c().playing.lock().unwrap().lyrics.install(generation, found, Instant::now());
-        let _ = c().lyrics_wake.try_send(());
-    });
-}
-
-/// Asks the tracker whether lyrics need clearing or fetching for what's playing now
-#[cfg(windows)]
-fn check_lyrics() {
-    let mut playing = c().playing.lock().unwrap();
-    let key = key_of(&playing.media);
-    let now = Instant::now();
-    let change = playing.lyrics.track(key.clone(), now);
-    if change.new_track {
-        set_lyrics(Msg::LyricsNone);
-    }
-    let delayed_melodia = if change.fetch.is_none() && playing.media.as_ref().is_some_and(|m| m.source == "Melodia") {
-        playing.lyrics.recheck_melodia(now)
-    } else {
-        None
-    };
-    drop(playing);
-    if let (Some(g), Some(k)) = (change.fetch.or(delayed_melodia), key) {
-        fetch_lyrics(g, k, delayed_melodia.is_some(), change.new_track);
-    }
-}
-
-#[cfg(windows)]
-fn on_media(m: Option<Media>, show: &(dyn Fn(Option<Media>) + Send + Sync)) {
-    let co = c();
-    let mut playing = co.playing.lock().unwrap();
-    let now = Instant::now();
-    let mut now_track = None;
-    if let (Some(previous), Some(next)) = (&playing.media, &m) {
-        if previous.track_id != next.track_id {
-            playing.lyrics.track(None, now);
-        } else if next.same_knob_metadata(previous) {
-            now_track = Some(next.track_id);
-        }
-    }
-    playing.media = m.clone();
-    let key = key_of(&playing.media);
-    let lyrics = playing.lyrics.track(key.clone(), now);
-    let source = Msg::MediaSource {
-        name: m.as_ref().map(|m| m.source.clone()).unwrap_or_default(),
-        can_seek: m.as_ref().is_some_and(|m| m.seek_range.is_some()),
-        accent: m.as_ref().map_or(0xe0a126, |m| m.accent),
-        track_id: m.as_ref().map_or(0, |m| m.track_id),
-    };
-    let now = m.as_ref().map(now_playing).unwrap_or_else(nothing_playing);
-    let background = m.as_ref().and_then(|m| Some((m.art_id, m.background.clone()?)));
-    let cover = m.as_ref().and_then(|m| Some((m.art_id, ART_KNOB as u16, ART_KNOB as u16, m.art_rgb565.clone()?)));
-    {
-        let mut s = co.snap.lock().unwrap();
-        s.now = Some(now.clone());
-        if lyrics.new_track {
-            s.lyrics = Msg::LyricsNone;
-        }
-        s.media_source = Some(source.clone());
-        s.media_background = background.clone();
-        s.cover = cover.clone();
-    }
-    if let Some(track_id) = now_track.filter(|_| !lyrics.new_track) {
-        co.tx.send_now_playing(track_id, now);
-    } else {
-        let _ = co.tx.send(Out::Media { now, source, clear_lyrics: lyrics.new_track, cover, background });
-    }
-    drop(playing);
-    let _ = co.lyrics_wake.try_send(());
-    if let (Some(g), Some(k)) = (lyrics.fetch, key) {
-        fetch_lyrics(g, k, false, lyrics.new_track);
-    }
-    show(m);
-}
-
-#[cfg(windows)]
-fn follow_lyrics(wake: Receiver<()>) {
-    thread::spawn(move || {
-        const FALLBACK: Duration = Duration::from_secs(1);
-        loop {
-            let translations = crate::app().settings.lock().unwrap().lyric_translations;
-            let deadline = {
-                let mut playing = c().playing.lock().unwrap();
-                let Playing { media, lyrics } = &mut *playing;
-                media.as_ref().and_then(|m| {
-                    let pos = m.pos_now();
-                    if let Some(line) = lyrics.line(pos, translations) { set_lyrics(line); }
-                    if !m.playing { return None; }
-                    let next = lyrics.next_timestamp(pos)?;
-                    if m.dur_ms != 0 && next > m.dur_ms { return None; }
-                    m.clock.instant_at(next)
-                })
-            };
-            let delay = deadline.map_or(FALLBACK, |due| due.saturating_duration_since(Instant::now()).min(FALLBACK));
-            if matches!(wake.recv_timeout(delay), Err(mpsc::RecvTimeoutError::Disconnected)) { break; }
-        }
-    });
-}
-
-/// Every 1 s: the time in the snapshot; every 2 s: PC stats;
-/// While playing: refresh NOW_PLAYING to correct the knob's local clock.
+/// Refreshes focus and playback position while connected, stats every 2 s, and time every 1 s.
 fn ticker(wake: Receiver<()>) {
     thread::spawn(move || {
         let co = c();
@@ -287,8 +122,6 @@ fn ticker(wake: Receiver<()>) {
         let mut last_generation = None;
         let mut next_stats = Instant::now();
         let mut next_time = Instant::now();
-        #[cfg(windows)]
-        let mut last_np = Instant::now();
         loop {
             let now = Instant::now();
             let generation = co.connection.lock().unwrap().active();
@@ -297,19 +130,7 @@ fn ticker(wake: Receiver<()>) {
             if let Some(generation) = generation {
                 refresh_focus(reconnected);
                 #[cfg(windows)]
-                {
-                    let p = co.playing.lock().unwrap();
-                    if let Some(m) = p.media.as_ref().filter(|m| m.playing) {
-                        // The knob advances at 1× between frames.
-                        let interval = Duration::from_secs(if m.clock.rate == 1.0 { 5 } else { 1 });
-                        if reconnected || now.duration_since(last_np) >= interval {
-                            let np = now_playing(m);
-                            co.snap.lock().unwrap().now = Some(np.clone());
-                            co.tx.send_now_playing(m.track_id, np);
-                            last_np = now;
-                        }
-                    }
-                }
+                playback::refresh_position(now, reconnected);
                 if reconnected || now >= next_stats {
                     if reconnected { sampler = None; }
                     let st = sampler.get_or_insert_with(Sampler::new).sample();
@@ -324,7 +145,7 @@ fn ticker(wake: Receiver<()>) {
             if now >= next_time {
                 co.snap.lock().unwrap().time = Some(time_msg());
                 #[cfg(windows)]
-                check_lyrics();
+                playback::check_lyrics();
                 next_time = now + Duration::from_secs(1);
             }
             let delay = if generation.is_some() { Duration::from_millis(200) }
@@ -438,28 +259,20 @@ fn from_knob(m: Msg, rest: &(dyn Fn(Msg) + Send)) {
         Msg::Turn { mode, steps } => turn(mode, steps, None),
         Msg::ScopedTurn { mode, steps, focus_id } => turn(mode, steps, Some(focus_id)),
         Msg::SetDialMode { mode, app, focus_id } => set_dial_mode(mode, &app, focus_id),
-        #[cfg(windows)]
-        Msg::Seek { position_ms, track_id } => media::seek(position_ms, track_id),
-        #[cfg(windows)]
-        Msg::MediaControl { action, track_id } => match action {
-            0 => media::key_for(media::MediaKey::PlayPause, track_id),
-            1 => media::key_for(media::MediaKey::Next, track_id),
-            2 => media::key_for(media::MediaKey::Prev, track_id),
-            _ => {}
-        },
         #[cfg(target_os = "macos")]
         Msg::SetAppVolume { .. } | Msg::SetMonitor { .. } | Msg::Seek { .. } | Msg::MediaControl { .. } => {}
-        m => rest(m),
+        m => {
+            #[cfg(windows)]
+            if playback::control(&m) { return; }
+            rest(m);
+        }
     }
 }
 
 /// Starts the media watcher, the knob link and the timers.
-/// `show_media` runs for every now-playing change (for the popup), `on_conn` when the knob comes or goes,
-/// `on_knob` for each message from the knob (LAMP_STATE, LOG).
+/// `on_conn` runs when the knob comes or goes and `on_knob` handles app messages (LAMP_STATE, LOG).
 /// `show_monitor` runs when the monitor's brightness is first read and whenever it changes.
 pub fn start(
-    #[cfg(windows)]
-    show_media: impl Fn(Option<Media>) + Send + Sync + 'static,
     on_conn: impl Fn(Option<Transport>) + Send + 'static,
     on_knob: impl Fn(Msg) + Send + 'static,
     #[cfg(windows)]
@@ -540,16 +353,12 @@ pub fn start(
         }
     });
     #[cfg(windows)]
-    let (lyrics_wake, lyric_rx) = mpsc::sync_channel(1);
+    let (playback, lyrics_rx) = playback::Playback::new();
     let _ = C.set(Companion {
         snap,
         tx,
         #[cfg(windows)]
-        lyrics_wake,
-        #[cfg(windows)]
-        playing: Mutex::new(Playing { media: None, lyrics: Tracker::default() }),
-        #[cfg(windows)]
-        melodia: Mutex::new(lyrics::MelodiaIndex::default()),
+        playback,
         connection,
         audio,
         #[cfg(windows)]
@@ -558,9 +367,7 @@ pub fn start(
     });
     c().audio.refresh_mixer();
     #[cfg(windows)]
-    media::start(move |m| on_media(m, &show_media));
-    #[cfg(windows)]
-    follow_lyrics(lyric_rx);
+    playback::start(lyrics_rx);
     #[cfg(target_os = "macos")]
     {
         let co = c();
