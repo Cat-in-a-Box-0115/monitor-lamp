@@ -11,7 +11,11 @@ fn main() {
         res.compile().expect("resource compile failed");
     }
     if target == "macos" {
-        let sources = ["desktop", "capture", "audio", "tray"];
+        let mut sources = vec!["desktop", "capture", "audio", "tray"];
+        if std::env::var_os("CARGO_FEATURE_EXPERIMENTAL_BLE").is_some() {
+            sources.push("knob_ble");
+            println!("cargo:rustc-link-lib=framework=CoreBluetooth");
+        }
         let mut build = cc::Build::new();
         build.flag("-fobjc-arc");
         for source in sources {
@@ -20,6 +24,9 @@ fn main() {
             build.file(path);
         }
         build.compile("detent_macos");
+        let plist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/macos/Info.plist");
+        println!("cargo:rerun-if-changed={}", plist.display());
+        println!("cargo:rustc-link-arg-bin=detent=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
         for framework in [
             "AppKit", "CoreGraphics", "UniformTypeIdentifiers", "ScreenCaptureKit", "CoreMedia",
             "CoreVideo", "CoreAudio", "AudioToolbox",

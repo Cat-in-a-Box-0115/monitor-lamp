@@ -25,12 +25,16 @@ use windows::Win32::System::WinRT::{
     RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED, RO_INIT_TYPE,
 };
 
-const SERVICE: GUID = GUID::from_u128(0xedd51a29_b9f2_449c_82e4_b84640dfc3af);
-const RX: GUID = GUID::from_u128(0xedd51a2a_b9f2_449c_82e4_b84640dfc3af);
-const TX: GUID = GUID::from_u128(0xedd51a2b_b9f2_449c_82e4_b84640dfc3af);
-const MAX_CHUNK: usize = 244;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+use crate::knob_ble::{SERVICE_ID, RX_ID, TX_ID, MAX_CHUNK, CONNECT_TIMEOUT, WRITE_TIMEOUT};
+
+const SERVICE: GUID = GUID::from_u128(SERVICE_ID);
+const RX: GUID = GUID::from_u128(RX_ID);
+const TX: GUID = GUID::from_u128(TX_ID);
+pub const DEVICE_LIST_TITLE: &str = "Paired BLE devices";
+pub const EMPTY_DEVICES: &str = "No paired BLE devices. Pair the knob in Windows first.";
+pub const LOOKING_FOR_DEVICE: &str = "Looking for the paired Bluetooth knob…";
+pub const CHOOSE_DEVICE: &str = "Choose a paired device to enable Bluetooth.";
+
 const PERF_LOG: bool = option_env!("KNOB_PERF_LOG").is_some();
 
 #[derive(Default)]
@@ -131,7 +135,7 @@ impl Drop for Apartment {
     fn drop(&mut self) { unsafe { RoUninitialize() }; }
 }
 
-pub fn list_paired_devices() -> io::Result<Vec<PairedDevice>> {
+pub fn list_devices() -> io::Result<Vec<PairedDevice>> {
     let _apartment = Apartment::enter(RO_INIT_MULTITHREADED)?;
     paired_devices(Instant::now() + CONNECT_TIMEOUT, &mut || false)
 }

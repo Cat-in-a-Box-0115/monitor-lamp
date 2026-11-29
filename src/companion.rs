@@ -15,7 +15,7 @@ use detent::link::nothing_playing;
 #[cfg(windows)]
 use detent::lyrics::{self, Found, TrackKey, Tracker};
 use detent::microphone::{MicCommand, MicState};
-use detent::protocol::{Msg, DIAL_SURFACE, MAX_APP, MODE_BRUSH_UNDO, MODE_SURFACE_DIAL};
+use detent::protocol::{Msg, DIAL_AUTO, DIAL_SURFACE, MAX_APP, MODE_BRUSH_UNDO, MODE_SURFACE_DIAL, MODE_VOLUME};
 use std::sync::mpsc::{self, Receiver};
 #[cfg(windows)]
 use std::sync::mpsc::{Sender, SyncSender};
@@ -346,10 +346,11 @@ fn refresh_focus(force: bool) {
     if !force && !changed && (foreground.is_none() || !f.exe.is_empty()) { return; }
     let exe = foreground.and_then(crate::focus::app_path).unwrap_or_default();
     let (base_mode, label) = apps::focus_for(&exe, &RULES.lock().unwrap());
+    let base_mode = if crate::platform::supports_turn_mode(base_mode) { base_mode } else { MODE_VOLUME };
     let selection = apps::dial_selection(&crate::app().settings.lock().unwrap().dial_modes, &exe);
+    let selection = if supports_selection(selection) { selection } else { DIAL_AUTO };
     let mode = apps::override_mode(selection).map_or(base_mode, |(code, _)| code);
-    let mut app = apps::display_name(&exe);
-    app.truncate(detent::utf8_prefix(&app, MAX_APP).len());
+    let app = dial_label(&exe);
     if changed || f.exe != exe || f.id == 0 {
         f.id = f.id.wrapping_add(1).max(1);
     }
@@ -375,7 +376,21 @@ fn refresh_focus(force: bool) {
     send(dial_mode);
 }
 
+fn dial_label(exe: &str) -> String {
+    let mut name = apps::display_name(exe);
+    name.truncate(detent::utf8_prefix(&name, MAX_APP).len());
+    name
+}
+
+fn supports_selection(selection: u8) -> bool {
+    apps::override_mode(selection).is_none_or(|(code, _)| crate::platform::supports_turn_mode(code))
+}
+
 fn set_dial_mode(mode: u8, app: &str, focus_id: u32) {
+    if !supports_selection(mode) {
+        refresh_focus(true);
+        return;
+    }
     let co = c();
     {
         let f = co.focus.lock().unwrap();
@@ -638,7 +653,7 @@ mod tests {
     #[test]
     fn stale_dial_choices_and_history_turns_are_rejected() {
         use crate::focus::Foreground;
-        use detent::protocol::{DIAL_AUTO, MODE_ZOOM};
+        use detent::protocol::MODE_ZOOM;
         let target = Foreground::test_window(55, 7);
         let other = Foreground::test_window(56, if cfg!(windows) { 7 } else { 8 });
         let f = Focus { foreground: Some(target), id: 8, exe: "Plot.exe".into(),
@@ -652,6 +667,6 @@ mod tests {
         assert_eq!(f.turn_target(MODE_BRUSH_UNDO, Some(7)), None);
         assert_eq!(f.turn_target(MODE_ZOOM, Some(8)), None);
         assert_eq!(f.turn_target(MODE_BRUSH_UNDO, Some(8)), Some(target));
-        assert_eq!(dial_label("abcd測試測試測試測試".into()), "abcd測試測試測試");
+        assert_eq!(dial_label("abcd測試測試測試測試"), "abcd測試測試測試");
     }
 }

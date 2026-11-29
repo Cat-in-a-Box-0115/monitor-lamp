@@ -669,6 +669,7 @@ export component AppWindow inherits Window {
     in property <string> wifi-summary: "Network unavailable";
     in property <string> weather-summary: "Location unavailable";
     in property <bool> ble-supported;
+    in property <string> ble-device-list-title;
     in property <bool> ble-scanning;
     in property <string> ble-scan-note;
     in property <string> ble-status;
@@ -1029,6 +1030,7 @@ export component AppWindow inherits Window {
                     }
 
                     if root.settings-page == 0: KnobSettings {
+                        native-mac: root.native-mac;
                         knob-text: root.knob-text;
                         knob-wired: root.knob-wired;
                         fw-busy: root.fw-busy;
@@ -1049,6 +1051,7 @@ export component AppWindow inherits Window {
                         weather-summary: root.weather-summary;
                         weather-result: root.weather-result;
                         ble-supported: root.ble-supported;
+                        ble-device-list-title: root.ble-device-list-title;
                         ble-scanning: root.ble-scanning;
                         ble-scan-note: root.ble-scan-note;
                         ble-status: root.ble-status;

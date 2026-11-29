@@ -16,3 +16,7 @@ pub enum Event {
     Lock,
     Unlock,
 }
+
+pub fn supports_turn_mode(code: u8) -> bool {
+    cfg!(windows) || code != detent::protocol::MODE_SURFACE_DIAL
+}

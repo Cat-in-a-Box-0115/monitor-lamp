@@ -1,6 +1,6 @@
 # Detent
 
-The desk companion for my motorized knob (formerly **Monitor Lamp**). A small Windows app that controls a **Yeelight Screen Light Bar** (`yeelink.light.lamp15`) over your
+The desk companion for my motorized knob (formerly **Monitor Lamp**). A small desktop app that controls a **Yeelight Screen Light Bar** (`yeelink.light.lamp15`) over your
 local network, with no cloud involved.
 
 - **Desk light:** on/off, brightness and colour temperature.
@@ -18,7 +18,9 @@ local network, with no cloud involved.
 
 One ~11 MB exe, about 30 MB of memory, no CPU when idle; screen sync uses about 2% of one core.
 
-## Setup
+For Apple Silicon builds, permissions and Phase 1 availability, see [Detent on macOS](docs/macos.md).
+
+## Setup on Windows
 You need the lamp's IP address and its **token** (its local-network key). The token can be read
 from your Xiaomi/Mijia account with a token extractor such as
 [Xiaomi-cloud-tokens-extractor](https://github.com/PiotrMachowski/Xiaomi-cloud-tokens-extractor).
@@ -35,7 +37,7 @@ It uses the Xiaomi **miIO** protocol (UDP port 54321, AES-encrypted with the tok
 Yeelight's own LAN protocol (TCP 55443, capped at about 60 commands a minute), miIO has no command
 quota, which is what makes screen sync possible.
 
-## Build & install
+## Build & install on Windows
 Needs Rust (MSVC toolchain) and the Visual Studio C++ Build Tools.
 ```
 cargo build --release
@@ -68,14 +70,12 @@ updates are available over USB.
 ## Files
 - `src/main.rs`: window, tray, startup, scheduling, UI wiring
 - `src/miio.rs`: miIO protocol client; `src/lamp.rs` is the lamp wrapper and colour streaming
-- `src/hooks.rs`: shutdown, sign-out, sleep and lock notifications, from a hidden window on its own
-  thread. Windows ends the process right after sign-out, so "off" is sent synchronously there.
-- `src/capture.rs`: screen sync, using DXGI desktop duplication and a GPU downscale, with GDI as a
-  fallback
+- `src/capture.rs`: screen colour sampling, smoothing, and streaming to the lamp
+- `src/platform/`: native window, tray, screen capture, audio, and desktop integrations.
+  Windows uses DXGI with GDI fallback. macOS uses ScreenCaptureKit.
 - `src/flow.rs`: colour flows, played by the app as a smooth colour stream
 - `src/circadian.rs`: time-of-day curve
-- `src/winutil.rs`: log, start with Windows, single instance, window styling, and keeping the
-  window's size when it's dragged between screens with different scaling
+- `src/logging.rs`: shared logging with a temporary-directory fallback
 - `ui/app.slint`: the interface (Slint, software renderer)
 - Debug: set `LAMP_DRY_RUN=1` to run screen sync without sending colours to the lamp, and
   `LAMP_DPI_DEBUG=1` to log scale changes

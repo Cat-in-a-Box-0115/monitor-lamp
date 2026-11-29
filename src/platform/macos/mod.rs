@@ -6,3 +6,5 @@ pub(crate) mod hooks;
 pub(crate) mod popup_window;
 pub(crate) mod stats;
 pub(crate) mod tray;
+#[cfg(feature = "experimental-ble")]
+pub(crate) mod knob_ble;

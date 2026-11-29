@@ -40,7 +40,6 @@ aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 md-5 = "0.10"
 hex = "0.4"
-png = "0.17"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 
@@ -48,6 +47,7 @@ ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+png = "0.17"
 tray-icon = "0.21"
 windows-core = "0.58"
 

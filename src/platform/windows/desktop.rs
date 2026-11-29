@@ -347,7 +347,7 @@ pub fn pick_app() -> Option<PathBuf> {
     pick_file("Add an app turn rule", &[("Windows programs (*.exe)", "*.exe")])
 }
 
-pub fn activate_window(_: &slint::Window) {
+pub fn activate_main_window(_: &crate::AppWindow) {
     prepare_native_window(0);
 }
 

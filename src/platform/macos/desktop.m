@@ -95,7 +95,7 @@ void detent_wheel(int expected, int vertical, int horizontal) {
     if (!CGPreflightPostEventAccess() || detent_foreground_pid() != expected) return;
     CGEventRef event = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 2, vertical, horizontal);
     if (event) {
-        CGEventPost(kCGHIDEventTap, event);
+        CGEventPostToPid(expected, event);
         CFRelease(event);
     }
 }

@@ -30,10 +30,22 @@ pub fn select_device<'a>(devices: &'a [PairedDevice], id: Option<&str>) -> Resul
         return devices.iter().find(|device| device.id == id)
             .ok_or("Selected device is no longer paired in Windows.");
     }
+    select_named_knob(devices).map_err(|error| match error {
+        NamedKnobError::Missing => "No paired Bluetooth knob found.",
+        NamedKnobError::Ambiguous => "Several knobs are paired. Choose one in Settings.",
+    })
+}
+
+pub enum NamedKnobError {
+    Missing,
+    Ambiguous,
+}
+
+pub fn select_named_knob(devices: &[PairedDevice]) -> Result<&PairedDevice, NamedKnobError> {
     let mut knobs = devices.iter().filter(|device| device.name.eq_ignore_ascii_case("Knob"));
-    let first = knobs.next().ok_or("No paired Bluetooth knob found.")?;
+    let first = knobs.next().ok_or(NamedKnobError::Missing)?;
     if knobs.next().is_some() {
-        return Err("Several knobs are paired. Choose one in Settings.");
+        return Err(NamedKnobError::Ambiguous);
     }
     Ok(first)
 }

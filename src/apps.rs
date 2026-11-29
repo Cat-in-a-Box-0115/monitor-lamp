@@ -14,10 +14,10 @@ fn executable_name(exe: &str) -> &str {
 /// "C:\\...\\Spotify.exe" or "Spotify.exe" -> "Spotify"
 pub fn display_name(exe: &str) -> String {
     let file = executable_name(exe);
-    let stem = if cfg!(target_os = "macos") {
-        file.strip_suffix(".app").or_else(|| file.strip_suffix(".exe")).or_else(|| file.strip_suffix(".EXE")).unwrap_or(file)
-    } else {
-        file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file)
+    let stem = match file.rsplit_once('.') {
+        Some((stem, "exe" | "EXE")) => stem,
+        Some((stem, "app")) if cfg!(target_os = "macos") => stem,
+        _ => file,
     };
     let known = [
         ("msedge", "Edge"),

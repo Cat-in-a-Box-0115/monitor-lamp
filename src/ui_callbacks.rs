@@ -67,18 +67,19 @@ fn change_mixer_pins(change: impl Fn(&mut Vec<detent::apps::MixerPin>) -> bool +
     companion::refresh_mixer();
 }
 
-#[cfg(all(windows, feature = "experimental-ble"))]
+#[cfg(feature = "experimental-ble")]
 fn wire_bluetooth_settings(ui: &AppWindow) {
     use crate::{knob_ble, BleDeviceRow};
 
     ui.set_ble_supported(true);
+    ui.set_ble_device_list_title(knob_ble::DEVICE_LIST_TITLE.into());
     ui.on_ble_scan(|| {
         let ui = app().ui.unwrap();
         if ui.get_ble_scanning() { return; }
         ui.set_ble_scanning(true);
         ui.set_ble_scan_note("".into());
         thread::spawn(|| {
-            let result = knob_ble::list_paired_devices();
+            let result = knob_ble::list_devices();
             ui_do(move |ui| {
                 ui.set_ble_scanning(false);
                 match result {
@@ -97,7 +98,7 @@ fn wire_bluetooth_settings(ui: &AppWindow) {
                         });
                         ui.set_ble_devices(ModelRc::new(VecModel::from_iter(rows)));
                         if devices.is_empty() {
-                            ui.set_ble_scan_note("No paired BLE devices. Pair the knob in Windows first.".into());
+                            ui.set_ble_scan_note(knob_ble::EMPTY_DEVICES.into());
                         }
                     }
                     Err(error) => {
@@ -117,7 +118,7 @@ fn wire_bluetooth_settings(ui: &AppWindow) {
 }
 
 pub(super) fn wire_callbacks(ui: &AppWindow) {
-    #[cfg(all(windows, feature = "experimental-ble"))]
+    #[cfg(feature = "experimental-ble")]
     wire_bluetooth_settings(ui);
     let w = ui.as_weak();
 
@@ -223,7 +224,7 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
         if app().sync.running() { stop_sync(&ui) } else { start_sync(&ui) }
     });
 
-    ui.set_mode_names(ModelRc::new(VecModel::from_iter(TURN_MODES.iter().filter(|mode| !cfg!(target_os = "macos") || mode.code != detent::protocol::MODE_SURFACE_DIAL).map(|mode| mode.label.into()))));
+    ui.set_mode_names(ModelRc::new(VecModel::from_iter(TURN_MODES.iter().filter(|mode| crate::platform::supports_turn_mode(mode.code)).map(|mode| mode.label.into()))));
     ui.set_knob_colours(ModelRc::new(VecModel::from_iter(detent::settings::KNOB_COLOURS.map(|(name, rgb)| KnobColour {
         name: name.into(), fill: slint::Color::from_argb_encoded(0xff00_0000 | rgb),
     }))));
@@ -350,7 +351,7 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
 
     let u = w.clone();
     ui.on_set_app_mode(move |exe, mode| {
-        let Some(choice) = TURN_MODES.get(mode as usize) else { return };
+        let Some(choice) = TURN_MODES.get(mode as usize).filter(|mode| crate::platform::supports_turn_mode(mode.code)) else { return };
         let st = {
             let mut st = app().settings.lock().unwrap();
             let rule = exe.clone();

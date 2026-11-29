@@ -12,8 +12,8 @@ mod ui_callbacks;
 use platform::{audio, desktop, focus, hooks, stats};
 #[cfg(windows)]
 use platform::{display, media};
-#[cfg(all(windows, feature = "experimental-ble"))]
-use platform::knob_ble;
+#[cfg(feature = "experimental-ble")]
+mod knob_ble;
 
 slint::include_modules!();
 
@@ -584,10 +584,12 @@ fn app_mode_rows(rules: &[detent::apps::AppRule]) -> ModelRc<AppMode> {
             "eeschema" => "KiCad Schematic Editor",
             _ => &name,
         };
+        let mode = turn_mode_index(&rule.mode);
+        let mode = if platform::supports_turn_mode(detent::apps::TURN_MODES[mode].code) { mode } else { 0 };
         AppMode {
             app: name.into(),
             exe: rule.exe.clone().into(),
-            mode: turn_mode_index(&rule.mode) as i32,
+            mode: mode as i32,
         }
     })))
 }
@@ -595,7 +597,8 @@ fn app_mode_rows(rules: &[detent::apps::AppRule]) -> ModelRc<AppMode> {
 fn show_turn_overrides(ui: &AppWindow, st: &Settings) {
     use detent::apps::{focus_for, override_mode, turn_mode_label};
     ui.set_turn_overrides(ModelRc::new(VecModel::from_iter(st.dial_modes.iter().filter_map(|(path, &mode)| {
-        let (_, knob_mode) = override_mode(mode)?;
+        let (code, knob_mode) = override_mode(mode)?;
+        if !platform::supports_turn_mode(code) { return None; }
         let (base, _) = focus_for(path, &st.app_modes);
         Some(TurnOverride { path: path.into(), base: turn_mode_label(base).into(), mode: knob_mode.into() })
     }))));
@@ -1040,7 +1043,7 @@ fn toggle_circadian_pause(ui: &AppWindow) {
 fn show_window(ui: &AppWindow) {
     let _ = ui.show();
     app().visible.store(true, Ordering::Relaxed);
-    desktop::activate_window(ui.window());
+    desktop::activate_main_window(ui);
     show_circadian(ui);
     if !app().sync.running() {
         poll_state();

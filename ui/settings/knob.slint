@@ -21,7 +21,9 @@ export component KnobSettings inherits VerticalLayout {
     in-out property <string> provision-result;
     in property <string> weather-summary;
     in property <string> weather-result;
+    in property <bool> native-mac;
     in property <bool> ble-supported;
+    in property <string> ble-device-list-title;
     in property <bool> ble-scanning;
     in property <string> ble-scan-note;
     in property <string> ble-status;
@@ -66,12 +68,16 @@ export component KnobSettings inherits VerticalLayout {
         }
     }
 
+    if root.native-mac && !root.ble-supported: Section {
+        title: "Bluetooth";
+        Card { CardNote { text: "Build Detent with experimental-ble to use Bluetooth."; } }
+    }
     if root.ble-supported: Section {
         title: "Bluetooth";
         Card {
             SettingsRow {
                 divider: root.ble-devices.length > 0;
-                SettingsText { text: "Paired BLE devices"; horizontal-stretch: 1; }
+                SettingsText { text: root.ble-device-list-title; horizontal-stretch: 1; }
                 if root.ble-saved-id != "": SettingsButton {
                     label: "Forget device";
                     activate => { root.ble-remember(""); }

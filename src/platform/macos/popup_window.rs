@@ -26,7 +26,14 @@ pub fn place(p: &Popup, anchor: Anchor) {
 }
 
 pub fn activate(p: &Popup) {
-    activate_window(p.window());
+    if !activate_window(p.window()) {
+        let popup = p.as_weak();
+        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+            if let Some(popup) = popup.upgrade().filter(|popup| popup.window().is_visible()) {
+                activate_window(popup.window());
+            }
+        });
+    }
 }
 
 pub fn away(p: &Popup) -> bool {

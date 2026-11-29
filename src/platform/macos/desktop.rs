@@ -1,5 +1,6 @@
 use crate::logging::log;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use slint::ComponentHandle;
 use std::ffi::{c_char, c_void, CStr, CString, OsString};
 use std::fs::{self, OpenOptions, TryLockError};
 use std::io;
@@ -27,8 +28,19 @@ pub(super) fn with_view<T>(window: &slint::Window, f: impl FnOnce(*mut c_void) -
     Some(f(app.ns_view.as_ptr()))
 }
 
-pub fn activate_window(window: &slint::Window) {
-    with_view(window, |view| unsafe { detent_activate_window(view) });
+pub(super) fn activate_window(window: &slint::Window) -> bool {
+    with_view(window, |view| unsafe { detent_activate_window(view) }).is_some()
+}
+
+pub fn activate_main_window(ui: &crate::AppWindow) {
+    if !activate_window(ui.window()) {
+        let ui = ui.as_weak();
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if let Some(ui) = ui.upgrade().filter(|ui| ui.window().is_visible()) {
+                activate_window(ui.window());
+            }
+        });
+    }
 }
 
 fn local_time(unix: libc::time_t) -> libc::tm {
@@ -103,8 +115,7 @@ fn start_instance(on_show: impl Fn() + Send + 'static) -> io::Result<bool> {
     let dir = detent::settings::dir();
     fs::create_dir_all(&dir)?;
     let lock = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(dir.join("instance.lock"))?;
-    // Darwin's per-user temporary directory keeps the Unix socket within sockaddr_un's path limit.
-    let path = std::env::temp_dir().join("detent-show.sock");
+    let path = dir.join("instance.sock");
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
@@ -123,9 +134,7 @@ fn start_instance(on_show: impl Fn() + Send + 'static) -> io::Result<bool> {
     let listener = UnixListener::bind(path)?;
     std::thread::Builder::new().name("detent-instance".into()).spawn(move || {
         let _lock = lock;
-        for stream in listener.incoming() {
-            if stream.is_ok() { on_show(); }
-        }
+        while let Ok((_stream, _)) = listener.accept() { on_show(); }
     })?;
     Ok(true)
 }
