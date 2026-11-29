@@ -48,21 +48,12 @@ fn microphone() -> Option<MicState> {
     Some(MicState { endpoint, muted })
 }
 
-fn apply(cmd: Cmd) {
-    match cmd {
-        Cmd::Output(value) => {
-            if !unsafe { detent_set_output_volume(f32::from(value.min(100)) / 100.0) } {
-                crate::logging::log("audio: the default output rejected a volume change");
-            }
-        }
-        Cmd::Mic(cmd) => {
-            let Some(mic) = microphone() else { return };
-            let Some(muted) = cmd.requested_mute(&mic.endpoint, || Some(mic.muted)) else { return };
-            let Ok(endpoint) = CString::new(mic.endpoint) else { return };
-            if !unsafe { detent_set_mic_mute(endpoint.as_ptr(), muted) } {
-                crate::logging::log("audio: the default input rejected a mute change");
-            }
-        }
+fn set_mic(cmd: MicCommand) {
+    let Some(mic) = microphone() else { return };
+    let Some(muted) = cmd.requested_mute(&mic.endpoint, || Some(mic.muted)) else { return };
+    let Ok(endpoint) = CString::new(mic.endpoint) else { return };
+    if !unsafe { detent_set_mic_mute(endpoint.as_ptr(), muted) } {
+        crate::logging::log("audio: the default input rejected a mute change");
     }
 }
 
@@ -78,11 +69,11 @@ pub fn start(
         let mut last_mic = None;
         let mut last_knob = None;
         loop {
-            let volume = volume();
+            let observed = volume();
             let mic = microphone();
-            if last_volume != Some(volume) {
-                last_volume = Some(volume);
-                on_volume(volume);
+            if last_volume != Some(observed) {
+                last_volume = Some(observed);
+                on_volume(observed);
             }
             if last_mic.as_ref() != Some(&mic) {
                 last_mic = Some(mic.clone());
@@ -98,7 +89,19 @@ pub fn start(
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(first) => {
                     for event in std::iter::once(first).chain(rx.try_iter().take(63)) {
-                        if let Event::Command(cmd) = event { apply(cmd); }
+                        match event {
+                            Event::Command(Cmd::Output(value)) => {
+                                if !unsafe { detent_set_output_volume(f32::from(value.min(100)) / 100.0) } {
+                                    crate::logging::log("audio: the default output rejected a volume change");
+                                }
+                                // The fader moved optimistically, so publish even an unchanged readback.
+                                let observed = volume();
+                                last_volume = Some(observed);
+                                on_volume(observed);
+                            }
+                            Event::Command(Cmd::Mic(cmd)) => set_mic(cmd),
+                            Event::Refresh => {}
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}

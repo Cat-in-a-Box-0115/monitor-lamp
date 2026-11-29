@@ -96,13 +96,16 @@ void *detent_capture_open(char **failure) {
                 startError = error;
                 dispatch_semaphore_signal(started);
             }];
-            if (!wait_capture(started) || startError) {
-                [capture.stream removeStreamOutput:capture type:SCStreamOutputTypeScreen error:NULL];
-                [capture.stream stopCaptureWithCompletionHandler:nil];
-                *failure = strdup(startError.localizedDescription.UTF8String ?: "Timed out starting screen capture.");
-                return NULL;
+            if (!wait_capture(started)) {
+                *failure = strdup("Timed out starting screen capture.");
+            } else if (startError) {
+                *failure = strdup(startError.localizedDescription.UTF8String ?: "Screen capture failed to start.");
+            } else {
+                return (__bridge_retained void *)capture;
             }
-            return (__bridge_retained void *)capture;
+            [capture.stream removeStreamOutput:capture type:SCStreamOutputTypeScreen error:NULL];
+            [capture.stream stopCaptureWithCompletionHandler:nil];
+            return NULL;
         }
         *failure = strdup("Screen sync requires macOS 12.3 or later.");
         return NULL;

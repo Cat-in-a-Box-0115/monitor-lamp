@@ -1173,7 +1173,7 @@ fn main() {
     ));
     log(&format!("logging to {}", logging::log_file().display()));
 
-    if !desktop::single_instance(|| {
+    match desktop::single_instance(|| {
         log("second launch, showing window");
         let _ = slint::invoke_from_event_loop(|| {
             if let Some(ui) = APP.get().and_then(|a| a.ui.upgrade()) {
@@ -1181,8 +1181,15 @@ fn main() {
             }
         });
     }) {
-        log("another instance is already running, exiting");
-        return;
+        Ok(true) => {}
+        Ok(false) => {
+            log("another instance is already running, exiting");
+            return;
+        }
+        Err(error) => {
+            log(&format!("single instance startup failed: {error}"));
+            std::process::exit(1);
+        }
     }
 
     let (st, err) = settings::load();

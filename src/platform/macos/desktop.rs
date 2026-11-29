@@ -1,10 +1,14 @@
 use crate::logging::log;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::ComponentHandle;
-use std::ffi::{c_char, c_void, CStr, CString, OsString};
+use std::ffi::{c_char, c_void, CStr, CString, OsStr, OsString};
 use std::fs::{self, OpenOptions, TryLockError};
 use std::io;
-use std::os::unix::{ffi::{OsStrExt, OsStringExt}, fs::OpenOptionsExt, net::{UnixListener, UnixStream}};
+use std::os::unix::{
+    ffi::{OsStrExt, OsStringExt},
+    fs::{MetadataExt, OpenOptionsExt},
+    net::{UnixListener, UnixStream},
+};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -12,6 +16,7 @@ extern "C" {
     fn detent_app_init();
     fn detent_activate_window(view: *mut c_void);
     fn detent_pick_file(title: *const c_char, extension: *const c_char, app: bool) -> *mut c_char;
+    fn detent_open_path(path: *const c_char) -> bool;
     fn detent_login_agent(destination: *const c_char, binary: *const c_char) -> bool;
 }
 
@@ -76,8 +81,8 @@ pub fn timestamp() -> String {
 }
 
 pub fn open_path(path: &Path) {
-    if let Err(error) = std::process::Command::new("/usr/bin/open").arg(path).spawn() {
-        log(&format!("open: {error}"));
+    if !CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| unsafe { detent_open_path(path.as_ptr()) }) {
+        log(&format!("couldn’t open {}", path.display()));
     }
 }
 
@@ -111,19 +116,33 @@ pub fn set_autostart(enabled: bool) -> io::Result<()> {
     }
 }
 
-fn start_instance(on_show: impl Fn() + Send + 'static) -> io::Result<bool> {
+/// Returns false after asking the running instance to show its window.
+pub fn single_instance(on_show: impl Fn() + Send + 'static) -> io::Result<bool> {
     let dir = detent::settings::dir();
     fs::create_dir_all(&dir)?;
     let lock = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(dir.join("instance.lock"))?;
-    let path = dir.join("instance.sock");
+    // Darwin's per-user temp directory keeps the socket below sockaddr_un's path limit.
+    // Identify the profile by the lock file so path aliases reach the same listener.
+    let mut temp = [0; libc::PATH_MAX as usize];
+    let len = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, temp.as_mut_ptr().cast(), temp.len()) };
+    if len == 0 || len > temp.len() {
+        return Err(io::Error::other("couldn’t find the per-user temporary directory"));
+    }
+    let meta = lock.metadata()?;
+    let path = Path::new(OsStr::from_bytes(&temp[..len - 1])).join(format!("d-{:x}-{:x}.sock", meta.dev(), meta.ino()));
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
             let deadline = Instant::now() + Duration::from_secs(1);
-            while UnixStream::connect(&path).is_err() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(25));
+            loop {
+                match UnixStream::connect(&path) {
+                    Ok(_) => return Ok(false),
+                    Err(error) if Instant::now() >= deadline => {
+                        return Err(io::Error::other(format!("couldn’t contact the running instance: {error}")));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(25)),
+                }
             }
-            return Ok(false);
         }
         Err(TryLockError::Error(error)) => return Err(error),
     }
@@ -137,13 +156,6 @@ fn start_instance(on_show: impl Fn() + Send + 'static) -> io::Result<bool> {
         while let Ok((_stream, _)) = listener.accept() { on_show(); }
     })?;
     Ok(true)
-}
-
-pub fn single_instance(on_show: impl Fn() + Send + 'static) -> bool {
-    start_instance(on_show).unwrap_or_else(|error| {
-        log(&format!("single instance: {error}"));
-        false
-    })
 }
 
 /// Takes ownership of a NUL-terminated UTF-8 string allocated by the native layer.

@@ -27,11 +27,13 @@
 
 - (void)fail:(NSString *)reason {
     if (!self.failure) self.failure = reason;
+    self.powered = NO;
     self.ready = NO;
     self.notify(self.wake);
 }
 
 - (void)centralManagerDidUpdateState:(CBCentralManager *)central {
+    if (self.failure) return;
     switch (central.state) {
         case CBManagerStatePoweredOn: {
             self.powered = YES;
@@ -52,6 +54,14 @@
         case CBManagerStateUnsupported:
             [self fail:@"Bluetooth LE is unavailable on this Mac."];
             break;
+        case CBManagerStateResetting:
+            [self.devices removeAllObjects];
+            self.peripheral.delegate = nil;
+            self.peripheral = nil;
+            self.rx = nil;
+            self.tx = nil;
+            [self fail:@"Bluetooth reset. Reconnecting to the knob…"];
+            break;
         default:
             break;
     }
@@ -59,11 +69,13 @@
 
 - (void)centralManager:(CBCentralManager *)central didDiscoverPeripheral:(CBPeripheral *)peripheral
       advertisementData:(NSDictionary<NSString *, id> *)advertisementData RSSI:(NSNumber *)RSSI {
+    if (!self.powered) return;
     self.devices[peripheral.identifier] = peripheral;
     self.notify(self.wake);
 }
 
 - (void)centralManager:(CBCentralManager *)central didConnectPeripheral:(CBPeripheral *)peripheral {
+    if (self.failure) return;
     peripheral.delegate = self;
     [peripheral discoverServices:@[self.serviceID]];
 }
@@ -79,6 +91,7 @@
 }
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverServices:(NSError *)error {
+    if (self.failure) return;
     for (CBService *service in peripheral.services) {
         if (!error && [service.UUID isEqual:self.serviceID]) {
             [peripheral discoverCharacteristics:@[self.rxID, self.txID] forService:service];
@@ -90,6 +103,7 @@
 
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverCharacteristicsForService:(CBService *)service
       error:(NSError *)error {
+    if (self.failure) return;
     for (CBCharacteristic *characteristic in service.characteristics) {
         if ([characteristic.UUID isEqual:self.rxID]) self.rx = characteristic;
         if ([characteristic.UUID isEqual:self.txID]) self.tx = characteristic;
@@ -165,10 +179,12 @@ void detent_ble_close(void *handle) {
     @autoreleasepool {
         DetentBLE *session = (__bridge_transfer DetentBLE *)handle;
         dispatch_sync(session.queue, ^{
-            [session.central stopScan];
             session.central.delegate = nil;
             session.peripheral.delegate = nil;
-            if (session.peripheral) [session.central cancelPeripheralConnection:session.peripheral];
+            if (session.central.state == CBManagerStatePoweredOn) {
+                [session.central stopScan];
+                if (session.peripheral) [session.central cancelPeripheralConnection:session.peripheral];
+            }
             session.peripheral = nil;
         });
     }

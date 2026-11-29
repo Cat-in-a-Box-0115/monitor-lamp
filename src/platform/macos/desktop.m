@@ -52,6 +52,13 @@ char *detent_pick_file(const char *title, const char *extension, bool app) {
     }
 }
 
+bool detent_open_path(const char *path) {
+    @autoreleasepool {
+        NSURL *url = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil];
+        return [NSWorkspace.sharedWorkspace openURL:url];
+    }
+}
+
 bool detent_login_agent(const char *destination, const char *binary) {
     @autoreleasepool {
         NSString *path = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:destination

@@ -101,7 +101,7 @@ pub fn set_autostart(enabled: bool) -> std::io::Result<()> {
 
 /// Returns false if another copy is running (after asking it to show its window).
 /// `on_show` runs on a background thread whenever a second copy is launched.
-pub fn single_instance(on_show: impl Fn() + Send + 'static) -> bool {
+pub fn single_instance(on_show: impl Fn() + Send + 'static) -> std::io::Result<bool> {
     let mutex = wide("Local\\MonitorLamp.SingleInstance");
     let event = wide("Local\\MonitorLamp.Show");
     unsafe {
@@ -110,7 +110,7 @@ pub fn single_instance(on_show: impl Fn() + Send + 'static) -> bool {
         let ev = CreateEventW(std::ptr::null(), 0, 0, event.as_ptr());
         if already {
             SetEvent(ev);
-            return false;
+            return Ok(false);
         }
         let ev = ev as isize;
         std::thread::spawn(move || loop {
@@ -118,7 +118,7 @@ pub fn single_instance(on_show: impl Fn() + Send + 'static) -> bool {
             on_show();
         });
     }
-    true
+    Ok(true)
 }
 
 // --- the main window -------------------------------------------------------------
