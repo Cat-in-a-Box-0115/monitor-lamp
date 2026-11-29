@@ -521,6 +521,10 @@ export component Popup inherits Window {
                         Word { keyboard: true; text: "▶|"; font-size: 11px; clicked => { root.media(2, root.media-track); } }
                     }
                 }
+                if root.native-mac && !root.can-seek: Muted {
+                    text: "Seeking unavailable for this track";
+                    font-size: 11px;
+                }
                 if root.can-seek: Fader {
                     keyboard: true;
                     minimum: root.seek-minimum;

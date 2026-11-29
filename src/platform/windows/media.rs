@@ -3,9 +3,9 @@
 
 use detent::media_watch::{
     read_current_timeline, reported_playback_rate, rescan_delay, scan_candidates, PendingCommands,
-    SeekPreview, Subscriptions, TimelineReading, TimelineSpan, TrackSelection, INITIAL_ART_WAIT,
+    Subscriptions, TimelineReading, TimelineSpan, TrackSelection, INITIAL_ART_WAIT,
 };
-use crate::media::{self, Action, Media, MediaCommand, MediaKey, Sample, ThumbnailCache};
+use crate::media::{self, Action, Media, MediaCommand, MediaKey, PlaybackTimeline, Sample, ThumbnailCache};
 use detent::popup_seek::SeekRange;
 use detent::wake::Wake;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -289,14 +289,13 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
         let mut selection = TrackSelection::default();
         let mut session: Option<Subscriptions<Session, EventRegistrationToken>> = None;
         let mut last: Option<Media> = None;
-        let mut timeline_clock = None;
+        let mut playback = PlaybackTimeline::default();
         let mut delivered: Option<Media> = None;
         let mut sent_none = false;
         let mut retry_art_at = None;
         let mut art_pending_until = None;
         let mut thumbnail = ThumbnailCache::default();
         let mut opaque_sources = std::collections::HashMap::new();
-        let mut preview = None::<SeekPreview>;
         let mut fallback_cursor = 0;
         let mut discovered_revision = None;
         let mut queued = None;
@@ -313,7 +312,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                 pending.command.reject();
                 queued = commands.try_recv().ok();
             }
-            let awaiting_preview = preview.as_ref().is_some_and(SeekPreview::awaiting_release);
+            let awaiting_preview = playback.awaiting_seek();
             let discovery = discovered_revision != Some(manager_revision)
                 || (!awaiting_preview && queued.is_none());
             let revision = events.selection_revision.load(Ordering::Acquire);
@@ -374,8 +373,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
             match chosen {
                 None => {
                     selection.clear();
-                    preview = None;
-                    timeline_clock = None;
+                    playback = PlaybackTimeline::default();
                     retry_art_at = None;
                     art_pending_until = None;
                     if !sent_none {
@@ -394,26 +392,13 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                     });
                     let same_track = last.as_ref().is_some_and(|m| m.track_id == track_id);
                     if !same_track {
-                        preview = None;
-                        timeline_clock = None;
+                        playback = PlaybackTimeline::default();
                         retry_art_at = None;
                         art_pending_until = Some(Instant::now() + INITIAL_ART_WAIT);
                     }
                     let span = selection.bounds();
-                    let rate = if basic.playing { basic.rate.unwrap_or(1.0) } else { 0.0 };
-                    let clock = timeline.clock(span, rate, timeline_clock);
-                    timeline_clock = Some(clock);
-                    let mut publish_seek = false;
-                    let mut seek_readback = None;
-                    if let Some(seek) = preview.take() {
-                        let now = timeline.measured_at;
-                        let sampled_ms = clock.playback.position_at(now);
-                        let published_ms = delivered.as_ref().map_or(sampled_ms, |m| m.pos_at(now));
-                        (preview, publish_seek, seek_readback) = seek.observe(
-                            basic.playing, basic.rate, timeline.timeline_stamp, timeline.position_ticks, now,
-                            (published_ms, sampled_ms),
-                        );
-                    }
+                    let (clock, publish_seek, seek_readback) =
+                        playback.observe(&timeline, span, basic.playing, basic.rate, delivered.as_ref());
                     if let Some(pending) = command {
                         let command = pending.command;
                         // A notification during the read can make this sample stale.
@@ -425,7 +410,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         {
                             command.reject();
                         } else {
-                            match dispatch_command(&s, &timeline, command, &mut preview) {
+                            match dispatch_command(&s, &timeline, command, &mut playback) {
                                 Dispatch::Rejected => command.reject(),
                                 Dispatch::Accepted => {}
                                 Dispatch::Unknown(operation) => unsettled.remember(s, operation),
@@ -456,7 +441,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         retry_art_at.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
                     }
                     let m = Sample { playing, title, artist, source, seek_range, track_id, seek_readback,
-                        dur_ms: span.duration_ms(), clock: clock.playback, position_known: true }
+                        dur_ms: span.duration_ms(), clock, position_known: true }
                         .with_art(new_art, cached_art, last.as_ref());
                     let changed = publish_seek || media::changed(&m, delivered.as_ref(), same_track, measured_at);
                     sent_none = false;
@@ -480,7 +465,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
             if command.is_some() { continue; }
             let playing = last.as_ref().is_some_and(|m| m.playing);
             let mut delay = rescan_delay(Instant::now(), playing, art_pending_until, retry_art_at.filter(|_| refresh_art));
-            if preview.as_ref().is_some_and(SeekPreview::awaiting_release) || queued.is_some() {
+            if playback.awaiting_seek() || queued.is_some() {
                 delay = delay.min(Duration::from_millis(100));
             }
             events.wake.wait(delay);
@@ -494,7 +479,7 @@ enum Dispatch {
     Unknown(IAsyncOperation<bool>),
 }
 
-fn dispatch_command(s: &Session, reading: &TimelineReading, command: MediaCommand, preview: &mut Option<SeekPreview>) -> Dispatch {
+fn dispatch_command(s: &Session, reading: &TimelineReading, command: MediaCommand, playback: &mut PlaybackTimeline) -> Dispatch {
     let started = Instant::now();
     let (operation, seek) = match command.resolve(reading.seek_range) {
         Some(Action::Key(key)) => {
@@ -525,8 +510,7 @@ fn dispatch_command(s: &Session, reading: &TimelineReading, command: MediaComman
         }
     };
     if let Some((target, request_id)) = seek {
-        *preview = Some(SeekPreview::new(preview.as_ref(), request_id, target,
-            reading.timeline_stamp, reading.position_ticks, preview_at));
+        playback.preview_seek(reading, target, request_id, preview_at);
     }
     outcome
 }

@@ -1,5 +1,5 @@
-use crate::media::{self, Action, CoverArt, Media, MediaKey, Sample, ThumbnailCache};
-use detent::media_watch::{rescan_delay, QueuedCommand, SeekPreview, TimelineReading, TimelineSpan, TrackSelection};
+use crate::media::{self, Action, CoverArt, Media, MediaKey, PlaybackTimeline, Sample, ThumbnailCache};
+use detent::media_watch::{rescan_delay, QueuedCommand, TimelineReading, TimelineSpan, TrackSelection};
 use detent::popup_seek::SeekRange;
 use detent::wake::Wake;
 use serde::Deserialize;
@@ -22,12 +22,13 @@ extern "C" {
                             command: i32, seconds: f64, timeout: f64) -> i32;
 }
 
-// Apple Event statuses and the two sample outcomes defined in media.m.
+// Apple Event statuses and the outcomes defined in media.m.
 const NOT_RUNNING: i32 = -600;
 const DENIED: i32 = -1743;
 const NEEDS_PERMISSION: i32 = -1744;
 const IDLE: i32 = 1;
 const TRACK_CHANGED: i32 = 2;
+const SEEK_UNAVAILABLE: i32 = 3;
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
 
 static WAKE: OnceLock<Wake> = OnceLock::new();
@@ -155,9 +156,9 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
         let started = Instant::now();
         let mut selection = TrackSelection::default();
         let mut incumbent = None;
+        let mut seek_unavailable = false;
         let mut delivered: Option<Media> = None;
-        let mut timeline_clock = None;
-        let mut preview = None::<SeekPreview>;
+        let mut playback = PlaybackTimeline::default();
         let mut statuses = None;
         let mut artwork = Artwork::start();
         loop {
@@ -178,8 +179,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
             let Some(chosen) = choose(&music, &spotify, incumbent) else {
                 if let Some(pending) = pending { pending.command.reject(); }
                 selection.clear();
-                timeline_clock = None;
-                preview = None;
+                playback = PlaybackTimeline::default();
                 incumbent = None;
                 if delivered.take().is_some() { on_change(None); }
                 if pending.is_none() { wake.wait(Duration::from_secs(2)); }
@@ -188,48 +188,46 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
             let Observation { session, reading, at } = chosen;
             incumbent = Some(session.player);
             let [_, title, artist] = &reading.identity;
-            let timeline = reading.timeline(session.player, started, *at);
+            let mut timeline = reading.timeline(session.player, started, *at);
             let track_id = selection.observe(session, title, artist, timeline.span);
             let same_track = delivered.as_ref().is_some_and(|m| m.track_id == track_id);
             if !same_track {
+                seek_unavailable = false;
                 artwork.retry_at = None;
-                preview = None;
-                timeline_clock = None;
+                playback = PlaybackTimeline::default();
             }
+            if seek_unavailable { timeline.seek_range = None; }
             let span = selection.bounds();
-            let rate = f64::from(reading.playing && timeline.position_ticks.is_some());
-            let clock = timeline.clock(span, rate, timeline_clock);
-            timeline_clock = Some(clock);
-
-            let (mut publish_seek, mut seek_readback) = (false, None);
-            if let Some(seek) = preview.take() {
-                let sampled_ms = clock.playback.position_at(*at);
-                let published_ms = delivered.as_ref().map_or(sampled_ms, |m| m.pos_at(*at));
-                (preview, publish_seek, seek_readback) = seek.observe(reading.playing, Some(rate),
-                    timeline.timeline_stamp, timeline.position_ticks, *at, (published_ms, sampled_ms));
-            }
+            let position_known = timeline.position_ticks.is_some();
+            let rate = f64::from(reading.playing && position_known);
+            let (clock, publish_seek, seek_readback) =
+                playback.observe(&timeline, span, reading.playing, Some(rate), delivered.as_ref());
             if let Some(pending) = pending {
-                if !media::allows(pending, &selection, Instant::now())
-                    || !dispatch(chosen, &timeline, pending, &mut preview)
-                {
-                    pending.command.reject();
+                let outcome = if media::allows(pending, &selection, Instant::now()) {
+                    dispatch(chosen, &timeline, pending, &mut playback)
+                } else {
+                    Dispatch::Rejected
+                };
+                if outcome != Dispatch::Accepted { pending.command.reject(); }
+                if outcome == Dispatch::SeekUnavailable {
+                    seek_unavailable = true;
+                    timeline.seek_range = None;
                 }
             }
 
             let cached_art = delivered.as_ref().filter(|m| same_track && m.art_id != 0);
             let new_art = artwork.poll(chosen, track_id, cached_art.is_some(), pending.is_none());
-            let position_known = timeline.position_ticks.is_some();
             let m = Sample {
                 playing: reading.playing, title: title.clone(), artist: artist.clone(), source: session.player.name().into(),
                 seek_range: timeline.seek_range, track_id, seek_readback, dur_ms: span.duration_ms(),
-                clock: clock.playback, position_known,
+                clock, position_known,
             }.with_art(new_art.as_ref(), cached_art, delivered.as_ref());
             if publish_seek || media::changed(&m, delivered.as_ref(), same_track, *at) {
                 delivered = Some(m.clone());
                 on_change(Some(m));
             }
             if pending.is_some() { continue; }
-            let delay = if preview.as_ref().is_some_and(SeekPreview::awaiting_release) {
+            let delay = if playback.awaiting_seek() {
                 Duration::from_millis(100)
             } else {
                 rescan_delay(Instant::now(), reading.playing, None, None).min(Duration::from_secs(2))
@@ -239,10 +237,13 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
     });
 }
 
+#[derive(PartialEq, Eq)]
+enum Dispatch { Accepted, Rejected, SeekUnavailable }
+
 fn dispatch(chosen: &Observation, timeline: &TimelineReading, pending: QueuedCommand<media::MediaCommand>,
-            preview: &mut Option<SeekPreview>) -> bool {
-    let Some(action) = pending.command.resolve(timeline.seek_range) else { return false };
-    let Ok(identity) = serde_json::to_vec(&chosen.reading.identity) else { return false };
+            playback: &mut PlaybackTimeline) -> Dispatch {
+    let Some(action) = pending.command.resolve(timeline.seek_range) else { return Dispatch::Rejected };
+    let Ok(identity) = serde_json::to_vec(&chosen.reading.identity) else { return Dispatch::Rejected };
     let (command, seconds) = match action {
         Action::Key(MediaKey::PlayPause) => (0, 0.0),
         Action::Key(MediaKey::Next) => (1, 0.0),
@@ -250,7 +251,7 @@ fn dispatch(chosen: &Observation, timeline: &TimelineReading, pending: QueuedCom
         Action::Seek { target, .. } => (3, target as f64 / TICKS_PER_SECOND),
     };
     let timeout = pending.remaining(Instant::now()).min(Duration::from_millis(600));
-    if timeout.is_zero() { return false; }
+    if timeout.is_zero() { return Dispatch::Rejected; }
     let Session { player, pid, .. } = chosen.session;
     let result = unsafe { detent_media_command(player as i32, pid, identity.as_ptr(),
         identity.len(), command, seconds, timeout.as_secs_f64()) };
@@ -258,13 +259,12 @@ fn dispatch(chosen: &Observation, timeline: &TimelineReading, pending: QueuedCom
         if matches!(action, Action::Seek { .. }) && result != TRACK_CHANGED {
             crate::logging::log(&format!("media: {} seek failed ({result})", player.name()));
         }
-        return false;
+        return if result == SEEK_UNAVAILABLE { Dispatch::SeekUnavailable } else { Dispatch::Rejected };
     }
     if let Action::Seek { target, request_id } = action {
-        *preview = Some(SeekPreview::new(preview.as_ref(), request_id, target,
-            timeline.timeline_stamp, timeline.position_ticks, Instant::now()));
+        playback.preview_seek(timeline, target, request_id, Instant::now());
     }
-    true
+    Dispatch::Accepted
 }
 
 struct ArtRequest {
@@ -333,4 +333,64 @@ fn read_art(request: &ArtRequest, http: &ureq::Agent) -> Option<Vec<u8>> {
     let mut image = Vec::new();
     reply.into_reader().take(LIMIT + 1).read_to_end(&mut image).ok()?;
     (image.len() as u64 <= LIMIT).then_some(image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(player: Player, pid: i32, id: &str, playing: bool) -> Observation {
+        Observation {
+            session: Session { player, pid, track: id.into() },
+            reading: Reading {
+                identity: [id.into(), "Same song".into(), "Same artist".into()],
+                playing,
+                duration: Some(match player { Player::Music => 240.0, Player::Spotify => 240_000.0 }),
+                position: Some(12.75),
+            },
+            at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn both_players_use_seconds_for_position_but_only_music_uses_seconds_for_duration() {
+        for player in [Player::Music, Player::Spotify] {
+            let mut sample = track(player, 1, "a", true);
+            let timeline = sample.reading.timeline(player, sample.at, sample.at);
+            assert_eq!(timeline.position_ticks, Some(127_500_000));
+            assert_eq!(timeline.span.duration_ms(), 240_000);
+            assert_eq!(timeline.seek_range.unwrap().milliseconds(), (0, 240_000));
+            sample.reading.position = None;
+            assert!(sample.reading.timeline(player, sample.at, sample.at).seek_range.is_none());
+            sample.reading.duration = None;
+            sample.reading.position = Some(12.75);
+            assert!(sample.reading.timeline(player, sample.at, sample.at).seek_range.is_none());
+        }
+    }
+
+    #[test]
+    fn playing_beats_paused_and_ties_keep_the_current_player() {
+        let music = Ok(track(Player::Music, 1, "a", true));
+        let mut spotify = Ok(track(Player::Spotify, 2, "b", true));
+        assert_eq!(choose(&music, &spotify, None).unwrap().session.player, Player::Spotify);
+        assert_eq!(choose(&music, &spotify, Some(Player::Music)).unwrap().session.player, Player::Music);
+        spotify.as_mut().unwrap().reading.playing = false;
+        assert_eq!(choose(&music, &spotify, Some(Player::Spotify)).unwrap().session.player, Player::Music);
+    }
+
+    #[test]
+    fn same_title_cannot_authorize_a_command_after_player_or_track_changes() {
+        for other in [track(Player::Music, 1, "b", true), track(Player::Music, 2, "a", true),
+                      track(Player::Spotify, 1, "a", true)] {
+            let original = track(Player::Music, 1, "a", true);
+            let mut selection = TrackSelection::default();
+            let span = original.reading.timeline(Player::Music, original.at, original.at).span;
+            let expected = selection.observe(&original.session, "Same song", "Same artist", span);
+            let command = QueuedCommand::new(media::MediaCommand::Key(MediaKey::Next, expected), original.at);
+            assert!(media::allows(command, &selection, original.at));
+            assert!(!media::allows(command, &selection, original.at + detent::media_watch::SEEK_TIMEOUT));
+            selection.observe(&other.session, "Same song", "Same artist", span);
+            assert!(!media::allows(command, &selection, original.at));
+        }
+    }
 }

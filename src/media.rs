@@ -1,7 +1,10 @@
 //! Media commands and presentation shared by the native player watchers.
 
 use detent::fnv1a;
-use detent::media_watch::{position_changed, PlaybackClock, QueuedCommand, TrackSelection};
+use detent::media_watch::{
+    position_changed, PlaybackClock, QueuedCommand, SeekPreview, TimelineClock, TimelineReading,
+    TimelineSpan, TrackSelection,
+};
 pub use detent::media_watch::Media;
 use detent::popup_seek::{Seek, SeekRange};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -164,6 +167,41 @@ impl ThumbnailCache {
             self.good = Some((fingerprint, art));
         }
         self.good.as_ref().map(|(_, art)| art)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PlaybackTimeline {
+    clock: Option<TimelineClock>,
+    preview: Option<SeekPreview>,
+}
+
+impl PlaybackTimeline {
+    pub(crate) fn awaiting_seek(&self) -> bool {
+        self.preview.as_ref().is_some_and(SeekPreview::awaiting_release)
+    }
+
+    pub(crate) fn preview_seek(&mut self, reading: &TimelineReading, target: i64, request: Option<u64>, now: Instant) {
+        self.preview = Some(SeekPreview::new(self.preview.as_ref(), request, target,
+            reading.timeline_stamp, reading.position_ticks, now));
+    }
+
+    pub(crate) fn observe(
+        &mut self, reading: &TimelineReading, span: TimelineSpan, playing: bool, reported_rate: Option<f64>,
+        delivered: Option<&Media>,
+    ) -> (PlaybackClock, bool, Option<u64>) {
+        let rate = if playing { reported_rate.unwrap_or(1.0) } else { 0.0 };
+        let clock = reading.clock(span, rate, self.clock);
+        self.clock = Some(clock);
+        let (mut publish, mut readback) = (false, None);
+        if let Some(seek) = self.preview.take() {
+            let at = reading.measured_at;
+            let sampled_ms = clock.playback.position_at(at);
+            let published_ms = delivered.map_or(sampled_ms, |m| m.pos_at(at));
+            (self.preview, publish, readback) = seek.observe(playing, reported_rate, reading.timeline_stamp,
+                reading.position_ticks, at, (published_ms, sampled_ms));
+        }
+        (clock.playback, publish, readback)
     }
 }
 

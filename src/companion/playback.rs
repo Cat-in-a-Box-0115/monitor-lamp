@@ -57,7 +57,8 @@ pub(super) fn control(message: &Msg) -> bool {
 }
 
 fn now_playing(m: &Media) -> Msg {
-    Msg::NowPlaying { playing: m.playing, pos_ms: m.pos_now(), dur_ms: if m.position_known { m.dur_ms } else { 0 }, title: m.title.clone(), artist: m.artist.clone() }
+    let (pos_ms, dur_ms) = if m.position_known { (m.pos_now(), m.dur_ms) } else { (0, 0) };
+    Msg::NowPlaying { playing: m.playing, pos_ms, dur_ms, title: m.title.clone(), artist: m.artist.clone() }
 }
 
 pub(super) fn refresh_position(now: Instant, reconnected: bool) {

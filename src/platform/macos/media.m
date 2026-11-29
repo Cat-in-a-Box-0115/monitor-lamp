@@ -5,7 +5,7 @@
 
 // Terms come from Music.sdef and Spotify.sdef, the apps' AppleScript dictionaries.
 enum { Music, Spotify };
-enum { Idle = 1, TrackChanged = 2 };
+enum { Idle = 1, TrackChanged = 2, SeekUnavailable = 3 };
 enum { PlayPause, Next, Previous, Seek };
 
 typedef void (*ReceiveBytes)(void *, const void *, size_t);
@@ -60,7 +60,8 @@ static NSAppleEventDescriptor *send_event(NSAppleEventDescriptor *app, AEEventCl
     if (object) [event setParamDescriptor:object forKeyword:keyDirectObject];
     if (data) [event setParamDescriptor:data forKeyword:keyAEData];
     double remaining = deadline - now();
-    if (remaining <= 0) {
+    // Apple Event timeouts are expressed internally in 60 Hz ticks.
+    if (remaining < 1.0 / 60.0) {
         *status = errAETimeout;
         return nil;
     }
@@ -87,7 +88,9 @@ static NSArray<NSString *> *identity(NSAppleEventDescriptor *app, int player, do
     int status;
     NSAppleEventDescriptor *track = property('pTrk', nil);
     if (!track) return nil;
-    NSString *title = get(app, 'pnam', track, deadline, &status).stringValue;
+    NSAppleEventDescriptor *name = get(app, 'pnam', track, deadline, &status);
+    if (name.descriptorType == typeType && name.typeCodeValue == 'msng') return nil;
+    NSString *title = name.stringValue;
     if (!title.length) return nil;
     NSString *artist = get(app, 'pArt', track, deadline, &status).stringValue ?: @"";
     NSString *identifier = get(app, player == Music ? 'pPIS' : 'ID  ', track, deadline, &status).stringValue;
@@ -155,6 +158,9 @@ int detent_media_command(int player, int pid, const void *identity_json, size_t 
             if (!position) return memFullErr;
             send_event(app, kAECoreSuite, kAESetData, position,
                        [NSAppleEventDescriptor descriptorWithDouble:seconds], deadline, &status);
+            if (status == errAEEventNotHandled || status == errAENotModifiable || status == errAEWriteDenied) {
+                return SeekUnavailable;
+            }
         } else {
             const AEEventID commands[] = {'PlPs', 'Next', 'Prev'};
             if (command < PlayPause || command > Previous) return errAEEventNotHandled;
