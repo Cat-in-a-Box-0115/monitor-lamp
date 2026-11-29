@@ -11,7 +11,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Foreground {
     hwnd: isize,
-    pub pid: u32,
+    pid: u32,
 }
 
 #[cfg(test)]
@@ -82,4 +82,8 @@ pub fn inject_history(expected: Foreground, steps: i8) {
     }
     if !held { inputs.push(key(VK_CONTROL, true)); }
     send_if_current(expected, &inputs);
+}
+
+pub fn app_path(target: Foreground) -> Option<String> {
+    super::desktop::exe_of(target.pid)
 }

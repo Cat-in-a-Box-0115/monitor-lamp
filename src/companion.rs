@@ -2,22 +2,32 @@
 // front) and keeps it flowing over the link; carries out what the knob asks the PC to do.
 // The snapshot always holds the latest state, so a (re)connected knob gets everything at once.
 
+#[cfg(windows)]
 use crate::audio::{self, Cmd};
 use crate::knob::{self, FwEvent, Out, Outbox, Transport};
+#[cfg(windows)]
 use crate::media::{self, Media, ART_KNOB};
 use crate::stats::Sampler;
-use crate::winutil::log;
+#[cfg(windows)]
+use crate::logging::log;
 use detent::apps::{self, AppRule};
-use detent::link::{nothing_playing, Snapshot};
+use detent::link::Snapshot;
+#[cfg(windows)]
+use detent::link::nothing_playing;
+#[cfg(windows)]
 use detent::lyrics::{self, Found, TrackKey, Tracker};
+#[cfg(windows)]
 use detent::microphone::{MicCommand, MicState};
 use detent::protocol::{Msg, DIAL_SURFACE, MAX_APP, MODE_BRUSH_UNDO, MODE_SURFACE_DIAL};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver};
+#[cfg(windows)]
+use std::sync::mpsc::{Sender, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What's playing and its lyrics, under one lock so a lyric line always belongs to the media it's read with
+#[cfg(windows)]
 struct Playing {
     media: Option<Media>,
     lyrics: Tracker,
@@ -54,11 +64,16 @@ impl Focus {
 struct Companion {
     snap: Arc<Mutex<Snapshot>>,
     tx: Outbox,
+    #[cfg(windows)]
     playing: Mutex<Playing>,
+    #[cfg(windows)]
     melodia: Mutex<lyrics::MelodiaIndex>,
+    #[cfg(windows)]
     lyrics_wake: SyncSender<()>,
     connection: Arc<Mutex<Connection>>,
+    #[cfg(windows)]
     audio: audio::Commands,
+    #[cfg(windows)]
     display: Sender<u8>,
     focus: Mutex<Focus>,
 }
@@ -105,13 +120,14 @@ pub fn set_lamp_state(state: &detent::lamp::State) {
     }));
 }
 
+#[cfg(windows)]
 fn now_playing(m: &Media) -> Msg {
     Msg::NowPlaying { playing: m.playing, pos_ms: m.pos_now(), dur_ms: m.dur_ms, title: m.title.clone(), artist: m.artist.clone() }
 }
 
 fn time_msg() -> Msg {
     let unix = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as u32).unwrap_or(0);
-    Msg::Time { unix, tz_min: crate::winutil::utc_offset_minutes() }
+    Msg::Time { unix, tz_min: crate::desktop::utc_offset_minutes() }
 }
 
 pub fn set_knob_accent(rgb: u32) {
@@ -121,16 +137,19 @@ pub fn set_knob_accent(rgb: u32) {
     }
 }
 
+#[cfg(windows)]
 fn set_lyrics(m: Msg) {
     c().snap.lock().unwrap().lyrics = m.clone();
     send(m);
 }
 
+#[cfg(windows)]
 fn key_of(m: &Option<Media>) -> Option<TrackKey> {
     m.as_ref().map(|m| TrackKey::from_millis(m.title.clone(), m.artist.clone(), m.dur_ms))
 }
 
 /// Starts a lyrics lookup for generation `generation` on its own thread; never blocks the caller
+#[cfg(windows)]
 fn fetch_lyrics(generation: u64, key: TrackKey, local_only: bool, log_lookup: bool) {
     thread::spawn(move || {
         let dir = detent::settings::dir().join("lyrics");
@@ -170,6 +189,7 @@ fn fetch_lyrics(generation: u64, key: TrackKey, local_only: bool, log_lookup: bo
 }
 
 /// Asks the tracker whether lyrics need clearing or fetching for what's playing now
+#[cfg(windows)]
 fn check_lyrics() {
     let mut playing = c().playing.lock().unwrap();
     let key = key_of(&playing.media);
@@ -189,6 +209,7 @@ fn check_lyrics() {
     }
 }
 
+#[cfg(windows)]
 fn on_media(m: Option<Media>, show: &(dyn Fn(Option<Media>) + Send + Sync)) {
     let co = c();
     let mut playing = co.playing.lock().unwrap();
@@ -236,6 +257,7 @@ fn on_media(m: Option<Media>, show: &(dyn Fn(Option<Media>) + Send + Sync)) {
     show(m);
 }
 
+#[cfg(windows)]
 fn follow_lyrics(wake: Receiver<()>) {
     thread::spawn(move || {
         const FALLBACK: Duration = Duration::from_secs(1);
@@ -267,7 +289,8 @@ fn ticker(wake: Receiver<()>) {
         let mut sampler = None;
         let mut last_generation = None;
         let mut next_stats = Instant::now();
-        let mut next_lyrics = Instant::now();
+        let mut next_time = Instant::now();
+        #[cfg(windows)]
         let mut last_np = Instant::now();
         loop {
             let now = Instant::now();
@@ -276,6 +299,7 @@ fn ticker(wake: Receiver<()>) {
             last_generation = generation;
             if let Some(generation) = generation {
                 refresh_focus(reconnected);
+                #[cfg(windows)]
                 {
                     let p = co.playing.lock().unwrap();
                     if let Some(m) = p.media.as_ref().filter(|m| m.playing) {
@@ -300,13 +324,14 @@ fn ticker(wake: Receiver<()>) {
                     next_stats = now + Duration::from_secs(2);
                 }
             }
-            if now >= next_lyrics {
+            if now >= next_time {
                 co.snap.lock().unwrap().time = Some(time_msg());
+                #[cfg(windows)]
                 check_lyrics();
-                next_lyrics = now + Duration::from_secs(1);
+                next_time = now + Duration::from_secs(1);
             }
             let delay = if generation.is_some() { Duration::from_millis(200) }
-                        else { next_lyrics.saturating_duration_since(Instant::now()) };
+                        else { next_time.saturating_duration_since(Instant::now()) };
             if matches!(wake.recv_timeout(delay), Err(mpsc::RecvTimeoutError::Disconnected)) {
                 break;
             }
@@ -323,7 +348,7 @@ fn refresh_focus(force: bool) {
     let foreground = crate::focus::foreground();
     let changed = f.foreground != foreground;
     if !force && !changed && (foreground.is_none() || !f.exe.is_empty()) { return; }
-    let exe = foreground.and_then(|target| crate::winutil::exe_of(target.pid)).unwrap_or_default();
+    let exe = foreground.and_then(crate::focus::app_path).unwrap_or_default();
     let (base_mode, label) = apps::focus_for(&exe, &RULES.lock().unwrap());
     let selection = apps::dial_selection(&crate::app().settings.lock().unwrap().dial_modes, &exe);
     let mode = apps::override_mode(selection).map_or(base_mode, |(code, _)| code);
@@ -383,26 +408,33 @@ fn turn(knob_mode: u8, steps: i8, focus_id: Option<u32>) {
 fn from_knob(m: Msg, rest: &(dyn Fn(Msg) + Send)) {
     let Some(co) = C.get() else { return rest(m) };
     match m {
+        #[cfg(windows)]
         Msg::SetAppVolume { id, vol, muted } => {
             co.audio.send(Cmd::App { id, vol, muted });
         }
+        #[cfg(windows)]
         Msg::SetMic { muted } => {
             log(&format!("knob: mic {}", if muted { "muted" } else { "on" }));
             co.audio.send(Cmd::Mic(MicCommand::Set(muted)));
         }
+        #[cfg(windows)]
         Msg::SetMonitor { bright } => {
             let _ = co.display.send(bright.min(100));
         }
         Msg::Turn { mode, steps } => turn(mode, steps, None),
         Msg::ScopedTurn { mode, steps, focus_id } => turn(mode, steps, Some(focus_id)),
         Msg::SetDialMode { mode, app, focus_id } => set_dial_mode(mode, &app, focus_id),
+        #[cfg(windows)]
         Msg::Seek { position_ms, track_id } => media::seek(position_ms, track_id),
+        #[cfg(windows)]
         Msg::MediaControl { action, track_id } => match action {
             0 => media::key_for(media::MediaKey::PlayPause, track_id),
             1 => media::key_for(media::MediaKey::Next, track_id),
             2 => media::key_for(media::MediaKey::Prev, track_id),
             _ => {}
         },
+        #[cfg(target_os = "macos")]
+        Msg::SetAppVolume { .. } | Msg::SetMic { .. } | Msg::SetMonitor { .. } | Msg::Seek { .. } | Msg::MediaControl { .. } => {}
         m => rest(m),
     }
 }
@@ -412,10 +444,13 @@ fn from_knob(m: Msg, rest: &(dyn Fn(Msg) + Send)) {
 /// `on_knob` for each message from the knob (LAMP_STATE, LOG).
 /// `show_monitor` runs when the monitor's brightness is first read and whenever it changes.
 pub fn start(
+    #[cfg(windows)]
     show_media: impl Fn(Option<Media>) + Send + Sync + 'static,
     on_conn: impl Fn(Option<Transport>) + Send + 'static,
     on_knob: impl Fn(Msg) + Send + 'static,
+    #[cfg(windows)]
     show_monitor: impl Fn(Option<u8>) + Send + 'static,
+    #[cfg(windows)]
     show_mic: impl Fn(Option<MicState>) + Send + 'static,
     show_ble_status: impl Fn(String) + Send + 'static,
 ) {
@@ -440,6 +475,7 @@ pub fn start(
                     s.stats = None;
                 }
             }
+            #[cfg(windows)]
             if let Some(co) = C.get() { co.audio.refresh_mixer(); }
             let _ = ticker_wake.try_send(());
             on_conn(transport);
@@ -447,6 +483,7 @@ pub fn start(
         show_ble_status,
     );
     // These report from their own threads, possibly before C is set, so they use their own handles
+    #[cfg(windows)]
     let audio = audio::start({
         let connection = connection.clone();
         move || connection.lock().unwrap().active()
@@ -475,6 +512,7 @@ pub fn start(
             let _ = tx.send(Out::Msg(m));
         }
     }, show_mic);
+    #[cfg(windows)]
     let display = crate::display::start({
         let (snap, tx) = (snap.clone(), tx.clone());
         move |b| {
@@ -484,21 +522,37 @@ pub fn start(
             show_monitor(b);
         }
     });
+    #[cfg(windows)]
     let (lyrics_wake, lyric_rx) = mpsc::sync_channel(1);
     let _ = C.set(Companion {
         snap,
         tx,
+        #[cfg(windows)]
         lyrics_wake,
+        #[cfg(windows)]
         playing: Mutex::new(Playing { media: None, lyrics: Tracker::default() }),
+        #[cfg(windows)]
         melodia: Mutex::new(lyrics::MelodiaIndex::default()),
         connection,
+        #[cfg(windows)]
         audio,
+        #[cfg(windows)]
         display,
         focus: Mutex::new(Focus::default()),
     });
+    #[cfg(windows)]
     c().audio.refresh_mixer();
+    #[cfg(windows)]
     media::start(move |m| on_media(m, &show_media));
+    #[cfg(windows)]
     follow_lyrics(lyric_rx);
+    #[cfg(target_os = "macos")]
+    {
+        let co = c();
+        let no_monitor = Msg::Monitor { bright: None };
+        co.snap.lock().unwrap().monitor = Some(no_monitor.clone());
+        send(no_monitor);
+    }
     ticker(ticker_rx);
 }
 
@@ -524,17 +578,20 @@ pub fn set_rules(rules: Vec<AppRule>) {
     if C.get().is_some() { refresh_focus(true); }
 }
 
+#[cfg(windows)]
 pub fn refresh_mixer() {
     if let Some(co) = C.get() { co.audio.refresh_mixer(); }
 }
 
 /// Monitor brightness from the popup
+#[cfg(windows)]
 pub fn set_monitor(pct: u8) {
     if let Some(co) = C.get() {
         let _ = co.display.send(pct.min(100));
     }
 }
 
+#[cfg(windows)]
 pub fn toggle_mic(endpoint: String) {
     if let Some(co) = C.get() {
         co.audio.send(Cmd::Mic(MicCommand::Toggle { endpoint }));
@@ -581,7 +638,7 @@ mod tests {
         use crate::focus::Foreground;
         use detent::protocol::{DIAL_AUTO, MODE_ZOOM};
         let target = Foreground::test_window(55, 7);
-        let other = Foreground::test_window(56, 7);
+        let other = Foreground::test_window(56, if cfg!(windows) { 7 } else { 8 });
         let f = Focus { foreground: Some(target), id: 8, exe: "Plot.exe".into(),
             mode: MODE_BRUSH_UNDO, app: "Plot".into(), ..Focus::default() };
         assert!(f.accepts_choice(DIAL_AUTO, "Plot", 8, Some(target)));

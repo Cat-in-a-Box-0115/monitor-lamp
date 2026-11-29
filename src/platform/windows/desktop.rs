@@ -2,9 +2,9 @@
 // instance, window styling.
 
 use std::ffi::c_void;
-use std::io::Write;
+use crate::logging::log;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
@@ -53,62 +53,13 @@ pub fn local_time_label(unix: u64) -> String {
     }
 }
 
-fn timestamp() -> String {
+pub fn timestamp() -> String {
     let st = unsafe {
         let mut st = std::mem::zeroed();
         GetLocalTime(&mut st);
         st
     };
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond)
-}
-
-// --- log -----------------------------------------------------------------
-
-static ACTIVE_LOG: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
-
-fn primary_log_file() -> PathBuf {
-    crate::settings::dir().join("detent.log")
-}
-
-/// The last successfully written log, including the fallback when AppData was unavailable.
-pub fn log_file() -> PathBuf {
-    ACTIVE_LOG.get_or_init(|| Mutex::new(None)).lock().unwrap().clone().unwrap_or_else(primary_log_file)
-}
-
-fn append_log(main: &std::path::Path, fallback: &std::path::Path, line: &str) -> std::io::Result<PathBuf> {
-    let append = |path: &std::path::Path, text: &str| -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(text.as_bytes())
-    };
-    match append(main, line) {
-        Ok(()) => Ok(main.to_owned()),
-        Err(e) => {
-            append(fallback, &format!("{}  (main log {} failed: {e})\n", line.trim_end(), main.display()))?;
-            Ok(fallback.to_owned())
-        }
-    }
-}
-
-/// %APPDATA%\Detent\detent.log — written synchronously so lines
-/// survive the process being killed at sign-out. If that file can't be
-/// written, lines (and the reason) go to %TEMP%\detent.log instead.
-pub fn log(msg: &str) {
-    let line = format!("{} [{}] {}\n", timestamp(), std::process::id(), msg);
-    // Serialize both the writes and the active-path update so Open log follows the latest line.
-    let mut active = ACTIVE_LOG.get_or_init(|| Mutex::new(None)).lock().unwrap();
-    match append_log(&primary_log_file(), &std::env::temp_dir().join("detent.log"), &line) {
-        Ok(path) => *active = Some(path),
-        Err(e) => eprintln!("Detent couldn't write either log: {e}"),
-    }
-}
-
-pub fn rotate_log() {
-    let f = primary_log_file();
-    if std::fs::metadata(&f).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
-        let _ = std::fs::rename(&f, f.with_extension("log.old"));
-    }
 }
 
 pub fn open_path(path: &std::path::Path) {
@@ -124,7 +75,7 @@ pub fn open_path(path: &std::path::Path) {
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "Detent";
 
-pub fn set_autostart(enabled: bool) {
+pub fn set_autostart(enabled: bool) -> std::io::Result<()> {
     let key = wide(RUN_KEY);
     let name = wide(RUN_NAME);
     unsafe {
@@ -143,6 +94,7 @@ pub fn set_autostart(enabled: bool) {
             RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
         }
     }
+    Ok(())
 }
 
 // --- single instance -------------------------------------------------------
@@ -386,24 +338,43 @@ pub fn pick_file(title: &str, filter: &[(&str, &str)]) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn logging_follows_fallback_and_recovers_when_primary_becomes_writable() {
-        let root = std::env::temp_dir().join(format!("detent-log-test-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let blocker = root.join("blocker");
-        std::fs::write(&blocker, "blocks a directory").unwrap();
-        let primary = blocker.join("detent.log");
-        let fallback = root.join("fallback.log");
-        assert_eq!(append_log(&primary, &fallback, "fallback entry\n").unwrap(), fallback);
-        let text = std::fs::read_to_string(&fallback).unwrap();
-        assert!(text.contains("fallback entry") && text.contains("main log") && text.contains("failed"));
-        std::fs::remove_file(&blocker).unwrap();
-        assert_eq!(append_log(&primary, &fallback, "recovered entry\n").unwrap(), primary);
-        assert_eq!(std::fs::read_to_string(&primary).unwrap(), "recovered entry\n");
-        std::fs::remove_dir_all(&root).unwrap();
+pub fn is_installed() -> bool {
+    !std::env::current_exe().map(|p| p.to_string_lossy().contains("\\target\\")).unwrap_or(true)
+}
+
+pub fn pick_app() -> Option<PathBuf> {
+    pick_file("Add an app turn rule", &[("Windows programs (*.exe)", "*.exe")])
+}
+
+pub fn activate_window(_: &slint::Window) {
+    prepare_native_window(0);
+}
+
+/// Styles the native window, fixes its moves between screens, and brings it to
+/// the front. The window only exists once the event loop has created it, so
+/// this retries for a moment.
+fn prepare_native_window(attempt: u32) {
+    match find_own_window("Detent") {
+        Some(hwnd) => {
+            style_window(hwnd, 0x1f1f1f);
+            fix_dpi_resizing(hwnd);
+            unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+            }
+        }
+        None if attempt < 20 => {
+            slint::Timer::single_shot(Duration::from_millis(50), move || prepare_native_window(attempt + 1));
+        }
+        None => log("couldn't find the main window to style it"),
     }
+}
+
+
+pub fn pick_firmware() -> Option<PathBuf> {
+    pick_file("Knob firmware", &[("Knob firmware (*.bin)", "*.bin")])
 }

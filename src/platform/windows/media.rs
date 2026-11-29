@@ -364,7 +364,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
             match Manager::RequestAsync().and_then(|op| op.get()) {
                 Ok(m) => break m,
                 Err(e) => {
-                    crate::winutil::log(&format!("media: no session manager ({e}), retrying"));
+                    crate::logging::log(&format!("media: no session manager ({e}), retrying"));
                     thread::sleep(Duration::from_secs(30));
                 }
             }
@@ -675,7 +675,7 @@ fn dispatch_command(s: &Session, reading: &TimelineReading, command: MediaComman
     let (outcome, preview_at) = match await_smtc(&operation, started + SMTC_WAIT) {
         Some(Ok(true)) => (Dispatch::Accepted, Instant::now()),
         Some(_) => {
-            if seek.is_some() { crate::winutil::log("media: selected player did not accept seek"); }
+            if seek.is_some() { crate::logging::log("media: selected player did not accept seek"); }
             return Dispatch::Rejected;
         }
         None => {

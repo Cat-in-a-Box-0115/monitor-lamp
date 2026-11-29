@@ -1,10 +1,12 @@
+#[cfg(windows)]
+use crate::{media, show_mixer_pins};
 use crate::{
     app, apply_circadian, apply_state, begin_power, circadian, companion,
-    is_installed, kelvin_color, media, persist_settings, poll_state, popup, publish_rules, quit,
+    apply_autostart, desktop, kelvin_color, logging, persist_settings, poll_state, popup, publish_rules, quit,
     refresh_album_power, rgb_of, send_manual_backlight, set_bg_color, set_circadian_enabled, set_power, settings, show_circadian,
-    show_curve, show_mixer_pins, show_settings, show_turn_overrides, show_window, start_album, start_flow, start_sync,
+    show_curve, show_settings, show_turn_overrides, show_window, start_album, start_flow, start_sync,
     stop_album, stop_flow, stop_sync,
-    test_lamp_settings, toggle_circadian_pause, touched, ui_do, unix_now, update_firmware, update_settings, winutil, AppWindow,
+    test_lamp_settings, toggle_circadian_pause, touched, ui_do, unix_now, update_firmware, update_settings, AppWindow,
     KnobColour, Popup, SMOOTH_LABELS,
 };
 use detent::apps::TURN_MODES;
@@ -53,6 +55,7 @@ fn send_setup(ui: &AppWindow, msg: Msg, kind: SetupKind, summary: String) -> Res
     Ok(())
 }
 
+#[cfg(windows)]
 fn change_mixer_pins(change: impl Fn(&mut Vec<detent::apps::MixerPin>) -> bool + Send + 'static) {
     let st = {
         let mut st = app().settings.lock().unwrap();
@@ -64,7 +67,7 @@ fn change_mixer_pins(change: impl Fn(&mut Vec<detent::apps::MixerPin>) -> bool +
     companion::refresh_mixer();
 }
 
-#[cfg(feature = "experimental-ble")]
+#[cfg(all(windows, feature = "experimental-ble"))]
 fn wire_bluetooth_settings(ui: &AppWindow) {
     use crate::{knob_ble, BleDeviceRow};
 
@@ -114,7 +117,7 @@ fn wire_bluetooth_settings(ui: &AppWindow) {
 }
 
 pub(super) fn wire_callbacks(ui: &AppWindow) {
-    #[cfg(feature = "experimental-ble")]
+    #[cfg(all(windows, feature = "experimental-ble"))]
     wire_bluetooth_settings(ui);
     let w = ui.as_weak();
 
@@ -217,10 +220,10 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
     let u = w.clone();
     ui.on_sync_clicked(move || {
         let ui = u.unwrap();
-        if app().sync.running() { stop_sync(&ui) } else { start_sync(&ui) }
+        if app().sync_running() { stop_sync(&ui) } else { start_sync(&ui) }
     });
 
-    ui.set_mode_names(ModelRc::new(VecModel::from_iter(TURN_MODES.iter().map(|mode| mode.label.into()))));
+    ui.set_mode_names(ModelRc::new(VecModel::from_iter(TURN_MODES.iter().filter(|mode| !cfg!(target_os = "macos") || mode.code != detent::protocol::MODE_SURFACE_DIAL).map(|mode| mode.label.into()))));
     ui.set_knob_colours(ModelRc::new(VecModel::from_iter(detent::settings::KNOB_COLOURS.map(|(name, rgb)| KnobColour {
         name: name.into(), fill: slint::Color::from_argb_encoded(0xff00_0000 | rgb),
     }))));
@@ -256,9 +259,10 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
             "circadian.dim" => s.circadian.dim = v,
             _ => {}
         });
-        if key == "openAtLogin" && is_installed() {
-            winutil::set_autostart(v);
+        if key == "openAtLogin" && desktop::is_installed() {
+            apply_autostart(&ui, v);
         }
+        #[cfg(windows)]
         if key == "showBrowserMedia" {
             media::refresh();
         }
@@ -286,6 +290,7 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
         match key.as_str() {
             "flowSpeed" => app().flow.set_speed(n),
             "syncSmoothing" => {
+                #[cfg(windows)]
                 app().sync.smoothing.store(n, Ordering::Relaxed);
                 ui.set_sync_smooth_label(SMOOTH_LABELS[n.min(10) as usize].into());
             }
@@ -330,7 +335,7 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
         }
     });
 
-    ui.on_open_log(|| winutil::open_path(&winutil::log_file()));
+    ui.on_open_log(|| desktop::open_path(&logging::log_file()));
 
     let u = w.clone();
     ui.on_settings_opened(move || {
@@ -340,7 +345,7 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
             ui.window().set_size(slint::LogicalSize::new(size.width.max(760.0), size.height.max(560.0)));
         }
         show_settings(&ui);
-        #[cfg(feature = "experimental-ble")]
+        #[cfg(all(windows, feature = "experimental-ble"))]
         ui.invoke_ble_scan();
     });
 
@@ -368,7 +373,7 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
     });
 
     ui.on_add_app_rule(|| {
-        let Some(path) = winutil::pick_file("Add an app turn rule", &[("Windows programs (*.exe)", "*.exe")]) else { return };
+        let Some(path) = desktop::pick_app() else { return };
         let ui = app().ui.unwrap();
         let result = {
             let mut st = app().settings.lock().unwrap();
@@ -406,29 +411,32 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
         companion::set_rules(st.app_modes);
     });
 
+    #[cfg(windows)]
     ui.on_pin_mixer_app(|| {
-        let Some(path) = winutil::pick_file("Pin an app to the knob mixer", &[("Windows programs (*.exe)", "*.exe")]) else { return };
+        let Some(path) = desktop::pick_file("Pin an app to the knob mixer", &[("Windows programs (*.exe)", "*.exe")]) else { return };
         if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
             change_mixer_pins(move |pins| detent::apps::pin_app(pins, &path.to_string_lossy()));
         }
     });
+    #[cfg(windows)]
     ui.on_remove_mixer_pin(|id| change_mixer_pins(move |pins| {
         let len = pins.len();
         pins.retain(|pin| pin.id != id as u32);
         pins.len() != len
     }));
+    #[cfg(windows)]
     ui.on_move_mixer_pin(|id, offset| change_mixer_pins(move |pins| detent::apps::move_pin(pins, id as u32, offset as isize)));
 
     ui.on_open_settings_file(|| {
         let path = settings::file();
         if path.is_file() {
-            winutil::open_path(&path);
+            desktop::open_path(&path);
         } else {
             update_settings(true, |_| {});
             thread::spawn(move || {
                 app().settings_writer.flush();
                 if path.is_file() {
-                    ui_do(move |_| winutil::open_path(&path));
+                    ui_do(move |_| desktop::open_path(&path));
                 }
             });
         }
@@ -475,6 +483,7 @@ pub(super) fn wire_popup(p: &Popup, ui: &AppWindow) {
             ui.invoke_main_temp_moved(v);
         }
     });
+    #[cfg(windows)]
     p.on_media(|i, track_id| {
         media::key_for(match i {
             0 => media::MediaKey::Prev,
@@ -503,13 +512,18 @@ pub(super) fn wire_popup(p: &Popup, ui: &AppWindow) {
     });
     p.on_bg_options(open.clone());
     p.on_open_window(open);
+    #[cfg(windows)]
     p.on_screen_moved(|v| companion::set_monitor(v.round().clamp(0.0, 100.0) as u8));
+    #[cfg(windows)]
     p.on_mic_toggle(|endpoint| companion::toggle_mic(endpoint.to_string()));
+    #[cfg(windows)]
     p.on_seek_start(popup::start_seek);
+    #[cfg(windows)]
     p.on_seek_cancel({
         let pw = pw.clone();
         move || { if let Some(p) = pw.upgrade() { popup::cancel_seek(&p); } }
     });
+    #[cfg(windows)]
     p.on_seek_done({
         let pw = pw.clone();
         move |position| { if let Some(p) = pw.upgrade() { popup::finish_seek(&p, position); } }

@@ -350,6 +350,7 @@ export component Popup inherits Window {
     in property <string> mic-endpoint;
     in property <bool> mic-muted;
     in property <bool> has-screen;
+    in property <bool> native-mac;
     in-out property <float> screen: 50;
 
     callback main-toggled(bool);
@@ -587,6 +588,9 @@ export component AppWindow inherits Window {
     in property <string> sync-smooth-label: "Fast";
 
     // settings
+    in property <bool> native-mac;
+    in property <bool> login-available: true;
+    in property <string> login-error;
     in property <Prefs> prefs;
     in property <[KnobColour]> knob-colours;
     callback set-knob-colour(int);
@@ -778,7 +782,7 @@ export component AppWindow inherits Window {
                     Word { text: "colour"; font-size: 12px; active: root.mode == 0; clicked => { root.mode-selected(0); } }
                     Word { text: "flow"; font-size: 12px; active: root.mode == 1; clicked => { root.mode-selected(1); } }
                     Word { text: "screen"; font-size: 12px; active: root.mode == 2; clicked => { root.mode-selected(2); } }
-                    Word { text: "album"; font-size: 12px; active: root.mode == 3; clicked => { root.mode-selected(3); } }
+                    if !root.native-mac: Word { text: "album"; font-size: 12px; active: root.mode == 3; clicked => { root.mode-selected(3); } }
                 }
             }
             Rectangle { height: 12px; }
@@ -1031,6 +1035,7 @@ export component AppWindow inherits Window {
                     }
 
                     if root.settings-page == 1: LampSettings {
+                        native-mac: root.native-mac;
                         lamp-status: root.lamp-status;
                         lamp-editing <=> root.lamp-editing;
                         lamp-draft-ip <=> root.lamp-draft-ip;
@@ -1052,11 +1057,13 @@ export component AppWindow inherits Window {
                     }
 
                     if root.settings-page == 2: MediaSettings {
+                        available: !root.native-mac;
                         prefs: root.prefs;
                         set-bool(key, value) => { root.set-bool(key, value); }
                     }
 
                     if root.settings-page == 3: AppSettings {
+                        native-mac: root.native-mac;
                         app-modes: root.app-modes;
                         mode-names: root.mode-names;
                         turn-overrides: root.turn-overrides;
@@ -1072,6 +1079,9 @@ export component AppWindow inherits Window {
                     }
 
                     if root.settings-page == 4: GeneralSettings {
+                        native-mac: root.native-mac;
+                        login-available: root.login-available;
+                        login-error: root.login-error;
                         prefs: root.prefs;
                         set-bool(key, value) => { root.set-bool(key, value); }
                     }

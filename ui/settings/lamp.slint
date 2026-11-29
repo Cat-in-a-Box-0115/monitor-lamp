@@ -7,6 +7,7 @@ export component LampSettings inherits VerticalLayout {
     in-out property <bool> lamp-editing;
     in-out property <string> lamp-draft-ip;
     in property <Prefs> prefs;
+    in property <bool> native-mac;
     in-out property <string> lamp-draft-token;
     in-out property <string> lamp-test;
     in property <bool> lamp-testing;
@@ -90,7 +91,7 @@ export component LampSettings inherits VerticalLayout {
                 toggled(v) => { root.set-bool("sleepWake", v); }
             }
             ToggleRow {
-                label: "Off when locked";
+                label: root.native-mac ? "Off when switching away from this session" : "Off when locked";
                 checked: root.prefs.lock-unlock;
                 divider: true;
                 toggled(v) => { root.set-bool("lockUnlock", v); }
@@ -113,6 +114,10 @@ export component LampSettings inherits VerticalLayout {
                 toggled(v) => { root.set-bool("offAtShutdown", v); }
             }
         }
+    }
+
+    if root.native-mac: Card {
+        CardNote { text: "DDC monitor brightness is unavailable on macOS."; }
     }
 
     time-of-day := Section {

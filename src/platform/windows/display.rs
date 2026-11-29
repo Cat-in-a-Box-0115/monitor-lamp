@@ -80,7 +80,7 @@ pub fn start(on_change: impl Fn(Option<u8>) + Send + 'static) -> Sender<u8> {
         let mut first = true;
         detent::monitor::run(&rx, Duration::from_secs(60), read, set, |level| {
             if first {
-                crate::winutil::log(&format!("monitor: {}", level.map_or("no DDC/CI brightness".into(), |b| format!("brightness {b}%"))));
+                crate::logging::log(&format!("monitor: {}", level.map_or("no DDC/CI brightness".into(), |b| format!("brightness {b}%"))));
                 first = false;
             }
             on_change(level);

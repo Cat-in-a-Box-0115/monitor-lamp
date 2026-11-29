@@ -1,28 +1,31 @@
 #![windows_subsystem = "windows"]
 
-mod audio;
+#[cfg(windows)]
 mod capture;
 mod companion;
-mod display;
-mod focus;
-mod hooks;
 mod knob;
-#[cfg(feature = "experimental-ble")]
-mod knob_ble;
-mod media;
+mod logging;
+mod platform;
 mod popup;
-mod stats;
 mod tray;
 mod ui_callbacks;
-mod winutil;
+
+use platform::{desktop, focus, hooks, stats};
+#[cfg(windows)]
+use platform::{audio, display, media};
+#[cfg(all(windows, feature = "experimental-ble"))]
+use platform::knob_ble;
 
 slint::include_modules!();
 
+#[cfg(windows)]
 use capture::ScreenSync;
 use detent::backlight::{Readback, Write};
 use detent::circadian;
 use detent::flow::{self, FlowPlayer};
-use detent::lamp::{self, Lamp, State};
+#[cfg(windows)]
+use detent::lamp;
+use detent::lamp::{Lamp, State};
 use detent::album_colour::AlbumColour;
 use detent::latest::Latest;
 use detent::power_request::{Intent, Output, PowerRequests, Request};
@@ -35,13 +38,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use winutil::log;
+use logging::log;
 
 // Fade lengths for the automatic on/off; the lamp fades by itself, so the PC
 // doesn't have to stay awake for it.
 const FADE_OFF_MS: u32 = 2500;
 const FADE_ON_MS: u32 = 1500;
-const WINDOW_BG: u32 = 0x1f1f1f;
 
 const SWATCHES: [u32; 10] = [0xff3b30, 0xff9500, 0xffcc00, 0x34c759, 0x00c7be, 0x0a84ff, 0x5e5ce6, 0xbf5af2, 0xff2d55, 0xffffff];
 const FLOWS: &[(&str, &[u32])] = &[
@@ -54,6 +56,7 @@ const FLOWS: &[(&str, &[u32])] = &[
 ];
 const SMOOTH_LABELS: [&str; 11] =
     ["Instant", "Very fast", "Fast", "Fast", "Balanced", "Balanced", "Smooth", "Smooth", "Very smooth", "Very smooth", "Ambient"];
+#[cfg(windows)]
 const SYNC_IDLE: &str = "";
 
 struct App {
@@ -61,6 +64,7 @@ struct App {
     settings_writer: settings::Writer,
     lamp: Arc<Lamp>,
     flow: Arc<FlowPlayer>,
+    #[cfg(windows)]
     sync: Arc<ScreenSync>,
     album: Mutex<AlbumColour>,
     ui: slint::Weak<AppWindow>,
@@ -81,8 +85,26 @@ struct App {
     send_bg_bright: Arc<Latest<u32>>,
     send_backlight: Arc<Latest<Write<'static>>>,
     backlight_readback: Mutex<Readback>,
+    #[cfg(windows)]
     dry_run: bool,
 }
+
+impl App {
+    fn sync_running(&self) -> bool {
+        #[cfg(windows)]
+        return self.sync.running();
+        #[cfg(target_os = "macos")]
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn start_sync(ui: &AppWindow) {
+    ui.set_sync_hex("Screen sync is unavailable on macOS.".into());
+}
+
+#[cfg(target_os = "macos")]
+fn stop_sync(_: &AppWindow) {}
 
 static APP: OnceLock<App> = OnceLock::new();
 
@@ -147,10 +169,6 @@ fn touched() -> u64 {
     a.input_seq.fetch_add(1, Ordering::SeqCst) + 1
 }
 
-fn is_installed() -> bool {
-    !std::env::current_exe().map(|p| p.to_string_lossy().contains("\\target\\")).unwrap_or(true)
-}
-
 // --- lamp actions (worker threads) ------------------------------------------
 
 fn refresh_state(request: Request<'_>) -> Option<State> {
@@ -172,7 +190,7 @@ fn remember_state(s: &State) {
 /// Reads the lamp for the window and popup, unless screen sync or a flow is streaming to it
 pub(crate) fn refresh_shown_state() {
     let a = app();
-    if !a.sync.running() && !a.lamp.streaming() {
+    if !a.sync_running() && !a.lamp.streaming() {
         poll_state();
     }
 }
@@ -247,7 +265,7 @@ fn set_power(request: Request<'static>, on: bool, with_bg: bool, persist: bool, 
 }
 
 fn circadian_target(st: &Settings) -> (circadian::Target, u32) {
-    let (h, m, s) = winutil::local_hms();
+    let (h, m, s) = desktop::local_hms();
     let t = circadian::target_at(h as f64 * 60.0 + m as f64 + s as f64 / 60.0, &st.circadian);
     let bright = ((st.user_brightness.unwrap_or(100) as f64 * t.factor).round() as u32).max(1);
     (t, bright)
@@ -307,6 +325,7 @@ fn off_now(reason: &str) {
         return;
     }
     a.flow.stop();
+    #[cfg(windows)]
     a.sync.stop();
     a.album.lock().unwrap().stop();
     let sent = a.lamp.off_now(true, FADE_OFF_MS); // whole lamp, backlight included
@@ -314,12 +333,12 @@ fn off_now(reason: &str) {
     a.settings_writer.flush();
 }
 
-fn on_hook(e: hooks::Event) {
+fn on_hook(e: platform::Event) {
     let a = app();
     let st = settings();
     match e {
-        hooks::Event::SessionEnd => off_now("session end"),
-        hooks::Event::Suspend => {
+        platform::Event::SessionEnd => off_now("session end"),
+        platform::Event::Suspend => {
             if !st.sleep_wake {
                 a.power_requests.cancel_wake();
                 log("suspend");
@@ -332,7 +351,7 @@ fn on_hook(e: hooks::Event) {
             let sent = a.lamp.off_now(true, FADE_OFF_MS);
             log(&format!("suspend: off {}", if sent { "sent" } else { "NOT sent" }));
         }
-        hooks::Event::Resume => {
+        platform::Event::Resume => {
             log("resume");
             a.session_ending.store(false, Ordering::SeqCst);
             if st.sleep_wake {
@@ -341,11 +360,11 @@ fn on_hook(e: hooks::Event) {
                 thread::spawn(apply_circadian);
             }
         }
-        hooks::Event::Lock if st.lock_unlock => {
+        platform::Event::Lock if st.lock_unlock => {
             request_power(Intent::Off, st.backlight_with_main, false, 300);
         }
-        hooks::Event::Lock => a.power_requests.cancel_wake(),
-        hooks::Event::Unlock if st.lock_unlock => {
+        platform::Event::Lock => a.power_requests.cancel_wake(),
+        platform::Event::Unlock if st.lock_unlock => {
             request_power(Intent::Wake, st.backlight_with_main, false, 300);
         }
         _ => {}
@@ -444,7 +463,7 @@ fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
         ui.set_main_tint(kelvin_color(r.ct as u32));
     }
     ui.set_bg_on(r.bg_power);
-    if !a.sync.running() && !a.flow.running() {
+    if !a.sync_running() && !a.flow.running() {
         show_bg_color(ui, r.bg_rgb);
     }
     poll_state();
@@ -452,6 +471,7 @@ fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
 
 // --- UI updates (UI thread) -----------------------------------------------------
 
+#[cfg(windows)]
 fn show_media(ui: &AppWindow, m: Option<media::Media>) {
     let update = {
         let mut album = app().album.lock().unwrap();
@@ -498,6 +518,7 @@ fn show_knob(ui: &AppWindow, transport: Option<knob::Transport>) {
     }
 }
 
+#[cfg(windows)]
 fn show_monitor(b: Option<u8>) {
     ui_do(move |_| {
         if let Some(p) = app().popup.upgrade() {
@@ -509,6 +530,7 @@ fn show_monitor(b: Option<u8>) {
     });
 }
 
+#[cfg(windows)]
 fn show_mic(state: Option<detent::microphone::MicState>) {
     ui_do(move |_| {
         if let Some(p) = app().popup.upgrade() {
@@ -529,7 +551,7 @@ fn update_firmware() {
     let Some(generation) = companion::update_target() else {
         return say("Wait for the knob to connect.".into(), false);
     };
-    let Some(path) = winutil::pick_file("Knob firmware", &[("Knob firmware (*.bin)", "*.bin")]) else {
+    let Some(path) = desktop::pick_firmware() else {
         return ui_do(|ui| ui.set_fw_busy(false));
     };
     let mut image = Vec::new();
@@ -593,6 +615,7 @@ fn show_turn_overrides(ui: &AppWindow, st: &Settings) {
     }))));
 }
 
+#[cfg(windows)]
 fn show_mixer_pins(ui: &AppWindow, st: &Settings) {
     ui.set_mixer_pins(ModelRc::new(VecModel::from_iter(st.mixer_pins.iter().map(|pin| MixerPinRow {
         id: pin.id as i32, name: pin.name.as_str().into(),
@@ -617,7 +640,7 @@ fn apply_state(ui: &AppWindow, s: &State) {
     }
     ui.set_bg_on(s.bg_power);
     ui.set_bg_bright(s.bg_bright as f32);
-    if !a.sync.running() && !a.flow.running() && !a.album.lock().unwrap().running() {
+    if !a.sync_running() && !a.flow.running() && !a.album.lock().unwrap().running() {
         show_bg_color(ui, s.bg_rgb);
     }
     refresh_album_power(ui);
@@ -664,7 +687,7 @@ fn show_circadian(ui: &AppWindow) {
     let st = settings();
     let now = unix_now();
     ui.set_auto_active(st.circadian.enabled);
-    ui.set_auto_resume(st.circadian.paused_until(now).map(winutil::local_time_label).unwrap_or_default().into());
+    ui.set_auto_resume(st.circadian.paused_until(now).map(desktop::local_time_label).unwrap_or_default().into());
     if st.circadian.active(now) {
         let (t, _) = circadian_target(&st);
         ui.set_main_temp(t.ct as f32);
@@ -681,7 +704,7 @@ fn show_curve(ui: &AppWindow, c: &settings::Circadian) {
         let y = 92.0 - circadian::target_at(m, c).factor * 80.0;
         path += &format!("{} {m} {y:.1} ", if i == 0 { "M" } else { "L" });
     }
-    let (h, m, _) = winutil::local_hms();
+    let (h, m, _) = desktop::local_hms();
     ui.set_curve_colors(ModelRc::new(VecModel::from(colors)));
     ui.set_curve_path(path.into());
     ui.set_now_frac((h as f32 * 60.0 + m as f32) / 1440.0);
@@ -723,6 +746,14 @@ fn show_settings(ui: &AppWindow) {
     tray::set_circadian_checked(c.enabled);
 }
 
+fn apply_autostart(ui: &AppWindow, enabled: bool) {
+    let error = desktop::set_autostart(enabled).err().map_or_else(String::new, |error| {
+        log(&format!("launch at login: {error}"));
+        format!("Couldn’t update launch at login. {error}")
+    });
+    ui.set_login_error(error.into());
+}
+
 fn apply_loaded_settings(ui: &AppWindow) {
     let a = app();
     let st = settings();
@@ -731,14 +762,18 @@ fn apply_loaded_settings(ui: &AppWindow) {
     *a.circ_last.lock().unwrap() = (None, None);
     a.lamp.configure(&st.ip, &st.token);
     a.flow.set_speed(st.flow_speed);
+    #[cfg(windows)]
     a.sync.smoothing.store(st.sync_smoothing, Ordering::Relaxed);
-    if is_installed() && !a.settings.lock().unwrap().recovering() {
-        winutil::set_autostart(st.open_at_login);
+    if desktop::is_installed() && !a.settings.lock().unwrap().recovering() {
+        apply_autostart(ui, st.open_at_login);
     }
     companion::set_knob_accent(st.knob_accent());
+    #[cfg(windows)]
     media::refresh();
     publish_rules(ui, &st);
+    #[cfg(windows)]
     show_mixer_pins(ui, &st);
+    #[cfg(windows)]
     companion::refresh_mixer();
     show_settings(ui);
     show_status(ui);
@@ -782,7 +817,7 @@ fn restore_flow(request: Request<'static>) {
     ui_do(move |ui| {
         request.for_output(Output::Back).run(|| {
             let a = app();
-            a.flow.resume(&settings(), ui.get_mode() == 3 || a.sync.running());
+            a.flow.resume(&settings(), ui.get_mode() == 3 || a.sync_running());
         });
     });
 }
@@ -880,10 +915,11 @@ fn stop_flow(ui: &AppWindow) {
     }
 }
 
+#[cfg(windows)]
 fn start_sync(ui: &AppWindow) {
     let a = app();
     stop_album(ui);
-    if a.sync.running() {
+    if a.sync_running() {
         return;
     }
     stop_flow(ui);
@@ -902,11 +938,13 @@ fn start_sync(ui: &AppWindow) {
     ui.set_sync_running(true);
 }
 
+#[cfg(windows)]
 fn stop_sync(ui: &AppWindow) {
     let a = app();
-    if !a.sync.running() {
+    if !a.sync_running() {
         return;
     }
+    #[cfg(windows)]
     a.sync.stop();
     ui.set_sync_running(false);
     ui.set_sync_hex("not running".into());
@@ -1006,38 +1044,16 @@ fn toggle_circadian_pause(ui: &AppWindow) {
 fn show_window(ui: &AppWindow) {
     let _ = ui.show();
     app().visible.store(true, Ordering::Relaxed);
-    prepare_native_window(0);
+    desktop::activate_window(ui.window());
     show_circadian(ui);
-    if !app().sync.running() {
+    if !app().sync_running() {
         poll_state();
-    }
-}
-
-/// Styles the native window, fixes its moves between screens, and brings it to
-/// the front. The window only exists once the event loop has created it, so
-/// this retries for a moment.
-fn prepare_native_window(attempt: u32) {
-    match winutil::find_own_window("Detent") {
-        Some(hwnd) => {
-            winutil::style_window(hwnd, WINDOW_BG);
-            winutil::fix_dpi_resizing(hwnd);
-            unsafe {
-                use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
-                if IsIconic(hwnd) != 0 {
-                    ShowWindow(hwnd, SW_RESTORE);
-                }
-                SetForegroundWindow(hwnd);
-            }
-        }
-        None if attempt < 20 => {
-            slint::Timer::single_shot(Duration::from_millis(50), move || prepare_native_window(attempt + 1));
-        }
-        None => log("couldn't find the main window to style it"),
     }
 }
 
 fn quit() {
     log("quit by user");
+    #[cfg(windows)]
     app().sync.stop();
     app().flow.stop();
     let _ = slint::quit_event_loop();
@@ -1128,7 +1144,7 @@ fn scheduler() {
                 || a.settings.lock().unwrap().circadian.pause_until.is_some_and(|until| unix_now() >= until) {
                 apply_circadian();
             }
-            if tick % 10 == 0 && a.visible.load(Ordering::Relaxed) && !a.sync.running() && !a.lamp.streaming() {
+            if tick % 10 == 0 && a.visible.load(Ordering::Relaxed) && !a.sync_running() && !a.lamp.streaming() {
                 poll_state();
             }
         }
@@ -1136,7 +1152,7 @@ fn scheduler() {
 }
 
 fn main() {
-    winutil::rotate_log();
+    logging::rotate_log();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let at_login = args.iter().any(|a| a == "--hidden");
     log(&format!(
@@ -1145,9 +1161,9 @@ fn main() {
         if at_login { " (at sign-in)" } else { "" },
         args.join(" ")
     ));
-    log(&format!("logging to {}", winutil::log_file().display()));
+    log(&format!("logging to {}", logging::log_file().display()));
 
-    if !winutil::single_instance(|| {
+    if !desktop::single_instance(|| {
         log("second launch, showing window");
         let _ = slint::invoke_from_event_loop(|| {
             if let Some(ui) = APP.get().and_then(|a| a.ui.upgrade()) {
@@ -1165,10 +1181,20 @@ fn main() {
         None => format!("settings: loaded, lamp {}", if st.ip.is_empty() { "(no ip)" } else { &st.ip }),
     });
 
-    #[cfg(feature = "experimental-ble")]
+    #[cfg(all(windows, feature = "experimental-ble"))]
     let _ble_ui_apartment = knob_ble::Apartment::ui().map_err(|e| log(&format!("Bluetooth UI initialization: {e}")));
+    #[cfg(target_os = "macos")]
+    desktop::init();
     let ui = AppWindow::new().expect("couldn't create the window");
     let pop = Popup::new().expect("couldn't create the popup");
+    #[cfg(target_os = "macos")]
+    {
+        ui.set_native_mac(true);
+        pop.set_native_mac(true);
+        if !desktop::is_installed() {
+            ui.set_login_available(false);
+        }
+    }
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     ui.set_swatches(ModelRc::new(VecModel::from(SWATCHES.iter().map(|c| color(*c)).collect::<Vec<_>>())));
     ui.set_flows(ModelRc::new(VecModel::from(FLOWS.iter().map(|(n, c)| flow_item(n, c)).collect::<Vec<_>>())));
@@ -1223,6 +1249,7 @@ fn main() {
         }
     });
 
+    #[cfg(windows)]
     let sync = ScreenSync::new(st.sync_smoothing);
     let flow = FlowPlayer::new(lamp.clone());
     let (on_at_login, start_hidden, backlight_with_main) = (st.on_at_login, st.start_hidden, st.backlight_with_main);
@@ -1237,6 +1264,7 @@ fn main() {
         }),
         lamp,
         flow,
+        #[cfg(windows)]
         sync,
         album: Mutex::new(AlbumColour::default()),
         ui: ui.as_weak(),
@@ -1257,6 +1285,7 @@ fn main() {
         send_bg_bright,
         send_backlight,
         backlight_readback: Mutex::new(Readback::default()),
+        #[cfg(windows)]
         dry_run: std::env::var_os("LAMP_DRY_RUN").is_some(),
     });
 
@@ -1274,8 +1303,17 @@ fn main() {
     };
     hooks::start(on_hook);
     scheduler();
-    companion::start(|m| ui_do(move |ui| show_media(ui, m)), |up| ui_do(move |ui| show_knob(ui, up)),
-        on_knob, show_monitor, show_mic, |status| ui_do(move |ui| ui.set_ble_status(status.into())));
+    companion::start(
+        #[cfg(windows)]
+        |m| ui_do(move |ui| show_media(ui, m)),
+        |up| ui_do(move |ui| show_knob(ui, up)),
+        on_knob,
+        #[cfg(windows)]
+        show_monitor,
+        #[cfg(windows)]
+        show_mic,
+        |status| ui_do(move |ui| ui.set_ble_status(status.into())),
+    );
     log(&format!(
         "window and tray created{}; lamp {}",
         if tray.is_some() { "" } else { " (NO tray)" },

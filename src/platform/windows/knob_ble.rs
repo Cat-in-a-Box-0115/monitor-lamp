@@ -54,7 +54,7 @@ impl WriteTiming {
         if n == 0 { return; }
         self.elapsed_us.sort_unstable();
         let percentile = |p: usize| self.elapsed_us[(p * n).div_ceil(100) - 1];
-        crate::winutil::log(&format!("knob_perf BLE write observed: mtu={} n={n} queue_full={} p50_us={} p95_us={}",
+        crate::logging::log(&format!("knob_perf BLE write observed: mtu={} n={n} queue_full={} p50_us={} p95_us={}",
             self.mtu, self.retries, percentile(50), percentile(95)));
         self.elapsed_us.clear();
         self.retries = 0;

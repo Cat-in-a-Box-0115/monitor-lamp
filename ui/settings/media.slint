@@ -1,12 +1,16 @@
-import { Section, Card, ToggleRow } from "shared.slint";
+import { Section, Card, CardNote, ToggleRow } from "shared.slint";
 import { Prefs } from "types.slint";
 
 export component MediaSettings inherits Section {
     in property <Prefs> prefs;
+    in property <bool> available: true;
     callback set-bool(string, bool);
 
     title: "Now playing";
-    Card {
+    if !root.available: Card {
+        CardNote { text: "Now playing, lyrics and album backlighting are unavailable on macOS."; }
+    }
+    if root.available: Card {
         ToggleRow {
             label: "Show lyric translations";
             checked: root.prefs.lyric-translations;

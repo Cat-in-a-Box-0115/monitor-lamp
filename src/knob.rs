@@ -4,18 +4,18 @@
 use detent::knob_session::{drain, expire_confirmation, run_connection, Confirmation, Runtime, SetupTimedOut, Verified};
 pub use detent::knob_session::{FwEvent, Out, Outbox, Transport};
 use detent::knob_transport::{retry_delay, AfterUsb, Arbiter, Attempt, RECONNECT_INTERVAL};
-#[cfg(not(feature = "experimental-ble"))]
+#[cfg(not(all(windows, feature = "experimental-ble")))]
 use detent::knob_transport::ProbeResult;
-#[cfg(feature = "experimental-ble")]
+#[cfg(all(windows, feature = "experimental-ble"))]
 use detent::knob_transport::UsbProbe;
-#[cfg(feature = "experimental-ble")]
+#[cfg(all(windows, feature = "experimental-ble"))]
 use detent::ble_selection::{preference, Preference};
 use detent::link::{Snapshot, UsbResumed};
 use detent::protocol::{Msg, PID, VID};
 use detent::usb_discovery::{Identity as Endpoint, PortBackoff, Serial};
 use detent::wake::Wake;
 use std::io::{self, Read, Write};
-#[cfg(feature = "experimental-ble")]
+#[cfg(all(windows, feature = "experimental-ble"))]
 use std::sync::mpsc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -93,7 +93,7 @@ fn open_wired(endpoint: &Endpoint) -> io::Result<WiredIo> {
     }
     let mut port = serialport::new(&endpoint.name, 115_200).timeout(Duration::from_secs(2)).open()?;
     if endpoint.serial.is_some() && !usb_mapping_is_current(endpoint) {
-        return Err(io::Error::new(io::ErrorKind::NotConnected, "USB device changed while opening the COM port"));
+        return Err(io::Error::new(io::ErrorKind::NotConnected, "USB device changed while opening the serial port"));
     }
     // TinyUSB's CDC only sends once the host raises DTR.
     port.write_data_terminal_ready(true)
@@ -126,7 +126,7 @@ fn connect_wired(
         match result {
             Ok(link) => return Some(Wired { endpoint, link }),
             Err(error) => {
-                crate::winutil::log(&format!("knob: {}: {error}", endpoint.name));
+                crate::logging::log(&format!("knob: {}: {error}", endpoint.name));
                 backoff.failed(endpoint.name, Instant::now());
             }
         }
@@ -134,7 +134,7 @@ fn connect_wired(
     None
 }
 
-#[cfg(feature = "experimental-ble")]
+#[cfg(all(windows, feature = "experimental-ble"))]
 fn start_usb_probe(backoff: &Arc<Mutex<PortBackoff>>, wake: &Arc<Wake>) -> Option<Receiver<Option<Wired>>> {
     let (tx, rx) = mpsc::sync_channel(1);
     let backoff = backoff.clone();
@@ -146,7 +146,7 @@ fn start_usb_probe(backoff: &Arc<Mutex<PortBackoff>>, wake: &Arc<Wake>) -> Optio
     match worker {
         Ok(_) => Some(rx),
         Err(error) => {
-            crate::winutil::log(&format!("knob: could not start USB probe: {error}"));
+            crate::logging::log(&format!("knob: could not start USB probe: {error}"));
             None
         }
     }
@@ -187,14 +187,14 @@ fn usb_mapping_is_current(endpoint: &Endpoint) -> bool {
     }))
 }
 
-#[cfg(feature = "experimental-ble")]
+#[cfg(all(windows, feature = "experimental-ble"))]
 struct BleEnvironment {
     enabled: bool,
     id: Option<String>,
     wired_override: bool,
 }
 
-#[cfg(feature = "experimental-ble")]
+#[cfg(all(windows, feature = "experimental-ble"))]
 impl BleEnvironment {
     fn with_preference<T>(&self, read: impl FnOnce(Preference<'_>) -> T) -> T {
         let settings = crate::app().settings.lock().unwrap();
@@ -206,13 +206,13 @@ impl BleEnvironment {
     }
 }
 
-struct WindowsRuntime<'a> {
+struct HostRuntime<'a> {
     wake: &'a Wake,
     keep_running: Option<&'a dyn Fn() -> bool>,
     usb_endpoint: Option<&'a Endpoint>,
 }
 
-impl Runtime for WindowsRuntime<'_> {
+impl Runtime for HostRuntime<'_> {
     fn now(&self) -> Instant { Instant::now() }
 
     fn keep_running(&self) -> bool { self.keep_running.is_none_or(|check| check()) }
@@ -231,7 +231,7 @@ impl Runtime for WindowsRuntime<'_> {
         result
     }
 
-    fn log(&self, message: &str) { crate::winutil::log(message); }
+    fn log(&self, message: &str) { crate::logging::log(message); }
 }
 
 /// Starts the link worker and reports changes to the verified transport.
@@ -244,35 +244,35 @@ pub fn start(
     let wake = Arc::new(Wake::default());
     let (out, rx) = Outbox::new(wake.clone());
     thread::spawn(move || {
-        let runtime = WindowsRuntime { wake: &wake, keep_running: None, usb_endpoint: None };
+        let runtime = HostRuntime { wake: &wake, keep_running: None, usb_endpoint: None };
         let mut pending: Option<Confirmation> = None;
         let mut target = None;
         let mut generation = 0u64;
         let backoff = Arc::new(Mutex::new(PortBackoff::default()));
-        #[cfg(feature = "experimental-ble")]
+        #[cfg(all(windows, feature = "experimental-ble"))]
         let ble = BleEnvironment {
             enabled: std::env::var("DETENT_KNOB_BLE").as_deref() == Ok("1"),
             id: std::env::var("DETENT_KNOB_BLE_ID").ok(),
             wired_override: std::env::var_os("DETENT_KNOB_PORT").is_some(),
         };
-        #[cfg(feature = "experimental-ble")]
+        #[cfg(all(windows, feature = "experimental-ble"))]
         let mut selected = None;
-        #[cfg(feature = "experimental-ble")]
+        #[cfg(all(windows, feature = "experimental-ble"))]
         let mut last_status = String::new();
-        #[cfg(feature = "experimental-ble")]
+        #[cfg(all(windows, feature = "experimental-ble"))]
         let mut status = |new: String| {
             if last_status != new {
                 last_status = new.clone();
                 on_ble_status(new);
             }
         };
-        #[cfg(not(feature = "experimental-ble"))]
+        #[cfg(not(all(windows, feature = "experimental-ble")))]
         let _ = on_ble_status;
         let mut arbiter = Arbiter::new(false);
-        #[cfg(feature = "experimental-ble")]
+        #[cfg(all(windows, feature = "experimental-ble"))]
         let mut probe = UsbProbe::new(runtime.now());
         loop {
-            #[cfg(feature = "experimental-ble")]
+            #[cfg(all(windows, feature = "experimental-ble"))]
             let bluetooth_id = {
                 let current = ble.with_preference(|choice| match choice {
                     Preference::Disabled => (false, None),
@@ -295,31 +295,31 @@ pub fn start(
             expire_confirmation(&runtime, &mut pending);
             let deadline = pending.as_ref().map(|p| p.deadline);
             let attempt = arbiter.choose(pending.is_some(), || {
-                #[cfg(feature = "experimental-ble")]
+                #[cfg(all(windows, feature = "experimental-ble"))]
                 return probe.poll(runtime.now());
-                #[cfg(not(feature = "experimental-ble"))]
+                #[cfg(not(all(windows, feature = "experimental-ble")))]
                 ProbeResult::Idle
             }, |same_knob| {
                 connect_wired(target.as_ref().filter(|_| same_knob), deadline, &backoff)
             });
             match attempt {
                 Attempt::Usb(Wired { endpoint, link }) => {
-                    let usb_runtime = WindowsRuntime { usb_endpoint: Some(&endpoint), ..runtime };
+                    let usb_runtime = HostRuntime { usb_endpoint: Some(&endpoint), ..runtime };
                     let result = run_connection(&usb_runtime, link, Transport::Usb, endpoint.serial.as_ref(), &snap, &rx, &on_msg, &on_conn,
                                                 &mut generation, &mut pending, &mut || None::<Wired>);
                     let resumed = result.as_ref().is_err_and(|error| {
                         error.get_ref().is_some_and(|inner| inner.is::<UsbResumed>() || inner.is::<SetupTimedOut>())
                     });
                     if let Err(e) = result {
-                        crate::winutil::log(&format!("knob: {}: {e}", endpoint.name));
+                        crate::logging::log(&format!("knob: {}: {e}", endpoint.name));
                     }
                     target = Some(endpoint);
-                    #[cfg(feature = "experimental-ble")]
+                    #[cfg(all(windows, feature = "experimental-ble"))]
                     arbiter.set_bluetooth_enabled(ble.with_preference(|choice| choice != Preference::Disabled));
                     match arbiter.after_usb(resumed, pending.is_some()) {
                         AfterUsb::Reopen => continue,
                         AfterUsb::TryBluetooth => {
-                            #[cfg(feature = "experimental-ble")]
+                            #[cfg(all(windows, feature = "experimental-ble"))]
                             {
                                 probe = UsbProbe::new(runtime.now());
                             }
@@ -328,12 +328,12 @@ pub fn start(
                         AfterUsb::RetryLater => {}
                     }
                 }
-                #[cfg(feature = "experimental-ble")]
+                #[cfg(all(windows, feature = "experimental-ble"))]
                 Attempt::WaitForProbe => {
                     wake.wait(Duration::from_millis(250));
                     continue;
                 }
-                #[cfg(feature = "experimental-ble")]
+                #[cfg(all(windows, feature = "experimental-ble"))]
                 Attempt::Bluetooth => {
                     let started = runtime.now();
                     let id = bluetooth_id.as_deref();
@@ -351,8 +351,8 @@ pub fn start(
                     match result {
                         Ok(link) => {
                             status("Bluetooth knob connected.".into());
-                            crate::winutil::log(&format!("knob: Bluetooth HELLO after {} ms", started.elapsed().as_millis()));
-                            let bluetooth_runtime = WindowsRuntime { keep_running: Some(&keep_running), ..runtime };
+                            crate::logging::log(&format!("knob: Bluetooth HELLO after {} ms", started.elapsed().as_millis()));
+                            let bluetooth_runtime = HostRuntime { keep_running: Some(&keep_running), ..runtime };
                             match run_connection(&bluetooth_runtime, link, Transport::Bluetooth, None, &snap, &rx, &on_msg,
                                                  &on_conn, &mut generation, &mut pending,
                                                  &mut || probe.promote(runtime.now(), || start_usb_probe(&backoff, &wake))) {
@@ -362,18 +362,18 @@ pub fn start(
                                     status("Bluetooth link closed.".into());
                                 }
                                 Err(error) => {
-                                    crate::winutil::log(&format!("knob: Bluetooth: {error}"));
+                                    crate::logging::log(&format!("knob: Bluetooth: {error}"));
                                     status(crate::knob_ble::short_error(&error));
                                 }
                             }
                         }
                         Err(error) => {
-                            crate::winutil::log(&format!("knob: Bluetooth after {} ms: {error}", started.elapsed().as_millis()));
+                            crate::logging::log(&format!("knob: Bluetooth after {} ms: {error}", started.elapsed().as_millis()));
                             status(crate::knob_ble::short_error(&error));
                         }
                     }
                 }
-                #[cfg(not(feature = "experimental-ble"))]
+                #[cfg(not(all(windows, feature = "experimental-ble")))]
                 Attempt::Bluetooth | Attempt::WaitForProbe => unreachable!(),
                 Attempt::RetryLater => {}
             }

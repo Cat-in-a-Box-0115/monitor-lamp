@@ -91,7 +91,7 @@ impl Default for Settings {
         Settings {
             ip: String::new(),
             token: String::new(),
-            open_at_login: true,
+            open_at_login: !cfg!(target_os = "macos"),
             start_hidden: true,
             close_to_tray: true,
             knob_colour: 0,
@@ -158,10 +158,17 @@ impl Circadian {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn dir() -> PathBuf {
+    std::env::home_dir().expect("home directory unavailable").join("Library/Application Support/Detent")
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn dir() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Detent")
 }
 
+#[cfg(not(target_os = "macos"))]
 /// Where Monitor Lamp (Detent's earlier name) kept its settings
 pub fn old_file() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Monitor Lamp").join("settings.json")
@@ -205,11 +212,11 @@ pub fn file() -> PathBuf {
 
 /// The settings, plus why they fell back to defaults if they did
 pub fn load() -> (Settings, Option<String>) {
-    load_from(&old_file(), &file())
+    load_from(&file(), retry_load)
 }
 
-fn load_from(old: &Path, path: &Path) -> (Settings, Option<String>) {
-    match read_profile(old, path) {
+fn load_from(path: &Path, read: impl FnOnce() -> io::Result<Settings>) -> (Settings, Option<String>) {
+    match read() {
         Ok(s) => (s, None),
         Err(e) if e.kind() == io::ErrorKind::NotFound
             && std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
@@ -221,9 +228,13 @@ fn load_from(old: &Path, path: &Path) -> (Settings, Option<String>) {
 }
 
 pub fn retry_load() -> io::Result<Settings> {
+    #[cfg(target_os = "macos")]
+    return read_existing(&file());
+    #[cfg(not(target_os = "macos"))]
     read_profile(&old_file(), &file())
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn read_profile(old: &Path, path: &Path) -> io::Result<Settings> {
     migrate_from(old, path)
         .map_err(|e| io::Error::other(format!("Could not import {}: {e}", old.display())))?;
@@ -453,7 +464,15 @@ fn write_staged(
         #[cfg(windows)]
         let stage = protection.stage(&temp);
         #[cfg(not(windows))]
-        let stage = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp);
+        let stage = {
+            let mut options = std::fs::OpenOptions::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.write(true).create_new(true).open(&temp)
+        };
         match stage {
             Ok(file) => break (temp, file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -654,12 +673,12 @@ mod tests {
         let d = tmp("recovery");
         let path = d.join("settings.json");
         let legacy = d.join("legacy.json");
-        let (settings, error) = load_from(&legacy, &path);
+        let (settings, error) = load_from(&path, || read_profile(&legacy, &path));
         assert!(error.is_none());
         assert!(Live::new(settings, false).writable().is_some());
 
         std::fs::write(&path, "{").unwrap();
-        let (settings, error) = load_from(&legacy, &path);
+        let (settings, error) = load_from(&path, || read_profile(&legacy, &path));
         assert!(error.is_some());
         let mut live = Live::new(settings, true);
         live.set_brightness(20);
@@ -734,7 +753,7 @@ mod tests {
         std::fs::write(&backup, "{").unwrap();
 
         assert!(!migrate_from(&legacy, &path).unwrap());
-        let (settings, error) = load_from(&legacy, &path);
+        let (settings, error) = load_from(&path, || read_profile(&legacy, &path));
         assert!(error.is_some());
         let mut live = Live::new(settings, true);
         live.set_brightness(42);
@@ -777,7 +796,7 @@ mod tests {
         let old = dir.join("Monitor Lamp").join("settings.json");
         let path = dir.join("Detent").join("settings.json");
         std::fs::create_dir_all(&old).unwrap();
-        let (settings, error) = load_from(&old, &path);
+        let (settings, error) = load_from(&path, || read_profile(&old, &path));
         assert!(error.is_some());
         let mut live = Live::new(settings, true);
         live.set_brightness(45);

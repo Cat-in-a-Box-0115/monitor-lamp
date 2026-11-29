@@ -3,6 +3,7 @@ import { Section, SettingsText, Secondary, SettingsButton, Card, SettingsRow, Ca
 import { AppMode, TurnOverride, MixerPinRow } from "types.slint";
 
 export component AppSettings inherits Section {
+    in property <bool> native-mac;
     in property <[AppMode]> app-modes;
     in property <[string]> mode-names;
     in property <[TurnOverride]> turn-overrides;
@@ -66,7 +67,10 @@ export component AppSettings inherits Section {
             }
         }
     }
-    Section {
+    if root.native-mac: Card {
+        CardNote { text: "Per-app volume and Surface Dial are unavailable on macOS. Allow Accessibility for scroll, zoom and undo."; }
+    }
+    if !root.native-mac: Section {
         title: "Mixer pins";
         Card {
             for pin[i] in root.mixer-pins: SettingsRow {

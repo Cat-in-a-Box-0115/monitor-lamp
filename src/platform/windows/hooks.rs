@@ -4,7 +4,8 @@
 // UI. Windows may end the process as soon as WM_ENDSESSION returns, so the
 // handler must do its work (sending "off") before returning.
 
-use crate::winutil::wide;
+use super::desktop::wide;
+use crate::platform::Event;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use std::sync::Mutex;
@@ -19,15 +20,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const WTS_SESSION_LOCK: usize = 7;
 const WTS_SESSION_UNLOCK: usize = 8;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Event {
-    SessionEnd,
-    Suspend,
-    Resume,
-    Lock,
-    Unlock,
-}
 
 type Handler = Box<dyn Fn(Event) + Send + Sync>;
 static HANDLER: OnceLock<Handler> = OnceLock::new();

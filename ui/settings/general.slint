@@ -1,19 +1,24 @@
-import { Secondary, SettingsButton, Section, Card, SettingsRow, ToggleRow } from "shared.slint";
+import { Secondary, SettingsButton, Section, Card, CardNote, SettingsRow, ToggleRow } from "shared.slint";
 import { Prefs } from "types.slint";
 
 export component GeneralSettings inherits Section {
     in property <Prefs> prefs;
+    in property <bool> native-mac;
+    in property <bool> login-available: true;
+    in property <string> login-error;
     callback set-bool(string, bool);
 
     title: "Startup and window";
     Card {
-        ToggleRow {
-            label: "Start with Windows";
+        if root.login-available: ToggleRow {
+            label: root.native-mac ? "Open at login" : "Start with Windows";
             checked: root.prefs.open-at-login;
             divider: true;
             toggled(v) => { root.set-bool("openAtLogin", v); }
         }
-        ToggleRow {
+        if !root.login-available: CardNote { text: "Run Detent from its .app bundle to enable launch at login."; }
+        if root.login-error != "": CardNote { text: root.login-error; }
+        if root.login-available: ToggleRow {
             label: "Start hidden";
             checked: root.prefs.start-hidden;
             divider: true;

@@ -1065,9 +1065,11 @@ version = "3.0.0"
 dependencies = [
  "aes",
  "cbc",
+ "cc",
  "hex",
  "icu_normalizer",
  "image",
+ "libc",
  "md-5",
  "png 0.17.16",
  "raw-window-handle",

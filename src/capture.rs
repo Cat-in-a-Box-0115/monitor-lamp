@@ -345,7 +345,7 @@ impl ScreenSync {
             let mut source: Box<dyn Source> = match dxgi::Duplication::new() {
                 Ok(d) => Box::new(d),
                 Err(e) => {
-                    crate::winutil::log(&format!("screen sync: desktop duplication unavailable ({e}), using GDI"));
+                    crate::logging::log(&format!("screen sync: desktop duplication unavailable ({e}), using GDI"));
                     match gdi::Gdi::new() {
                         Some(g) => Box::new(g),
                         None => {
@@ -368,7 +368,7 @@ impl ScreenSync {
                     Ok(Sample::Color(c)) => target = Some(c),
                     Ok(Sample::Dark | Sample::Same) => {}
                     Err(()) => {
-                        crate::winutil::log("screen sync: switching to GDI capture");
+                        crate::logging::log("screen sync: switching to GDI capture");
                         if let Some(g) = gdi::Gdi::new() {
                             source = Box::new(g);
                         }

@@ -139,7 +139,7 @@ unsafe fn sessions(en: &IMMDeviceEnumerator) -> windows::core::Result<Vec<(Strin
             continue;
         }
         let pid = ctl2.GetProcessId().unwrap_or(0);
-        let exe = if pid == 0 { String::new() } else { crate::winutil::exe_of(pid).unwrap_or_default() };
+        let exe = if pid == 0 { String::new() } else { crate::desktop::exe_of(pid).unwrap_or_default() };
         if exe.is_empty() {
             continue;
         }
@@ -260,7 +260,7 @@ pub fn start(
         let en: IMMDeviceEnumerator = match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
             Ok(e) => e,
             Err(e) => {
-                crate::winutil::log(&format!("audio: no Core Audio ({e})"));
+                crate::logging::log(&format!("audio: no Core Audio ({e})"));
                 on_volume(None);
                 return;
             }

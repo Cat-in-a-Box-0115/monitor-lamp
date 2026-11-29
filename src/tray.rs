@@ -1,5 +1,5 @@
 use crate::{app, popup, quit, request_power, set_circadian_enabled, settings, show_window,
-    start_sync, stop_sync, winutil, Intent};
+    start_sync, stop_sync, desktop, logging, platform::popup_window, Intent};
 use std::cell::RefCell;
 
 thread_local! {
@@ -69,20 +69,20 @@ pub(super) fn create_tray() -> Option<tray_icon::TrayIcon> {
                     request_power(Intent::Off, settings().backlight_with_main, false, 300);
                 }
                 3 => {
-                    if app().sync.running() { stop_sync(&ui) } else { start_sync(&ui) }
+                    if app().sync_running() { stop_sync(&ui) } else { start_sync(&ui) }
                 }
                 4 => set_circadian_enabled(&ui, !settings().circadian.enabled),
-                5 => winutil::open_path(&winutil::log_file()),
+                5 => desktop::open_path(&logging::log_file()),
                 _ => quit(),
             }
         });
     }));
     TrayIconEvent::set_event_handler(Some(|e: TrayIconEvent| {
         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, position, .. } = e {
-            let click = (position.x as i32, position.y as i32);
+            let anchor = popup_window::anchor((position.x as i32, position.y as i32));
             let _ = slint::invoke_from_event_loop(move || {
                 if let (Some(ui), Some(p)) = (app().ui.upgrade(), app().popup.upgrade()) {
-                    popup::toggle(&p, &ui, click);
+                    popup::toggle(&p, &ui, anchor);
                 }
             });
         }
@@ -92,7 +92,7 @@ pub(super) fn create_tray() -> Option<tray_icon::TrayIcon> {
     if let Some(icon) = tray_icon_image() {
         b = b.with_icon(icon);
     }
-    let tray = b.build().map_err(|e| winutil::log(&format!("tray: {e}"))).ok()?;
+    let tray = b.build().map_err(|e| logging::log(&format!("tray: {e}"))).ok()?;
     TRAY_CIRCADIAN.with(|t| *t.borrow_mut() = Some(circ));
     Some(tray)
 }

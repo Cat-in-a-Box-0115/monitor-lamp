@@ -1,0 +1,152 @@
+use crate::logging::log;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::ffi::{c_char, c_void, CStr, CString, OsString};
+use std::fs::{self, OpenOptions, TryLockError};
+use std::io;
+use std::os::unix::{ffi::{OsStrExt, OsStringExt}, fs::OpenOptionsExt, net::{UnixListener, UnixStream}};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+extern "C" {
+    fn detent_app_init();
+    fn detent_activate_window(view: *mut c_void);
+    fn detent_pick_file(title: *const c_char, extension: *const c_char, app: bool) -> *mut c_char;
+    fn detent_login_agent(destination: *const c_char, binary: *const c_char) -> bool;
+}
+
+pub fn init() {
+    unsafe { detent_app_init() };
+}
+
+pub(super) fn with_view<T>(window: &slint::Window, f: impl FnOnce(*mut c_void) -> T) -> Option<T> {
+    let handle = window.window_handle();
+    let RawWindowHandle::AppKit(app) = handle.window_handle().ok()?.as_raw() else { return None };
+    // Keep Slint's native window handle alive across the AppKit call on the UI thread.
+    Some(f(app.ns_view.as_ptr()))
+}
+
+pub fn activate_window(window: &slint::Window) {
+    with_view(window, |view| unsafe { detent_activate_window(view) });
+}
+
+fn local_time(unix: libc::time_t) -> libc::tm {
+    // Both pointers are valid for the duration of the reentrant libc call.
+    unsafe {
+        let mut local = std::mem::zeroed();
+        libc::localtime_r(&unix, &mut local);
+        local
+    }
+}
+
+fn now() -> libc::tm {
+    local_time(unsafe { libc::time(std::ptr::null_mut()) })
+}
+
+pub fn local_hms() -> (u16, u16, u16) {
+    let t = now();
+    (t.tm_hour as u16, t.tm_min as u16, t.tm_sec as u16)
+}
+
+pub fn local_time_label(unix: u64) -> String {
+    let t = local_time(unix as libc::time_t);
+    format!("{:02}:{:02}", t.tm_hour, t.tm_min)
+}
+
+pub fn utc_offset_minutes() -> i16 {
+    (now().tm_gmtoff / 60) as i16
+}
+
+pub fn timestamp() -> String {
+    let t = now();
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec)
+}
+
+pub fn open_path(path: &Path) {
+    if let Err(error) = std::process::Command::new("/usr/bin/open").arg(path).spawn() {
+        log(&format!("open: {error}"));
+    }
+}
+
+fn app_bundle(exe: &Path) -> Option<&Path> {
+    let macos = exe.parent().filter(|dir| dir.ends_with("MacOS"))?;
+    let contents = macos.parent().filter(|dir| dir.ends_with("Contents"))?;
+    contents.parent().filter(|dir| dir.extension().is_some_and(|ext| ext == "app"))
+}
+
+pub fn is_installed() -> bool {
+    std::env::current_exe().is_ok_and(|exe| app_bundle(&exe).is_some())
+}
+
+pub fn set_autostart(enabled: bool) -> io::Result<()> {
+    let dir = std::env::home_dir().expect("home directory unavailable").join("Library/LaunchAgents");
+    let path = dir.join("com.detent.Detent.plist");
+    if !enabled {
+        return match fs::remove_file(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+    }
+    let exe = std::env::current_exe()?;
+    fs::create_dir_all(dir)?;
+    let dest = CString::new(path.as_os_str().as_bytes())?;
+    let binary = CString::new(exe.as_os_str().as_bytes())?;
+    if unsafe { detent_login_agent(dest.as_ptr(), binary.as_ptr()) } {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("Could not write {}", path.display())))
+    }
+}
+
+fn start_instance(on_show: impl Fn() + Send + 'static) -> io::Result<bool> {
+    let dir = detent::settings::dir();
+    fs::create_dir_all(&dir)?;
+    let lock = OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(dir.join("instance.lock"))?;
+    // Darwin's per-user temporary directory keeps the Unix socket within sockaddr_un's path limit.
+    let path = std::env::temp_dir().join("detent-show.sock");
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while UnixStream::connect(&path).is_err() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            return Ok(false);
+        }
+        Err(TryLockError::Error(error)) => return Err(error),
+    }
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => result?,
+    }
+    let listener = UnixListener::bind(path)?;
+    std::thread::Builder::new().name("detent-instance".into()).spawn(move || {
+        let _lock = lock;
+        for stream in listener.incoming() {
+            if stream.is_ok() { on_show(); }
+        }
+    })?;
+    Ok(true)
+}
+
+pub fn single_instance(on_show: impl Fn() + Send + 'static) -> bool {
+    start_instance(on_show).unwrap_or_else(|error| {
+        log(&format!("single instance: {error}"));
+        false
+    })
+}
+
+/// Native paths are returned as malloc-owned bytes to preserve their filesystem encoding.
+pub(super) unsafe fn take_path(path: *mut c_char) -> Option<PathBuf> {
+    if path.is_null() { return None; }
+    let bytes = CStr::from_ptr(path).to_bytes().to_vec();
+    libc::free(path.cast());
+    Some(PathBuf::from(OsString::from_vec(bytes)))
+}
+
+pub fn pick_firmware() -> Option<PathBuf> {
+    unsafe { take_path(detent_pick_file(c"Knob firmware".as_ptr(), c"bin".as_ptr(), false)) }
+}
+
+pub fn pick_app() -> Option<PathBuf> {
+    unsafe { take_path(detent_pick_file(c"Add an app turn rule".as_ptr(), c"app".as_ptr(), true)) }
+}

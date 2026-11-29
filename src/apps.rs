@@ -14,7 +14,11 @@ fn executable_name(exe: &str) -> &str {
 /// "C:\\...\\Spotify.exe" or "Spotify.exe" -> "Spotify"
 pub fn display_name(exe: &str) -> String {
     let file = executable_name(exe);
-    let stem = file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file);
+    let stem = if cfg!(target_os = "macos") {
+        file.strip_suffix(".app").or_else(|| file.strip_suffix(".exe")).or_else(|| file.strip_suffix(".EXE")).unwrap_or(file)
+    } else {
+        file.strip_suffix(".exe").or_else(|| file.strip_suffix(".EXE")).unwrap_or(file)
+    };
     let known = [
         ("msedge", "Edge"),
         ("chrome", "Chrome"),
@@ -124,8 +128,8 @@ pub fn set_rule_mode(rules: &mut [AppRule], exe: &str, mode: &str) -> bool {
 /// An executable picked from disk creates a basename rule shared by copies of the app.
 pub fn add_rule(rules: &mut Vec<AppRule>, path: &str) -> Result<bool, &'static str> {
     let exe = executable_name(path);
-    if !exe.rsplit_once('.').is_some_and(|(name, ext)| !name.is_empty() && ext.eq_ignore_ascii_case("exe")) {
-        return Err("Choose a Windows .exe file.");
+    if !exe.rsplit_once('.').is_some_and(|(name, ext)| !name.is_empty() && (ext.eq_ignore_ascii_case("exe") || (cfg!(target_os = "macos") && ext.eq_ignore_ascii_case("app")))) {
+        return Err(if cfg!(target_os = "macos") { "Choose a macOS .app." } else { "Choose a Windows .exe file." });
     }
     if rules.iter().any(|rule| rule.exe.eq_ignore_ascii_case(exe)) {
         return Ok(false);
@@ -210,7 +214,10 @@ pub fn focus_for(exe: &str, rules: &[AppRule]) -> (u8, String) {
                 "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
                 "vivaldi.exe", "chromium.exe", "zen.exe", "arc.exe", "waterfox.exe",
             ];
-            let browser = BROWSERS.iter().any(|name| file.eq_ignore_ascii_case(name));
+            let browser = BROWSERS.iter().any(|name| file.eq_ignore_ascii_case(name))
+                || (cfg!(target_os = "macos") && ["Safari.app", "Google Chrome.app", "Firefox.app",
+                     "Microsoft Edge.app", "Brave Browser.app", "Opera.app", "Vivaldi.app", "Chromium.app",
+                     "Zen.app", "Arc.app", "Waterfox.app"].iter().any(|name| file.eq_ignore_ascii_case(name)));
             (if browser { MODE_SCROLL } else { MODE_VOLUME }, display_name(file))
         }
     }
