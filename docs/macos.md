@@ -28,6 +28,8 @@ Detent can update the agent.
 
 ## Permissions and devices
 
+- **Lamp control** needs Local Network access on macOS 15 or later. If the lamp
+  connection test fails, check **System Settings → Privacy & Security → Local Network**.
 - **Screen sync** requests Screen Recording when you select **Match screen**.
   If denied, allow Detent under **System Settings → Privacy & Security →
   Screen & System Audio Recording**, then reopen it. ScreenCaptureKit samples
@@ -39,13 +41,13 @@ Detent can update the agent.
   can require permission approval again.
 - **Per-app knob modes** use the frontmost application. Choose a macOS
   `.app` in **Settings → Apps**. Grant **Accessibility** in Privacy &
-  Security for scroll, zoom, and undo/redo input.
+  Security for scroll and zoom. The Apps page shows whether Detent has access.
 - **Volume and mic mute** use the default Core Audio devices. Some outputs
   expose fixed volume, and some inputs lack a writable hardware mute control.
   Detent reports either control as unavailable when the device lacks it.
 
 ## Unavailable on macOS
 
-Per-app volume and mixer pins, DDC monitor brightness, Surface Dial, and GPU
+Per-app volume and mixer pins, DDC monitor brightness, Surface Dial, Brush / Undo, and GPU
 and temperature stats. Now playing, media transport, cover art, lyrics, and
 album-driven lighting are deferred to Phase 2.

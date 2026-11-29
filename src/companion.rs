@@ -50,7 +50,8 @@ impl Focus {
     }
 
     fn turn_target(&self, mode: u8, focus_id: Option<u32>) -> Option<crate::focus::Foreground> {
-        if mode == MODE_SURFACE_DIAL || mode != self.mode || focus_id.is_some_and(|id| id == 0 || id != self.id)
+        if mode == MODE_SURFACE_DIAL || !crate::platform::supports_turn_mode(mode)
+            || mode != self.mode || focus_id.is_some_and(|id| id == 0 || id != self.id)
             || (mode == MODE_BRUSH_UNDO && focus_id.is_none()) {
             return None;
         }
@@ -408,9 +409,12 @@ fn set_dial_mode(mode: u8, app: &str, focus_id: u32) {
 fn turn(knob_mode: u8, steps: i8, focus_id: Option<u32>) {
     let f = c().focus.lock().unwrap();
     let Some(target) = f.turn_target(knob_mode, focus_id) else { return };
+    #[cfg(windows)]
     if f.mode == MODE_BRUSH_UNDO {
         crate::focus::inject_history(target, steps);
-    } else if let Some(w) = apps::wheel_for(f.mode, steps) {
+        return;
+    }
+    if let Some(w) = apps::wheel_for(f.mode, steps) {
         crate::focus::inject(target, &w);
     }
 }
@@ -666,7 +670,7 @@ mod tests {
         assert_eq!(f.turn_target(MODE_BRUSH_UNDO, None), None);
         assert_eq!(f.turn_target(MODE_BRUSH_UNDO, Some(7)), None);
         assert_eq!(f.turn_target(MODE_ZOOM, Some(8)), None);
-        assert_eq!(f.turn_target(MODE_BRUSH_UNDO, Some(8)), Some(target));
+        assert_eq!(f.turn_target(MODE_BRUSH_UNDO, Some(8)), cfg!(windows).then_some(target));
         assert_eq!(dial_label("abcd測試測試測試測試"), "abcd測試測試測試");
     }
 }

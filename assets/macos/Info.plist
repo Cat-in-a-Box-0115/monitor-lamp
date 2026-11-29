@@ -18,5 +18,7 @@
     <true/>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>Detent uses Bluetooth to connect to your knob.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Detent uses the local network to control your monitor lamp.</string>
 </dict>
 </plist>

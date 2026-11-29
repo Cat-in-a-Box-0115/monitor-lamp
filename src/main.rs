@@ -1074,7 +1074,12 @@ fn test_lamp_settings(ip: String, token: String) {
             log(&format!("lamp setup test: {e}"));
             return ui_do(|ui| {
                 ui.set_lamp_testing(false);
-                ui.set_lamp_test("Couldn’t connect to the lamp. Check the IP address and token.".into());
+                let message = if cfg!(target_os = "macos") {
+                    "Couldn’t connect to the lamp. Check the IP address and token. On macOS 15 or later, allow Detent in System Settings → Privacy & Security → Local Network."
+                } else {
+                    "Couldn’t connect to the lamp. Check the IP address and token."
+                };
+                ui.set_lamp_test(message.into());
             });
         }
     };

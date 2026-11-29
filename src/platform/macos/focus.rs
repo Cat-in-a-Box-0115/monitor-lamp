@@ -2,10 +2,15 @@ use detent::apps::Wheel;
 use std::ffi::c_char;
 
 extern "C" {
+    fn CGPreflightPostEventAccess() -> bool;
     fn detent_foreground_pid() -> i32;
     fn detent_app_path(pid: i32) -> *mut c_char;
     fn detent_wheel(expected: i32, vertical: i32, horizontal: i32);
-    fn detent_shortcut(expected: i32, key: u16, shift: bool, count: u32);
+    fn detent_shortcut(expected: i32, key: u16, count: u32);
+}
+
+pub fn input_allowed() -> bool {
+    unsafe { CGPreflightPostEventAccess() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,15 +37,10 @@ pub fn inject(expected: Foreground, wheel: &Wheel) {
     unsafe {
         if wheel.ctrl {
             // ANSI minus / equals are used by standard Command-minus / Command-plus zoom.
-            detent_shortcut(expected.pid, if steps < 0 { 27 } else { 24 }, false, steps.unsigned_abs());
+            detent_shortcut(expected.pid, if steps < 0 { 27 } else { 24 }, steps.unsigned_abs());
         } else {
             let (vertical, horizontal) = if wheel.horizontal { (0, -steps) } else { (steps, 0) };
             detent_wheel(expected.pid, vertical, horizontal);
         }
     }
-}
-
-pub fn inject_history(expected: Foreground, steps: i8) {
-    // Command-Z undoes and Shift-Command-Z redoes.
-    unsafe { detent_shortcut(expected.pid, 6, steps > 0, steps.unsigned_abs().into()) };
 }

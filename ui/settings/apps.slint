@@ -9,6 +9,8 @@ export component AppSettings inherits Section {
     in property <[TurnOverride]> turn-overrides;
     in property <string> app-editor-result;
     in property <[MixerPinRow]> mixer-pins;
+    property <bool> input-allowed;
+    callback check-accessibility() -> bool;
     callback set-app-mode(string, int);
     callback add-app-rule();
     callback clear-turn-override(string);
@@ -16,6 +18,13 @@ export component AppSettings inherits Section {
     callback remove-mixer-pin(int);
     callback move-mixer-pin(int, int);
     callback open-settings-file();
+
+    init => { if root.native-mac { root.input-allowed = root.check-accessibility(); } }
+    Timer {
+        running: root.native-mac;
+        interval: 1s;
+        triggered => { root.input-allowed = root.check-accessibility(); }
+    }
 
     title: "Turn modes";
     Card {
@@ -68,7 +77,11 @@ export component AppSettings inherits Section {
         }
     }
     if root.native-mac: Card {
-        CardNote { text: "Per-app volume and Surface Dial are unavailable on macOS. Allow Accessibility for scroll, zoom and undo."; }
+        CardNote {
+            text: root.input-allowed ? "Accessibility access is enabled for scroll and zoom."
+                : "Allow Detent in System Settings → Privacy & Security → Accessibility to use scroll and zoom.";
+        }
+        CardNote { text: "Per-app volume, Surface Dial and Brush / Undo are unavailable on macOS."; }
     }
     if !root.native-mac: Section {
         title: "Mixer pins";

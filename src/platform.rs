@@ -18,5 +18,6 @@ pub enum Event {
 }
 
 pub fn supports_turn_mode(code: u8) -> bool {
-    cfg!(windows) || code != detent::protocol::MODE_SURFACE_DIAL
+    use detent::protocol::{MODE_BRUSH_UNDO, MODE_SURFACE_DIAL};
+    cfg!(windows) || !matches!(code, MODE_SURFACE_DIAL | MODE_BRUSH_UNDO)
 }

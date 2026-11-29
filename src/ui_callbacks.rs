@@ -336,6 +336,8 @@ pub(super) fn wire_callbacks(ui: &AppWindow) {
     });
 
     ui.on_open_log(|| desktop::open_path(&logging::log_file()));
+    #[cfg(target_os = "macos")]
+    ui.on_check_accessibility(crate::focus::input_allowed);
 
     let u = w.clone();
     ui.on_settings_opened(move || {

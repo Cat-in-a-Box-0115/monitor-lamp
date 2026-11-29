@@ -100,13 +100,13 @@ void detent_wheel(int expected, int vertical, int horizontal) {
     }
 }
 
-void detent_shortcut(int expected, unsigned short key, bool shift, unsigned int count) {
+void detent_shortcut(int expected, unsigned short key, unsigned int count) {
     if (!CGPreflightPostEventAccess()) return;
     for (unsigned int i = 0; i < count && detent_foreground_pid() == expected; ++i) {
         for (int down = 1; down >= 0; --down) {
             CGEventRef event = CGEventCreateKeyboardEvent(NULL, key, down);
             if (!event) return;
-            CGEventSetFlags(event, kCGEventFlagMaskCommand | (shift ? kCGEventFlagMaskShift : 0));
+            CGEventSetFlags(event, kCGEventFlagMaskCommand);
             CGEventPostToPid(expected, event);
             CFRelease(event);
         }

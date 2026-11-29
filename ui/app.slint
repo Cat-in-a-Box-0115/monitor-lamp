@@ -639,6 +639,7 @@ export component AppWindow inherits Window {
     in property <[MixerPinRow]> mixer-pins;
     in property <string> app-editor-result;
     callback set-app-mode(string, int);
+    callback check-accessibility() -> bool;
     callback add-app-rule();
     callback clear-turn-override(string);
     callback pin-mixer-app();
@@ -1098,6 +1099,7 @@ export component AppWindow inherits Window {
                     if root.settings-page == 3: AppSettings {
                         native-mac: root.native-mac;
                         app-modes: root.app-modes;
+                        check-accessibility => { root.check-accessibility() }
                         mode-names: root.mode-names;
                         turn-overrides: root.turn-overrides;
                         mixer-pins: root.mixer-pins;
