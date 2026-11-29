@@ -146,8 +146,9 @@ Each message is `type u8 · len u16 LE · payload[len]`, COBS-encoded and follow
     and ignores AUDIO_APPS for that app for about 500 ms, so older readings don't make it jump back.
   - SET_MIC mutes or unmutes the default recording device.
 - **MONITOR:**
-  - Sent at start, after every change, and when the level changes on the monitor itself (read every minute).
-  - SET_MONITOR applies to every monitor that supports DDC/CI. The same 500 ms rule as AUDIO_APPS applies.
+  - Sent at start, after each applied or attempted brightness write, and when the level changes on the monitor itself (read every minute).
+  - SET_MONITOR applies to every monitor that supports DDC/CI. MONITOR reports the first DDC/CI brightness reading,
+    including after a refused or rounded write. The knob previews the requested level for about 500 ms after a turn.
 - **FOCUS and TURN:**
   - FOCUS is sent whenever the program in front changes. Base rules come from `appModes` in Detent's settings.
     The Turn modes list stores Surface Dial as `"surfaceDial"`. A choice saved from the knob for the same executable

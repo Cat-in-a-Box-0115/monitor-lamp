@@ -24,6 +24,7 @@ pub mod popup_position;
 pub mod knob_session;
 pub mod knob_transport;
 pub mod microphone;
+pub mod monitor;
 pub mod album_colour;
 pub mod popup_seek;
 pub mod ble_selection;

@@ -2,7 +2,7 @@
 // per call), so one thread does it: a read at start and every minute, and the latest requested level when the
 // knob or the popup moves it.
 
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::Devices::Display::{
@@ -53,21 +53,23 @@ fn read() -> Option<u8> {
     let mut out = None;
     with_monitors(|m| {
         if out.is_none() {
-            out = get(m).map(|(c, mx)| ((c * 100 + mx / 2) / mx).min(100) as u8);
+            out = get(m).map(|(c, mx)| {
+                let max = u64::from(mx);
+                ((u64::from(c) * 100 + max / 2) / max).min(100) as u8
+            });
         }
     });
     out
 }
 
-/// Sets every DDC monitor; true if at least one took it
-fn set(pct: u8) -> bool {
-    let mut any = false;
+/// Sets every DDC monitor. The worker reads back the level that was applied.
+fn set(pct: u8) {
     with_monitors(|m| {
         if let Some((_, max)) = get(m) {
-            any |= unsafe { SetVCPFeature(m.hPhysicalMonitor, VCP_BRIGHTNESS, (pct.min(100) as u32 * max + 50) / 100) } != 0;
+            let value = ((u64::from(pct) * u64::from(max) + 50) / 100) as u32;
+            unsafe { SetVCPFeature(m.hPhysicalMonitor, VCP_BRIGHTNESS, value) };
         }
     });
-    any
 }
 
 /// Starts the monitor thread; send levels (0-100) to the returned sender. `on_change` gets the level at start,
@@ -75,27 +77,14 @@ fn set(pct: u8) -> bool {
 pub fn start(on_change: impl Fn(Option<u8>) + Send + 'static) -> Sender<u8> {
     let (tx, rx) = mpsc::channel::<u8>();
     thread::spawn(move || {
-        let mut last = read();
-        crate::winutil::log(&format!("monitor: {}", last.map_or("no DDC/CI brightness".into(), |b| format!("brightness {b}%"))));
-        on_change(last);
-        loop {
-            let now = match rx.recv_timeout(Duration::from_secs(60)) {
-                Ok(mut pct) => {
-                    // Only the latest level matters
-                    while let Ok(p) = rx.try_recv() {
-                        pct = p;
-                    }
-                    // A monitor that refused (some picture modes lock brightness) reports what it really has
-                    if set(pct) { Some(pct) } else { read() }
-                }
-                Err(RecvTimeoutError::Timeout) => read(),
-                Err(RecvTimeoutError::Disconnected) => return,
-            };
-            if now != last {
-                last = now;
-                on_change(now);
+        let mut first = true;
+        detent::monitor::run(&rx, Duration::from_secs(60), read, set, |level| {
+            if first {
+                crate::winutil::log(&format!("monitor: {}", level.map_or("no DDC/CI brightness".into(), |b| format!("brightness {b}%"))));
+                first = false;
             }
-        }
+            on_change(level);
+        });
     });
     tx
 }
