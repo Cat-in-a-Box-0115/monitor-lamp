@@ -4,6 +4,7 @@ mod capture;
 mod companion;
 mod knob;
 mod logging;
+mod media;
 mod platform;
 mod popup;
 mod tray;
@@ -11,7 +12,7 @@ mod ui_callbacks;
 
 use platform::{audio, desktop, focus, hooks, stats};
 #[cfg(windows)]
-use platform::{display, media};
+use platform::display;
 #[cfg(feature = "experimental-ble")]
 mod knob_ble;
 
