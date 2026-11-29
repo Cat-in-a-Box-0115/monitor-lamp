@@ -456,7 +456,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
                         retry_art_at.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
                     }
                     let m = Sample { playing, title, artist, source, seek_range, track_id, seek_readback,
-                        dur_ms: span.duration_ms(), clock: clock.playback }
+                        dur_ms: span.duration_ms(), clock: clock.playback, position_known: true }
                         .with_art(new_art, cached_art, last.as_ref());
                     let changed = publish_seek || media::changed(&m, delivered.as_ref(), same_track, measured_at);
                     sent_none = false;

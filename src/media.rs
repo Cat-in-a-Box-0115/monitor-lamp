@@ -1,5 +1,3 @@
-#![cfg(windows)]
-
 //! Media commands and presentation shared by the native player watchers.
 
 use detent::fnv1a;
@@ -10,7 +8,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Instant;
 
-#[cfg(windows)]
 pub use crate::platform::media::{refresh, start};
 
 /// Cover sizes for the popup (42 px at 2x) and the knob.
@@ -111,6 +108,7 @@ fn queue_command(command: MediaCommand) -> bool {
 }
 
 /// The cover, center-cropped square: (RGBA at ART_POPUP, RGB565 LE at ART_KNOB)
+#[derive(Clone)]
 pub(crate) struct CoverArt { small: Arc<[u8]>, sharp: Arc<[u8]>, background: Arc<[u8]>, accent: u32, key: u64 }
 
 fn rgb565(pixels: &image::RgbImage) -> Vec<u8> {
@@ -179,11 +177,12 @@ pub(crate) struct Sample {
     pub seek_readback: Option<u64>,
     pub dur_ms: u32,
     pub clock: PlaybackClock,
+    pub position_known: bool,
 }
 
 impl Sample {
     pub(crate) fn with_art(self, new_art: Option<&CoverArt>, cached_art: Option<&Media>, previous: Option<&Media>) -> Media {
-        let Self { playing, title, artist, source, seek_range, track_id, seek_readback, dur_ms, clock } = self;
+        let Self { playing, title, artist, source, seek_range, track_id, seek_readback, dur_ms, clock, position_known } = self;
         let changed_art = new_art.filter(|a| {
             !cached_art.and_then(|m| m.art_rgb565.as_ref()).is_some_and(|old| Arc::ptr_eq(old, &a.sharp))
         });
@@ -199,7 +198,7 @@ impl Sample {
             (0, None, None, None, None, 0xe0a126)
         };
         Media { playing, title, artist, source, seek_range, track_id, seek_readback,
-            accent, background, dur_ms, clock, art_id, art_key, art_rgba, art_rgb565 }
+            accent, background, dur_ms, clock, position_known, art_id, art_key, art_rgba, art_rgb565 }
     }
 }
 
@@ -208,6 +207,7 @@ pub(crate) fn changed(m: &Media, delivered: Option<&Media>, same_track: bool, at
     delivered.is_none_or(|l| {
         l.playing != m.playing
             || l.clock.rate != m.clock.rate
+            || l.position_known != m.position_known
             || !same_track
             || l.art_id != m.art_id
             || l.art_key != m.art_key

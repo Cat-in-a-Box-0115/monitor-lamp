@@ -617,6 +617,11 @@ export component AppWindow inherits Window {
     in property <bool> native-mac;
     in property <bool> login-available: true;
     in property <string> login-error;
+    in property <string> music-status;
+    in property <string> spotify-status;
+    in property <bool> allow-music;
+    in property <bool> allow-spotify;
+    callback allow-media(bool);
     in property <Prefs> prefs;
     in property <[KnobColour]> knob-colours;
     callback set-knob-colour(int);
@@ -810,7 +815,7 @@ export component AppWindow inherits Window {
                     Word { text: "colour"; font-size: 12px; active: root.mode == 0; clicked => { root.mode-selected(0); } }
                     Word { text: "flow"; font-size: 12px; active: root.mode == 1; clicked => { root.mode-selected(1); } }
                     Word { text: "screen"; font-size: 12px; active: root.mode == 2; clicked => { root.mode-selected(2); } }
-                    if !root.native-mac: Word { text: "album"; font-size: 12px; active: root.mode == 3; clicked => { root.mode-selected(3); } }
+                    Word { text: "album"; font-size: 12px; active: root.mode == 3; clicked => { root.mode-selected(3); } }
                 }
             }
             Rectangle { height: 12px; }
@@ -1091,7 +1096,12 @@ export component AppWindow inherits Window {
                     }
 
                     if root.settings-page == 2: MediaSettings {
-                        available: !root.native-mac;
+                        native-mac: root.native-mac;
+                        music-status: root.music-status;
+                        spotify-status: root.spotify-status;
+                        allow-music: root.allow-music;
+                        allow-spotify: root.allow-spotify;
+                        allow-media(spotify) => { root.allow-media(spotify); }
                         prefs: root.prefs;
                         set-bool(key, value) => { root.set-bool(key, value); }
                     }

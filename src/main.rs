@@ -448,7 +448,6 @@ fn on_knob_lamp(ui: &AppWindow, r: KnobLamp) {
 
 // --- UI updates (UI thread) -----------------------------------------------------
 
-#[cfg(windows)]
 fn show_media(ui: &AppWindow, m: Option<media::Media>) {
     let update = {
         let mut album = app().album.lock().unwrap();
@@ -764,7 +763,6 @@ fn apply_loaded_settings(ui: &AppWindow) {
         apply_autostart(ui, st.open_at_login);
     }
     companion::set_knob_accent(st.knob_accent());
-    #[cfg(windows)]
     media::refresh();
     publish_rules(ui, &st);
     #[cfg(windows)]

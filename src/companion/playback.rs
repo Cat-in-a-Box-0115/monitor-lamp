@@ -1,4 +1,4 @@
-//! Publishes Windows now-playing and lyrics through the shared knob link.
+//! Publishes now playing and lyrics through the shared knob link.
 
 use super::{c, send};
 use crate::knob::Out;
@@ -57,7 +57,7 @@ pub(super) fn control(message: &Msg) -> bool {
 }
 
 fn now_playing(m: &Media) -> Msg {
-    Msg::NowPlaying { playing: m.playing, pos_ms: m.pos_now(), dur_ms: m.dur_ms, title: m.title.clone(), artist: m.artist.clone() }
+    Msg::NowPlaying { playing: m.playing, pos_ms: m.pos_now(), dur_ms: if m.position_known { m.dur_ms } else { 0 }, title: m.title.clone(), artist: m.artist.clone() }
 }
 
 pub(super) fn refresh_position(now: Instant, reconnected: bool) {
@@ -80,7 +80,7 @@ fn set_lyrics(m: Msg) {
 }
 
 fn key_of(m: &Option<Media>) -> Option<TrackKey> {
-    m.as_ref().map(|m| TrackKey::from_millis(m.title.clone(), m.artist.clone(), m.dur_ms))
+    m.as_ref().filter(|m| m.position_known).map(|m| TrackKey::from_millis(m.title.clone(), m.artist.clone(), m.dur_ms))
 }
 
 /// Starts a lyrics lookup for generation `generation` on its own thread; never blocks the caller

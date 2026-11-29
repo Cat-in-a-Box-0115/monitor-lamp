@@ -46,6 +46,7 @@ pub struct Media {
     pub background: Option<Arc<[u8]>>,
     pub dur_ms: u32,
     pub clock: PlaybackClock,
+    pub position_known: bool,
     /// Changes whenever the track or its cover changes (0 = no cover)
     pub art_id: u32,
     /// Cover identity independent of the track using it.
@@ -245,6 +246,8 @@ impl<C> QueuedCommand<C> {
     }
 
     pub fn expired(&self, now: Instant) -> bool { now >= self.expires }
+
+    pub fn remaining(&self, now: Instant) -> Duration { self.expires.saturating_duration_since(now) }
 }
 
 /// Re-read a timeline once if a notification arrived during the first read.
@@ -464,7 +467,7 @@ mod tests {
 
     #[test]
     fn position_and_duration_share_the_same_knob_metadata() {
-        let media = Media { playing: true, title: "Song".into(), artist: "Artist".into(), source: "Player".into(),
+        let media = Media { position_known: true, playing: true, title: "Song".into(), artist: "Artist".into(), source: "Player".into(),
             seek_range: None, track_id: 1, seek_readback: None, accent: 1, background: None,
             dur_ms: 40_000, clock: PlaybackClock { position_ms: 0, rate: 1.0, at: Instant::now() }, art_id: 1, art_key: Some(1),
             art_rgba: None, art_rgb565: None };

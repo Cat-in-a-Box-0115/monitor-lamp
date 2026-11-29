@@ -80,9 +80,9 @@ impl<T: Read + Write> Session<T> {
     /// Opens a session by sending only Detent's HELLO.
     pub fn new(io: T) -> io::Result<Self> {
         let mut s = Session { io, dec: Decoder::new(), peer_caps: 0, watch_usb_resume: false, pending: VecDeque::new() };
-        let mut caps = CAP_DIAL_MODE | CAP_USB_RESUME | CAP_FW_BUILD_DIGEST | CAP_BACKLIGHT_CONTROL;
+        let mut caps = CAP_DIAL_MODE | CAP_USB_RESUME | CAP_FW_BUILD_DIGEST | CAP_BACKLIGHT_CONTROL | CAP_MEDIA_EXT;
         if !cfg!(target_os = "macos") {
-            caps |= CAP_MEDIA_EXT | CAP_SURFACE_DIAL;
+            caps |= CAP_SURFACE_DIAL;
         }
         s.send(&Msg::Hello { proto: PROTO_VER, version: env!("CARGO_PKG_VERSION").into(), caps })?;
         Ok(s)
@@ -460,7 +460,7 @@ mod tests {
     #[test]
     fn session_sends_hello_then_snapshot() {
         let mut s = Session::new(Pipe::default()).unwrap();
-        let caps = if cfg!(target_os = "macos") { 0x6a00 } else { 0x7b00 };
+        let caps = if cfg!(target_os = "macos") { 0x6b00 } else { 0x7b00 };
         assert_eq!(sent(&s.io), vec![Msg::Hello {
             proto: PROTO_VER, version: env!("CARGO_PKG_VERSION").into(), caps,
         }]);

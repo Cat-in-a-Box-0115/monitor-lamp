@@ -11,7 +11,7 @@ fn main() {
         res.compile().expect("resource compile failed");
     }
     if target == "macos" {
-        let mut sources = vec!["desktop", "capture", "audio", "tray"];
+        let mut sources = vec!["desktop", "capture", "audio", "tray", "media"];
         if std::env::var_os("CARGO_FEATURE_EXPERIMENTAL_BLE").is_some() {
             sources.push("knob_ble");
             println!("cargo:rustc-link-lib=framework=CoreBluetooth");
@@ -29,7 +29,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bin=detent=-Wl,-sectcreate,__TEXT,__info_plist,{}", plist.display());
         for framework in [
             "AppKit", "CoreGraphics", "UniformTypeIdentifiers", "ScreenCaptureKit", "CoreMedia",
-            "CoreVideo", "CoreAudio", "AudioToolbox",
+            "CoreVideo", "CoreAudio", "AudioToolbox", "CoreServices", "ImageIO",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

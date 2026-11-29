@@ -4,7 +4,6 @@
 
 use crate::audio::{self, Cmd};
 use crate::knob::{self, FwEvent, Out, Outbox, Transport};
-#[cfg(windows)]
 mod playback;
 use crate::stats::Sampler;
 use crate::logging::log;
@@ -51,7 +50,6 @@ impl Focus {
 struct Companion {
     snap: Arc<Mutex<Snapshot>>,
     tx: Outbox,
-    #[cfg(windows)]
     playback: playback::Playback,
     connection: Arc<Mutex<Connection>>,
     audio: audio::Commands,
@@ -129,7 +127,6 @@ fn ticker(wake: Receiver<()>) {
             last_generation = generation;
             if let Some(generation) = generation {
                 refresh_focus(reconnected);
-                #[cfg(windows)]
                 playback::refresh_position(now, reconnected);
                 if reconnected || now >= next_stats {
                     if reconnected { sampler = None; }
@@ -144,7 +141,6 @@ fn ticker(wake: Receiver<()>) {
             }
             if now >= next_time {
                 co.snap.lock().unwrap().time = Some(time_msg());
-                #[cfg(windows)]
                 playback::check_lyrics();
                 next_time = now + Duration::from_secs(1);
             }
@@ -260,9 +256,8 @@ fn from_knob(m: Msg, rest: &(dyn Fn(Msg) + Send)) {
         Msg::ScopedTurn { mode, steps, focus_id } => turn(mode, steps, Some(focus_id)),
         Msg::SetDialMode { mode, app, focus_id } => set_dial_mode(mode, &app, focus_id),
         #[cfg(target_os = "macos")]
-        Msg::SetAppVolume { .. } | Msg::SetMonitor { .. } | Msg::Seek { .. } | Msg::MediaControl { .. } => {}
+        Msg::SetAppVolume { .. } | Msg::SetMonitor { .. } => {}
         m => {
-            #[cfg(windows)]
             if playback::control(&m) { return; }
             rest(m);
         }
@@ -352,12 +347,10 @@ pub fn start(
             show_monitor(b);
         }
     });
-    #[cfg(windows)]
     let (playback, lyrics_rx) = playback::Playback::new();
     let _ = C.set(Companion {
         snap,
         tx,
-        #[cfg(windows)]
         playback,
         connection,
         audio,
@@ -366,7 +359,6 @@ pub fn start(
         focus: Mutex::new(Focus::default()),
     });
     c().audio.refresh_mixer();
-    #[cfg(windows)]
     playback::start(lyrics_rx);
     #[cfg(target_os = "macos")]
     {

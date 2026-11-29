@@ -3,7 +3,6 @@
 
 use crate::{app, platform::popup_window as native, AppWindow, Popup};
 use slint::{ComponentHandle, Timer, TimerMode};
-#[cfg(windows)]
 use detent::popup_seek::{Scrubber, Timeline};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -11,7 +10,6 @@ thread_local! {
     static TIMER: Timer = Timer::default();
     static HIDDEN_AT: Cell<Option<Instant>> = const { Cell::new(None) };
     static AWAY_TICKS: Cell<u32> = const { Cell::new(0) };
-    #[cfg(windows)]
     static SEEK: std::cell::RefCell<Scrubber> = std::cell::RefCell::new(Scrubber::default());
 }
 
@@ -31,7 +29,6 @@ pub fn mirror(p: &Popup, ui: &AppWindow) {
     }
 }
 
-#[cfg(windows)]
 pub fn set_seek_timeline(p: &Popup, timeline: Option<Timeline>, confirmed: Option<u64>) {
     let visible = SEEK.with(|seek| {
         let mut seek = seek.borrow_mut();
@@ -42,7 +39,6 @@ pub fn set_seek_timeline(p: &Popup, timeline: Option<Timeline>, confirmed: Optio
     p.set_can_seek(visible);
 }
 
-#[cfg(windows)]
 fn refresh_seek(p: &Popup) {
     if let Some((range, position)) = SEEK.with(|seek| seek.borrow().display(Instant::now())) {
         let (first, last) = range.milliseconds();
@@ -52,16 +48,13 @@ fn refresh_seek(p: &Popup) {
     }
 }
 
-#[cfg(windows)]
 pub fn start_seek() { SEEK.with(|seek| seek.borrow_mut().start()); }
 
-#[cfg(windows)]
 pub fn cancel_seek(p: &Popup) {
     SEEK.with(|seek| seek.borrow_mut().cancel());
     refresh_seek(p);
 }
 
-#[cfg(windows)]
 pub fn finish_seek(p: &Popup, position: f32) {
     if let Some(target) = SEEK.with(|seek| seek.borrow_mut().release(position.round() as u32, Instant::now())) {
         if !crate::media::seek_popup(target) {
@@ -71,7 +64,6 @@ pub fn finish_seek(p: &Popup, position: f32) {
     refresh_seek(p);
 }
 
-#[cfg(windows)]
 pub fn reject_seek(request_id: u64) {
     SEEK.with(|seek| seek.borrow_mut().reject(request_id));
     if let Some(p) = app().popup.upgrade() {
@@ -80,7 +72,6 @@ pub fn reject_seek(request_id: u64) {
 }
 
 pub fn hide(p: &Popup) {
-    #[cfg(windows)]
     cancel_seek(p);
     let _ = p.hide();
     HIDDEN_AT.with(|h| h.set(Some(Instant::now())));
@@ -98,7 +89,6 @@ pub fn toggle(p: &Popup, ui: &AppWindow, anchor: Option<native::Anchor>) {
         return;
     }
     mirror(p, ui);
-    #[cfg(windows)]
     refresh_seek(p);
     // The window may have been hidden for hours: read the lamp now, and every few seconds while open
     crate::refresh_shown_state();
@@ -122,7 +112,6 @@ pub fn toggle(p: &Popup, ui: &AppWindow, anchor: Option<native::Anchor>) {
                 crate::refresh_shown_state();
             }
             mirror(&p, &ui);
-            #[cfg(windows)]
             refresh_seek(&p);
             // Slint updates the scale after crossing monitors, and the layout can
             // grow or shrink when media or monitor brightness appears or disappears.

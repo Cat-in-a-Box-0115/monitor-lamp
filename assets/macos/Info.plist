@@ -16,6 +16,8 @@
     <string>12.3</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Detent reads now playing information and controls playback in Music and Spotify.</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>Detent uses Bluetooth to connect to your knob.</string>
     <key>NSLocalNetworkUsageDescription</key>

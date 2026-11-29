@@ -1,23 +1,54 @@
-import { Section, Card, CardNote, ToggleRow } from "shared.slint";
+import { Section, Card, CardNote, SettingsButton, SettingsRow, SettingsText, ToggleRow, Value } from "shared.slint";
 import { Prefs } from "types.slint";
+
+component PlayerRow inherits SettingsRow {
+    in property <string> player;
+    in property <string> status;
+    in property <bool> can-allow;
+    callback allow();
+    SettingsText { text: root.player; }
+    Value { text: root.status; }
+    if root.can-allow: SettingsButton {
+        label: "Allow";
+        activate => { root.allow(); }
+    }
+}
 
 export component MediaSettings inherits Section {
     in property <Prefs> prefs;
-    in property <bool> available: true;
+    in property <bool> native-mac;
+    in property <string> music-status;
+    in property <string> spotify-status;
+    in property <bool> allow-music;
+    in property <bool> allow-spotify;
+    callback allow-media(bool);
     callback set-bool(string, bool);
 
     title: "Now playing";
-    if !root.available: Card {
-        CardNote { text: "Now playing, lyrics and album backlighting are unavailable on macOS."; }
+    if root.native-mac: Card {
+        PlayerRow {
+            player: "Apple Music";
+            status: root.music-status;
+            can-allow: root.allow-music;
+            divider: true;
+            allow => { root.allow-media(false); }
+        }
+        PlayerRow {
+            player: "Spotify";
+            status: root.spotify-status;
+            can-allow: root.allow-spotify;
+            allow => { root.allow-media(true); }
+        }
+        CardNote { text: "Browser media and other players are unavailable on macOS."; }
     }
-    if root.available: Card {
+    Card {
         ToggleRow {
             label: "Show lyric translations";
             checked: root.prefs.lyric-translations;
-            divider: true;
+            divider: !root.native-mac;
             toggled(v) => { root.set-bool("lyricTranslations", v); }
         }
-        ToggleRow {
+        if !root.native-mac: ToggleRow {
             label: "Show browser media";
             checked: root.prefs.show-browser-media;
             toggled(v) => { root.set-bool("showBrowserMedia", v); }

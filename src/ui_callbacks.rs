@@ -1,5 +1,6 @@
+use crate::media;
 #[cfg(windows)]
-use crate::{media, show_mixer_pins};
+use crate::show_mixer_pins;
 use crate::{
     app, apply_circadian, apply_state, begin_power, circadian, companion,
     apply_autostart, desktop, kelvin_color, logging, persist_settings, poll_state, popup, publish_rules, quit,
@@ -485,7 +486,6 @@ pub(super) fn wire_popup(p: &Popup, ui: &AppWindow) {
             ui.invoke_main_temp_moved(v);
         }
     });
-    #[cfg(windows)]
     p.on_media(|i, track_id| {
         media::key_for(match i {
             0 => media::MediaKey::Prev,
@@ -519,18 +519,18 @@ pub(super) fn wire_popup(p: &Popup, ui: &AppWindow) {
     #[cfg(target_os = "macos")]
     p.on_volume_moved(|v| companion::set_volume(v.round().clamp(0.0, 100.0) as u8));
     p.on_mic_toggle(|endpoint| companion::toggle_mic(endpoint.to_string()));
-    #[cfg(windows)]
     p.on_seek_start(popup::start_seek);
-    #[cfg(windows)]
     p.on_seek_cancel({
         let pw = pw.clone();
         move || { if let Some(p) = pw.upgrade() { popup::cancel_seek(&p); } }
     });
-    #[cfg(windows)]
     p.on_seek_done({
         let pw = pw.clone();
         move |position| { if let Some(p) = pw.upgrade() { popup::finish_seek(&p, position); } }
     });
+
+    #[cfg(target_os = "macos")]
+    ui.on_allow_media(crate::platform::media::request_access);
 
     ui.on_update_firmware(|| {
         let ui = app().ui.unwrap();
