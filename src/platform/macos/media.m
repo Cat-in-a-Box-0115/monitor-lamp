@@ -108,6 +108,10 @@ static NSNumber *number(NSAppleEventDescriptor *value) {
     return real && isfinite(result) && result >= 0 ? @(result) : nil;
 }
 
+static bool active_state(OSType state) {
+    return state == 'kPSP' || state == 'kPSp' || state == 'kPSF' || state == 'kPSR';
+}
+
 int detent_media_read(int player, int pid, ReceiveBytes receive, void *context) {
     @autoreleasepool {
         NSAppleEventDescriptor *app = target(player, pid);
@@ -117,7 +121,7 @@ int detent_media_read(int player, int pid, ReceiveBytes receive, void *context) 
         OSType state = get(app, 'pPlS', nil, deadline, &status).enumCodeValue;
         if (status != noErr) return status;
         if (state == 'kPSS') return Idle;
-        if (state != 'kPSP' && state != 'kPSp') return errAEEventNotHandled;
+        if (!active_state(state)) return errAEEventNotHandled;
 
         NSArray<NSString *> *before = identity(app, player, deadline);
         NSAppleEventDescriptor *track = property('pTrk', nil);
@@ -128,10 +132,15 @@ int detent_media_read(int player, int pid, ReceiveBytes receive, void *context) 
         }
         NSNumber *duration = number(get(app, 'pDur', track, deadline, &status));
         NSNumber *position = number(get(app, 'pPos', nil, deadline, &status));
+        double position_at = now();
         if (![before isEqualToArray:identity(app, player, deadline)]) return TrackChanged;
-        NSMutableDictionary *sample = [@{@"identity": before, @"playing": @(state == 'kPSP')} mutableCopy];
+        NSMutableDictionary *sample = [@{@"identity": before, @"playing": @(state != 'kPSp')} mutableCopy];
         sample[@"duration"] = duration;
         sample[@"position"] = position;
+        if (position) {
+            double age = now() - position_at;
+            if (isfinite(age) && age > 0) sample[@"position_age"] = @(age);
+        }
         NSData *json = [NSJSONSerialization dataWithJSONObject:sample options:0 error:NULL];
         if (!json) return errAECoercionFail;
         receive(context, json.bytes, json.length);
@@ -149,7 +158,7 @@ int detent_media_command(int player, int pid, const void *identity_json, size_t 
         int status;
         OSType state = get(app, 'pPlS', nil, deadline, &status).enumCodeValue;
         if (status != noErr) return status;
-        if ((state != 'kPSP' && state != 'kPSp') || ![expected isEqualToArray:identity(app, player, deadline)]) {
+        if (!active_state(state) || ![expected isEqualToArray:identity(app, player, deadline)]) {
             return TrackChanged;
         }
 

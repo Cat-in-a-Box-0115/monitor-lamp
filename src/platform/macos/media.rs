@@ -30,6 +30,9 @@ const IDLE: i32 = 1;
 const TRACK_CHANGED: i32 = 2;
 const SEEK_UNAVAILABLE: i32 = 3;
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
+const TRANSIENT_GRACE: Duration = Duration::from_secs(2);
+const TRANSIENT_RETRY: Duration = Duration::from_millis(150);
+const MAX_ART_ATTEMPTS: u8 = 3;
 
 static WAKE: OnceLock<Wake> = OnceLock::new();
 static REQUESTING: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
@@ -62,6 +65,8 @@ struct Reading {
     playing: bool,
     duration: Option<f64>,
     position: Option<f64>,
+    #[serde(default)]
+    position_age: Option<f64>,
 }
 
 impl Reading {
@@ -78,12 +83,20 @@ impl Reading {
             span: TimelineSpan::new(Some(0), duration),
             seek_range: duration.filter(|_| position_ticks.is_some()).and_then(|end| SeekRange::new(0, end, 0, end)),
             position_ticks,
-            timeline_stamp: Some((measured_at.duration_since(started).as_nanos() / 100) as i64),
+            timeline_stamp: Some((measured_at.saturating_duration_since(started).as_nanos() / 100) as i64),
         }
     }
 }
 
 fn ticks(seconds: f64) -> i64 { (seconds * TICKS_PER_SECOND).round() as i64 }
+
+fn measured_at(after: Instant, position_age: Option<f64>) -> Instant {
+    position_age
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .and_then(|age| after.checked_sub(age))
+        .unwrap_or(after)
+}
 
 unsafe extern "C" fn receive_bytes(context: *mut c_void, bytes: *const u8, len: usize) {
     // The platform calls this synchronously with a live NSData buffer.
@@ -102,11 +115,76 @@ fn observe(player: Player) -> Result<Observation, i32> {
     if pid <= 0 { return Err(NOT_RUNNING); }
     let mut bytes = Vec::new();
     let result = unsafe { detent_media_read(player as i32, pid, receive_bytes, (&mut bytes as *mut Vec<u8>).cast()) };
-    let at = Instant::now();
+    let after = Instant::now();
     if result != 0 { return Err(result); }
     let reading: Reading = serde_json::from_slice(&bytes).map_err(|_| -1)?;
+    let at = measured_at(after, reading.position_age);
     let session = Session { player, pid, track: reading.identity[0].clone() };
     Ok(Observation { session, reading, at })
+}
+
+fn is_transient(err: i32) -> bool {
+    !matches!(err, NOT_RUNNING | IDLE | DENIED | NEEDS_PERMISSION)
+}
+
+enum PollChoice<'a> {
+    Sample(&'a Observation),
+    Hold,
+    Clear,
+}
+
+#[derive(Default)]
+struct TransientHold {
+    since: Option<Instant>,
+}
+
+impl TransientHold {
+    fn decide<'a>(
+        &mut self,
+        music: &'a Result<Observation, i32>,
+        spotify: &'a Result<Observation, i32>,
+        incumbent: Option<Player>,
+        now: Instant,
+    ) -> PollChoice<'a> {
+        if let Some(player) = incumbent {
+            let current = match player {
+                Player::Music => music,
+                Player::Spotify => spotify,
+            };
+            if let Err(err) = current {
+                if is_transient(*err) {
+                    let since = *self.since.get_or_insert(now);
+                    if now.duration_since(since) < TRANSIENT_GRACE {
+                        return PollChoice::Hold;
+                    }
+                }
+            }
+        }
+        self.since = None;
+        match choose(music, spotify, incumbent) {
+            Some(sample) => PollChoice::Sample(sample),
+            None => PollChoice::Clear,
+        }
+    }
+}
+
+type StatusPair = ((&'static str, bool), (&'static str, bool));
+
+fn update_statuses(
+    statuses: &mut Option<StatusPair>,
+    music: &Result<Observation, i32>,
+    spotify: &Result<Observation, i32>,
+) {
+    let current_status = (status(Player::Music, music), status(Player::Spotify, spotify));
+    if statuses.replace(current_status) != Some(current_status) {
+        crate::ui_do(move |ui| {
+            let ((music, allow_music), (spotify, allow_spotify)) = current_status;
+            ui.set_music_status(music.into());
+            ui.set_spotify_status(spotify.into());
+            ui.set_allow_music(allow_music);
+            ui.set_allow_spotify(allow_spotify);
+        });
+    }
 }
 
 fn choose<'a>(music: &'a Result<Observation, i32>, spotify: &'a Result<Observation, i32>,
@@ -160,31 +238,34 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
         let mut delivered: Option<Media> = None;
         let mut playback = PlaybackTimeline::default();
         let mut statuses = None;
+        let mut hold = TransientHold::default();
         let mut artwork = Artwork::start();
         loop {
-            let pending = commands.try_recv().ok();
             let music = observe(Player::Music);
             let spotify = observe(Player::Spotify);
-            let current_status = (status(Player::Music, &music), status(Player::Spotify, &spotify));
-            if statuses.replace(current_status) != Some(current_status) {
-                crate::ui_do(move |ui| {
-                    let ((music, allow_music), (spotify, allow_spotify)) = current_status;
-                    ui.set_music_status(music.into());
-                    ui.set_spotify_status(spotify.into());
-                    ui.set_allow_music(allow_music);
-                    ui.set_allow_spotify(allow_spotify);
-                });
-            }
-
-            let Some(chosen) = choose(&music, &spotify, incumbent) else {
-                if let Some(pending) = pending { pending.command.reject(); }
-                selection.clear();
-                playback = PlaybackTimeline::default();
-                incumbent = None;
-                if delivered.take().is_some() { on_change(None); }
-                if pending.is_none() { wake.wait(Duration::from_secs(2)); }
-                continue;
+            let chosen = match hold.decide(&music, &spotify, incumbent, Instant::now()) {
+                PollChoice::Hold => {
+                    wake.wait(TRANSIENT_RETRY);
+                    continue;
+                }
+                PollChoice::Clear => {
+                    update_statuses(&mut statuses, &music, &spotify);
+                    while let Ok(pending) = commands.try_recv() {
+                        pending.command.reject();
+                    }
+                    selection.clear();
+                    playback = PlaybackTimeline::default();
+                    incumbent = None;
+                    if delivered.take().is_some() { on_change(None); }
+                    wake.wait(Duration::from_secs(2));
+                    continue;
+                }
+                PollChoice::Sample(chosen) => {
+                    update_statuses(&mut statuses, &music, &spotify);
+                    chosen
+                }
             };
+            let pending = commands.try_recv().ok();
             let Observation { session, reading, at } = chosen;
             incumbent = Some(session.player);
             let [_, title, artist] = &reading.identity;
@@ -193,7 +274,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
             let same_track = delivered.as_ref().is_some_and(|m| m.track_id == track_id);
             if !same_track {
                 seek_unavailable = false;
-                artwork.retry_at = None;
+                artwork.reset_retries();
                 playback = PlaybackTimeline::default();
             }
             if seek_unavailable { timeline.seek_range = None; }
@@ -216,7 +297,7 @@ pub fn start(on_change: impl Fn(Option<Media>) + Send + 'static) {
             }
 
             let cached_art = delivered.as_ref().filter(|m| same_track && m.art_id != 0);
-            let new_art = artwork.poll(chosen, track_id, cached_art.is_some(), pending.is_none());
+            let new_art = artwork.poll(chosen, track_id, cached_art.is_some(), pending.is_none(), Instant::now());
             let m = Sample {
                 playing: reading.playing, title: title.clone(), artist: artist.clone(), source: session.player.name().into(),
                 seek_range: timeline.seek_range, track_id, seek_readback, dur_ms: span.duration_ms(),
@@ -277,12 +358,19 @@ struct ArtRequest {
 struct Artwork {
     requests: mpsc::Sender<ArtRequest>,
     results: mpsc::Receiver<(u32, Option<CoverArt>)>,
-    loading: bool,
+    in_flight: Option<u32>,
     retry_at: Option<Instant>,
+    failed_track: u32,
+    attempts: u8,
 }
 
 impl Artwork {
     fn start() -> Self {
+        let (requests, results) = Self::spawn_worker();
+        Self { requests, results, in_flight: None, retry_at: None, failed_track: 0, attempts: 0 }
+    }
+
+    fn spawn_worker() -> (mpsc::Sender<ArtRequest>, mpsc::Receiver<(u32, Option<CoverArt>)>) {
         let (requests, incoming) = mpsc::channel::<ArtRequest>();
         let (outgoing, results) = mpsc::channel();
         thread::spawn(move || {
@@ -294,22 +382,53 @@ impl Artwork {
                 refresh();
             }
         });
-        Self { requests, results, loading: false, retry_at: None }
+        (requests, results)
     }
 
-    fn poll(&mut self, observation: &Observation, generation: u32, has_art: bool, can_fetch: bool) -> Option<CoverArt> {
-        if let Ok((finished, art)) = self.results.try_recv() {
-            self.loading = false;
-            if finished == generation {
-                if art.is_some() { return art; }
-                self.retry_at = Some(Instant::now() + Duration::from_secs(5));
+    fn reset_retries(&mut self) {
+        self.retry_at = None;
+        self.failed_track = 0;
+        self.attempts = 0;
+    }
+
+    fn record_failure(&mut self, generation: u32, now: Instant) {
+        if self.failed_track == generation {
+            self.attempts = self.attempts.saturating_add(1);
+        } else {
+            self.failed_track = generation;
+            self.attempts = 1;
+        }
+        self.retry_at = Some(now + Duration::from_secs(5));
+    }
+
+    fn poll(&mut self, observation: &Observation, generation: u32, has_art: bool, can_fetch: bool, now: Instant) -> Option<CoverArt> {
+        match self.results.try_recv() {
+            Ok((finished, art)) => {
+                self.in_flight = None;
+                if finished == generation {
+                    if art.is_some() { return art; }
+                    self.record_failure(generation, now);
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                let crashed = self.in_flight.take();
+                let (requests, results) = Self::spawn_worker();
+                self.requests = requests;
+                self.results = results;
+                if crashed == Some(generation) {
+                    self.record_failure(generation, now);
+                }
             }
         }
-        if can_fetch && !has_art && !self.loading && self.retry_at.is_none_or(|at| Instant::now() >= at) {
+        let exhausted = self.failed_track == generation && self.attempts >= MAX_ART_ATTEMPTS;
+        if can_fetch && !has_art && self.in_flight.is_none() && !exhausted && self.retry_at.is_none_or(|at| now >= at) {
             let Session { player, pid, .. } = observation.session;
-            self.loading = self.requests.send(ArtRequest {
+            if self.requests.send(ArtRequest {
                 generation, player, pid, identity: observation.reading.identity.clone(),
-            }).is_ok();
+            }).is_ok() {
+                self.in_flight = Some(generation);
+            }
         }
         None
     }
@@ -347,6 +466,7 @@ mod tests {
                 playing,
                 duration: Some(match player { Player::Music => 240.0, Player::Spotify => 240_000.0 }),
                 position: Some(12.75),
+                position_age: None,
             },
             at: Instant::now(),
         }
@@ -392,5 +512,96 @@ mod tests {
             selection.observe(&other.session, "Same song", "Same artist", span);
             assert!(!media::allows(command, &selection, original.at));
         }
+    }
+
+    #[test]
+    fn transient_incumbent_errors_hold_within_grace_and_definite_errors_clear() {
+        let base = Instant::now();
+        let music = Ok(track(Player::Music, 1, "a", true));
+        let paused_spotify = Ok(track(Player::Spotify, 2, "b", false));
+        let mut hold = TransientHold::default();
+
+        // Transient errors hold the incumbent without switching to another player or clearing.
+        assert!(matches!(
+            hold.decide(&Err(TRACK_CHANGED), &paused_spotify, Some(Player::Music), base),
+            PollChoice::Hold
+        ));
+        assert!(matches!(
+            hold.decide(&Err(-1712), &Err(NOT_RUNNING), Some(Player::Music), base + Duration::from_secs(1)),
+            PollChoice::Hold
+        ));
+        // Recovering resets the grace timer.
+        assert!(matches!(
+            hold.decide(&music, &paused_spotify, Some(Player::Music), base + Duration::from_millis(1500)),
+            PollChoice::Sample(s) if s.session.player == Player::Music
+        ));
+        // Continuous transient failures past the grace window fall through.
+        assert!(matches!(
+            hold.decide(&Err(-1712), &paused_spotify, Some(Player::Music), base + Duration::from_secs(2)),
+            PollChoice::Hold
+        ));
+        assert!(matches!(
+            hold.decide(&Err(-1712), &paused_spotify, Some(Player::Music), base + Duration::from_secs(4)),
+            PollChoice::Sample(s) if s.session.player == Player::Spotify
+        ));
+        assert!(matches!(
+            hold.decide(&Err(-1712), &Err(NOT_RUNNING), Some(Player::Music), base + Duration::from_secs(5)),
+            PollChoice::Hold
+        ));
+        assert!(matches!(
+            hold.decide(&Err(-1712), &Err(NOT_RUNNING), Some(Player::Music), base + Duration::from_secs(7)),
+            PollChoice::Clear
+        ));
+        // Definite errors clear immediately without waiting.
+        for err in [NOT_RUNNING, IDLE, DENIED, NEEDS_PERMISSION] {
+            assert!(matches!(
+                hold.decide(&Err(err), &Err(NOT_RUNNING), Some(Player::Music), base + Duration::from_secs(10)),
+                PollChoice::Clear
+            ));
+        }
+    }
+
+    #[test]
+    fn position_age_shifts_measured_at_backwards_safely() {
+        let now = Instant::now();
+        let shifted = measured_at(now, Some(0.25));
+        assert_eq!(now.duration_since(shifted), Duration::from_millis(250));
+        assert_eq!(measured_at(now, None), now);
+        assert_eq!(measured_at(now, Some(-1.0)), now);
+        assert_eq!(measured_at(now, Some(f64::NAN)), now);
+        assert_eq!(measured_at(now, Some(f64::INFINITY)), now);
+    }
+
+    #[test]
+    fn artwork_bounds_retries_and_recovers_from_disconnected_worker() {
+        let sample = track(Player::Music, 1, "a", true);
+        let (requests, incoming) = mpsc::channel();
+        let (outgoing, results) = mpsc::channel();
+        let mut art = Artwork {
+            requests, results, in_flight: None, retry_at: None, failed_track: 0, attempts: 0,
+        };
+        let mut now = Instant::now();
+
+        for attempt in 0..MAX_ART_ATTEMPTS {
+            assert!(art.poll(&sample, 7, false, true, now).is_none());
+            let req = incoming.try_recv().expect("expected art fetch");
+            assert_eq!(req.generation, 7);
+            outgoing.send((7, None)).unwrap();
+            assert!(art.poll(&sample, 7, false, true, now).is_none());
+            assert_eq!(art.attempts, attempt + 1);
+            now += Duration::from_secs(5);
+        }
+        // Further polls for the same track must not queue more fetches.
+        assert!(art.poll(&sample, 7, false, true, now).is_none());
+        assert!(incoming.try_recv().is_err());
+
+        // Simulating a panicked worker (dropped sender) respawns the worker and clears in_flight.
+        drop(outgoing);
+        drop(incoming);
+        art.in_flight = Some(8);
+        assert!(art.poll(&sample, 8, false, true, now).is_none());
+        assert_eq!(art.failed_track, 8);
+        assert_eq!(art.attempts, 1);
+        assert!(art.in_flight.is_none());
     }
 }
