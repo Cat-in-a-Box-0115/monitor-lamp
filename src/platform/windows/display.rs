@@ -78,13 +78,21 @@ pub fn start(on_change: impl Fn(Option<u8>) + Send + 'static) -> Sender<u8> {
     let (tx, rx) = mpsc::channel::<u8>();
     thread::spawn(move || {
         let mut first = true;
-        detent::monitor::run(&rx, Duration::from_secs(60), read, set, |level| {
-            if first {
-                crate::logging::log(&format!("monitor: {}", level.map_or("no DDC/CI brightness".into(), |b| format!("brightness {b}%"))));
-                first = false;
-            }
-            on_change(level);
-        });
+        detent::monitor::run_with_timing(
+            &rx,
+            Duration::from_secs(60),
+            Duration::from_millis(50),
+            Duration::from_millis(600),
+            read,
+            set,
+            |level| {
+                if first {
+                    crate::logging::log(&format!("monitor: {}", level.map_or("no DDC/CI brightness".into(), |b| format!("brightness {b}%"))));
+                    first = false;
+                }
+                on_change(level);
+            },
+        );
     });
     tx
 }
